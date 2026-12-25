@@ -125,7 +125,7 @@ fn host_timezone() -> Option<String> {
 }
 
 fn host_locale() -> String {
-    for key in ["LANG", "LC_ALL", "LC_MESSAGES"] {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(v) = std::env::var(key) {
             let stripped = v.split('.').next().unwrap_or("").replace('_', "-");
             if stripped.contains('-') {
@@ -137,9 +137,25 @@ fn host_locale() -> String {
 }
 
 /// Apply the launcher's "auto" resolution. Returns the `GeoInfo` that fed it,
-/// or `None` when both proxy + direct probes failed and the host fallback was
-/// used (or there was nothing to resolve).
+/// or `None` when geo lookup failed and fallback was used (or there was nothing
+/// to resolve). When a proxy is bound and proxy geo fails, falls back to
+/// `"UTC"` / `"en-US"` — never leaks direct host IP or host TZ/locale.
 pub async fn resolve_auto_fields(cfg: &mut Value, proxy: Option<&ParsedProxy>) -> Option<GeoInfo> {
+    resolve_auto_fields_with(cfg, proxy, |p| async move {
+        geo_check_via(p.as_ref(), "ip-api.com").await.ok()
+    })
+    .await
+}
+
+pub(crate) async fn resolve_auto_fields_with<F, Fut>(
+    cfg: &mut Value,
+    proxy: Option<&ParsedProxy>,
+    mut lookup: F,
+) -> Option<GeoInfo>
+where
+    F: FnMut(Option<ParsedProxy>) -> Fut,
+    Fut: std::future::Future<Output = Option<GeoInfo>>,
+{
     let want_tz = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang = cfg
         .get("navigator")
@@ -155,13 +171,10 @@ pub async fn resolve_auto_fields(cfg: &mut Value, proxy: Option<&ParsedProxy>) -
         return None;
     }
 
-    let mut geo: Option<GeoInfo> = None;
-    if let Some(p) = proxy {
-        geo = geo_check_via(Some(p), "ip-api.com").await.ok();
-    }
-    if geo.is_none() {
-        geo = geo_check_via(None, "ip-api.com").await.ok();
-    }
+    let geo: Option<GeoInfo> = match proxy {
+        Some(p) => lookup(Some(p.clone())).await,
+        None => lookup(None).await,
+    };
 
     let (resolved_tz, resolved_locale, lat, lng) = match &geo {
         Some(g) => {
@@ -171,10 +184,18 @@ pub async fn resolve_auto_fields(cfg: &mut Value, proxy: Option<&ParsedProxy>) -
                 g.timezone.clone()
             };
             let loc = country_to_locale(&g.country_code).to_string();
-            let lat = if g.latitude != 0.0 { Some(g.latitude) } else { None };
-            let lng = if g.longitude != 0.0 { Some(g.longitude) } else { None };
+            let has_coords = !(g.latitude == 0.0 && g.longitude == 0.0);
+            let lat = if has_coords { Some(g.latitude) } else { None };
+            let lng = if has_coords { Some(g.longitude) } else { None };
             (tz, loc, lat, lng)
         }
+        None if proxy.is_some() => (
+            // A profile behind a proxy must never fall back to this computer's clock or IP.
+            "UTC".to_string(),
+            "en-US".to_string(),
+            None,
+            None,
+        ),
         None => (
             host_timezone().unwrap_or_else(|| "UTC".to_string()),
             host_locale(),
@@ -255,5 +276,48 @@ mod tests {
             }
         }
         assert_eq!(country_to_timezone("PE"), "America/Lima");
+    }
+
+    #[tokio::test]
+    async fn proxy_geo_failure_falls_back_to_utc_en_us_without_direct_lookup() {
+        let proxy = crate::proxy::parse_proxy("http://127.0.0.1:9999").unwrap();
+        let mut cfg = json!({
+            "timezone": "auto",
+            "icu_locale": "pl-PL",
+            "navigator": { "language": "auto" },
+            "geolocation": { "mode": "auto" }
+        });
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls_ref = calls.clone();
+        let geo = resolve_auto_fields_with(&mut cfg, Some(&proxy), move |p| {
+            calls_ref.lock().unwrap().push(p.is_some());
+            async { None }
+        })
+        .await;
+        assert!(geo.is_none());
+        assert_eq!(*calls.lock().unwrap(), vec![true], "must never call direct lookup");
+        assert_eq!(cfg["timezone"], "UTC");
+        assert_eq!(cfg["navigator"]["language"], "en-US");
+        assert_eq!(cfg["icu_locale"], "en-US");
+        assert!(cfg.get("geolocation").is_none());
+
+        // Single-zero coordinate (prime meridian) is preserved.
+        let mut eq = json!({ "timezone": "auto", "navigator": { "language": "auto" }, "geolocation": { "mode": "auto" } });
+        resolve_auto_fields_with(&mut eq, Some(&proxy), |_| async {
+            Some(GeoInfo {
+                ip: "1.2.3.4".into(),
+                country: "UK".into(),
+                country_code: "GB".into(),
+                region: String::new(),
+                city: "London".into(),
+                isp: String::new(),
+                timezone: "Europe/London".into(),
+                latitude: 51.5,
+                longitude: 0.0,
+                provider: "mock".into(),
+            })
+        })
+        .await;
+        assert_eq!(eq["geolocation"], json!({ "mode": "manual", "latitude": 51.5, "longitude": 0.0, "accuracy": 50.0 }));
     }
 }

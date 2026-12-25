@@ -203,6 +203,7 @@ def adopt_library_fields(config: dict, fingerprints_dir: Path) -> None:
     _adopt_phone_angle_webgl(config)
     _adopt_phone_platform_version(config, src if isinstance(src, dict) else None, Path(fingerprints_dir))
     _adopt_desktop_min_cores(config)
+    _adopt_linux_webauthn(config)
     if not isinstance(src, dict):
         return
     for k in ("fonts", "fonts_local"):
@@ -365,6 +366,34 @@ def _adopt_desktop_min_cores(config: dict) -> None:
     n = nav.get("hardware_concurrency")
     if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 3:
         nav["hardware_concurrency"] = 4
+
+
+def config_claims_linux_desktop(config: dict) -> bool:
+    """Whether a config claims desktop Linux (excluding Android phones)."""
+    if config_claims_mobile(config):
+        return False
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    p = str(nav.get("platform") or "").lower()
+    return p.startswith("linux") or p.startswith("x11")
+
+
+def _adopt_linux_webauthn(config: dict) -> None:
+    """Desktop Linux has no OS-level user-verifying platform authenticator (Windows Hello / Touch ID).
+    All bundled Linux templates shipped `webauthn.uvpa = True`; normalize desktop Linux to `False`."""
+    if config_claims_mobile(config):
+        return
+    if config_claims_linux_desktop(config):
+        wa = config.get("webauthn")
+        if not isinstance(wa, dict):
+            wa = {}
+            config["webauthn"] = wa
+        wa["uvpa"] = False
+        return
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    ua = str(nav.get("user_agent") or "").lower()
+    wa = config.get("webauthn")
+    if "x11; linux" in ua and isinstance(wa, dict) and wa.get("uvpa") is True:
+        wa["uvpa"] = False
 
 
 def config_claims_mobile(config: dict) -> bool:

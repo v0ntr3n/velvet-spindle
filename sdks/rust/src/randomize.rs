@@ -207,18 +207,27 @@ pub fn settle_platform_version(cfg: &mut Value) -> bool {
     changed
 }
 
+fn mac_hw_key<'a>(cfg: &'a Value, profile_id: Option<&'a str>) -> Option<&'static [(u64, u64)]> {
+    let candidates = [
+        profile_id,
+        cfg.pointer("/_meta/gpu_preset_id").and_then(|v| v.as_str()),
+        cfg.get("name").and_then(|v| v.as_str()),
+    ];
+    candidates.into_iter().flatten().find_map(mac_hw_configs)
+}
+
 /// Pick fresh `(hardware_concurrency, device_memory)`.
 ///
-/// macOS uses the curated [`mac_hw_configs`] table by profile id; Windows /
-/// Linux bracket the host CPU count within `[C-4, C+2]` from [`X86_CORES`],
-/// floor device_memory by core count (>=12 → 16, else 8), cap by
-/// [`host_ram_bucket_gb`].
+/// macOS uses the curated [`mac_hw_configs`] table by template/preset id;
+/// Windows / Linux bracket the host CPU count within `[C-4, C]` (never under 4)
+/// from [`X86_CORES`], floor device_memory by core count (>=12 → 16, else 8),
+/// cap by [`host_ram_bucket_gb`].
 pub fn randomize_hardware(cfg: &mut Value, profile_id: Option<&str>) {
     let plat = platform_of(cfg);
     let mut rng = rand::thread_rng();
 
     let (cores, mem): (u64, u64) = if plat == "macOS" {
-        match profile_id.and_then(mac_hw_configs) {
+        match mac_hw_key(cfg, profile_id) {
             Some(pairs) => *pairs.choose(&mut rng).unwrap(),
             None => return,
         }
@@ -289,13 +298,29 @@ pub fn randomize_device_claims(cfg: &mut Value) {
     }
 }
 
-/// A count from [`X86_CORES`] within `[host-4, host+2]`, else the nearest one: never under 4.
-fn x86_cores_for(host: i64, rng: &mut impl rand::Rng) -> u64 {
-    let (lo, hi) = ((host - 4).max(0), host + 2);
-    let candidates: Vec<u64> = X86_CORES.iter().copied().filter(|&n| (n as i64) >= lo && (n as i64) <= hi).collect();
+/// A count from [`X86_CORES`] within `[host-4, host]` (floor 4), else the nearest one <= host.
+pub fn x86_cores_for(host: i64, rng: &mut impl rand::Rng) -> u64 {
+    let lo = (host - 4).max(0);
+    let hi = if host >= 4 { host } else { 4 };
+    let candidates: Vec<u64> = X86_CORES
+        .iter()
+        .copied()
+        .filter(|&n| (n as i64) >= lo && (n as i64) <= hi)
+        .collect();
     match candidates.choose(rng) {
         Some(&v) => v,
-        None => *X86_CORES.iter().min_by_key(|&&n| (n as i64 - host).abs()).unwrap(),
+        None => {
+            if host >= 4 {
+                X86_CORES
+                    .iter()
+                    .copied()
+                    .filter(|&n| (n as i64) <= host)
+                    .min_by_key(|&n| (n as i64 - host).abs())
+                    .unwrap_or(4)
+            } else {
+                4
+            }
+        }
     }
 }
 
@@ -306,9 +331,13 @@ mod hardware_tests {
     #[test]
     fn the_randomizer_never_picks_under_four_cores_for_a_desktop() {
         let mut rng = rand::thread_rng();
-        for host in [1, 2, 3, 4, 6, 16, 64] {
+        for host in [1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 64] {
             for _ in 0..100 {
-                assert!(x86_cores_for(host, &mut rng) >= 4, "host {host}");
+                let c = x86_cores_for(host, &mut rng);
+                assert!(c >= 4, "host {host} got {c}");
+                if host >= 4 {
+                    assert!(c <= host as u64, "host {host} got {c}");
+                }
             }
         }
         for id in ["mac-m1-air13", "mac-m4-pro-mbp16", "mac-m5-mbp14"] {
@@ -319,6 +348,14 @@ mod hardware_tests {
             randomize_hardware(&mut cfg, Some(id));
             assert!(cfg["navigator"]["hardware_concurrency"].as_u64().unwrap() >= 4, "{platform}");
         }
+        // UUID profile_id still matches mac_hw_configs via _meta.gpu_preset_id.
+        let mut mac = json!({
+            "_meta": { "gpu_preset_id": "mac-m4-mbp14" },
+            "navigator": { "platform": "macOS", "hardware_concurrency": 99, "device_memory": 99 }
+        });
+        randomize_hardware(&mut mac, Some("deadbeef0123456789abcdef01234567"));
+        assert_eq!(mac["navigator"]["hardware_concurrency"], 10);
+        assert!(matches!(mac["navigator"]["device_memory"].as_u64(), Some(16 | 32)));
     }
 }
 

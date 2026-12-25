@@ -231,6 +231,27 @@ fn host_ram_bucket_gb() -> u32 {
     }
 }
 
+/// Pick an x86 logical-core count from real SMT/hybrid buckets without claiming
+/// more cores than the host has when `host >= 4` (worker-scaling probes catch
+/// overclaimed core counts on smaller hosts). Hosts under 4 cores still floor at 4.
+fn pick_x86_cores(host: u32, roll: usize) -> u32 {
+    const X86_CORES: [u32; 9] = [4, 6, 8, 12, 16, 20, 24, 28, 32];
+    let lo = host.saturating_sub(4);
+    let hi = if host >= 4 { host } else { host + 2 };
+    let cand: Vec<u32> = X86_CORES
+        .into_iter()
+        .filter(|&n| n >= lo && n <= hi)
+        .collect();
+    if cand.is_empty() {
+        X86_CORES
+            .into_iter()
+            .min_by_key(|&n| (n as i64 - host as i64).abs())
+            .unwrap()
+    } else {
+        cand[roll % cand.len()]
+    }
+}
+
 /// Pick (hardware_concurrency, device_memory): Mac → curated table, Win/Linux → host-bracketed.
 pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
     let model = payload
@@ -248,23 +269,7 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
     let (cores, mem): (u32, u32) = if let Some(pool) = mac_hw_configs(model) {
         pool[pick8() % pool.len()]
     } else if platform == "Windows" || platform == "Linux" {
-        let c = host_logical_cores();
-        // Real x86 logical-core counts (SMT + Intel hybrid); bracket host within [C-4, C+2].
-        const X86_CORES: [u32; 9] = [4, 6, 8, 12, 16, 20, 24, 28, 32];
-        let lo = c.saturating_sub(4);
-        let hi = c + 2;
-        let cand: Vec<u32> = X86_CORES
-            .into_iter()
-            .filter(|&n| n >= lo && n <= hi)
-            .collect();
-        let cores = if cand.is_empty() {
-            X86_CORES
-                .into_iter()
-                .min_by_key(|&n| (n as i64 - c as i64).abs())
-                .unwrap()
-        } else {
-            cand[pick8() % cand.len()]
-        };
+        let cores = pick_x86_cores(host_logical_cores(), pick8());
         // deviceMemory: core-tied floor and host-RAM ceiling.
         let real = host_ram_bucket_gb();
         let floor = if cores >= 12 { 16 } else { 8 };
@@ -3618,6 +3623,25 @@ mod phone_tests {
         let pv = picks.platform_version.unwrap();
         assert!(crate::platform_version::WINDOWS_PLATFORM_VERSIONS.contains(&pv.as_str()), "{pv}");
         assert!([8.0, 16.0, 32.0].contains(&picks.device_memory), "{}", picks.device_memory);
+    }
+
+    #[test]
+    fn x86_cores_never_exceed_host_when_host_has_at_least_four() {
+        for host in [4u32, 5, 6, 8, 10, 12, 16, 24, 32, 64] {
+            for roll in 0..32 {
+                let picked = crate::pick_x86_cores(host, roll);
+                assert!(picked >= 4, "host={host} picked={picked}");
+                assert!(picked <= host, "host={host} picked={picked} must not exceed host cores");
+            }
+        }
+        // Under-4-core hosts still floor at 4 so desktop profiles don't trip worker-scaling checks.
+        for host in [1u32, 2, 3] {
+            assert_eq!(crate::pick_x86_cores(host, 0), 4, "host={host}");
+        }
+        // On a 4-core host specifically, every roll picks 4 (never 6).
+        for roll in 0..16 {
+            assert_eq!(crate::pick_x86_cores(4, roll), 4);
+        }
     }
 }
 

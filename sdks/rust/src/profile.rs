@@ -117,6 +117,19 @@ impl Profile {
         self
     }
 
+    /// Use the host's real GPU instead of spoofing WebGL/WebGPU: strips `webgl`
+    /// and `webgpu` and sets `_meta.real_gpu = true` so launch keeps real WebGPU
+    /// enabled.
+    pub fn use_real_gpu(&mut self) -> &mut Self {
+        apply_real_gpu(&mut self.config);
+        self
+    }
+
+    /// Whether the profile passes through the host GPU (`_meta.real_gpu == true`).
+    pub fn uses_real_gpu(&self) -> bool {
+        config_uses_real_gpu(&self.config)
+    }
+
     pub fn platform(&self) -> String {
         self.config
             .get("navigator")
@@ -134,17 +147,7 @@ impl Profile {
     /// Whether the profile claims a DESKTOP Linux machine. Android is excluded:
     /// its platform string is Linux too, and a phone does have WebGPU.
     pub fn claims_linux_desktop(&self) -> bool {
-        if self.claims_mobile() {
-            return false;
-        }
-        let platform = self
-            .config
-            .get("navigator")
-            .and_then(|n| n.get("platform"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        platform.starts_with("linux") || platform.starts_with("x11")
+        config_claims_linux_desktop(&self.config)
     }
 
     pub fn has_webgpu(&self) -> bool {
@@ -155,6 +158,43 @@ impl Profile {
             .map(|m: &Map<String, Value>| !m.is_empty())
             .unwrap_or(false)
     }
+}
+
+/// Strip spoofed `webgl`/`webgpu` blocks and record `_meta.real_gpu = true`.
+pub fn apply_real_gpu(config: &mut Value) {
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    obj.remove("webgl");
+    obj.remove("webgpu");
+    let meta = obj
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !meta.is_object() {
+        *meta = Value::Object(Map::new());
+    }
+    if let Some(m) = meta.as_object_mut() {
+        m.insert("real_gpu".into(), Value::Bool(true));
+    }
+}
+
+/// Whether a config opts into host GPU passthrough (`_meta.real_gpu == true`).
+pub fn config_uses_real_gpu(config: &Value) -> bool {
+    config.pointer("/_meta/real_gpu").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// Whether a config claims desktop Linux (excluding Android phones).
+pub(crate) fn config_claims_linux_desktop(config: &Value) -> bool {
+    if config_claims_mobile(config) {
+        return false;
+    }
+    let platform = config
+        .get("navigator")
+        .and_then(|n| n.get("platform"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    platform.starts_with("linux") || platform.starts_with("x11")
 }
 
 /// The bundled fingerprint library (JSON files under the cache dir).
@@ -359,6 +399,7 @@ pub(crate) fn adopt_library_fields(config: &mut Value, fingerprints_dir: &Path) 
     adopt_phone_angle_webgl(config);
     adopt_phone_platform_version(config, src.as_ref(), fingerprints_dir);
     adopt_desktop_min_cores(config);
+    adopt_linux_webauthn(config);
     let Some(src) = src else { return };
     for k in ["fonts", "fonts_local"] {
         if config.get(k).is_none() {
@@ -550,6 +591,35 @@ fn adopt_desktop_min_cores(config: &mut Value) {
     }
     if let Some(1..=3) = config.pointer("/navigator/hardware_concurrency").and_then(|v| v.as_u64()) {
         config["navigator"]["hardware_concurrency"] = 4.into();
+    }
+}
+
+/// Desktop Linux has no OS-level user-verifying platform authenticator (Windows Hello / Touch ID).
+/// All bundled Linux templates shipped `webauthn.uvpa = true`; normalize desktop Linux to `false`.
+fn adopt_linux_webauthn(config: &mut Value) {
+    if config_claims_mobile(config) {
+        return;
+    }
+    if config_claims_linux_desktop(config) {
+        if let Some(obj) = config.as_object_mut() {
+            let wa = obj
+                .entry("webauthn")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !wa.is_object() {
+                *wa = Value::Object(Map::new());
+            }
+            if let Some(m) = wa.as_object_mut() {
+                m.insert("uvpa".into(), Value::Bool(false));
+            }
+        }
+        return;
+    }
+    let linux_ua = config
+        .pointer("/navigator/user_agent")
+        .and_then(|v| v.as_str())
+        .is_some_and(|ua| ua.to_ascii_lowercase().contains("x11; linux"));
+    if linux_ua && config.pointer("/webauthn/uvpa").and_then(|v| v.as_bool()) == Some(true) {
+        config["webauthn"]["uvpa"] = Value::Bool(false);
     }
 }
 
@@ -1036,5 +1106,32 @@ mod phone_tests {
         apply_screen_strategy(&mut cfg, ScreenStrategy::UseHost);
         apply_screen_strategy(&mut cfg, ScreenStrategy::CapToHost);
         assert_eq!(cfg, before);
+    }
+
+    #[test]
+    fn desktop_linux_normalizes_webauthn_uvpa_to_false() {
+        let d = lib();
+        let mut linux = json!({
+            "navigator": { "platform": "Linux", "user_agent": "Mozilla/5.0 (X11; Linux x86_64)" },
+            "webauthn": { "uvpa": true }
+        });
+        adopt_library_fields(&mut linux, &d);
+        assert_eq!(linux["webauthn"]["uvpa"], json!(false));
+
+        let mut linux_bare = json!({ "navigator": { "platform": "Linux" } });
+        adopt_library_fields(&mut linux_bare, &d);
+        assert_eq!(linux_bare["webauthn"], json!({ "uvpa": false }));
+
+        let mut win = json!({ "navigator": { "platform": "Windows" }, "webauthn": { "uvpa": true } });
+        adopt_library_fields(&mut win, &d);
+        assert_eq!(win["webauthn"]["uvpa"], json!(true));
+
+        let mut phone = json!({
+            "navigator": { "platform": "Linux armv81", "user_agent": PHONE_UA },
+            "client_hints": { "mobile": true },
+            "webauthn": { "uvpa": true }
+        });
+        adopt_library_fields(&mut phone, &d);
+        assert_eq!(phone["webauthn"]["uvpa"], json!(true));
     }
 }

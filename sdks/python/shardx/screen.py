@@ -19,16 +19,17 @@ from . import host as _host
 from .runtime import config_claims_mobile
 
 
-def apply_screen_strategy(config: dict, mode: str) -> None:
+def apply_screen_strategy(config: dict, mode: str) -> bool:
     """Mutate `config` in place per `mode`. Unknown modes are no-ops. A phone keeps
-    the handset's screen in every mode, as in the launcher (#131)."""
+    the handset's screen in every mode, as in the launcher (#131). Returns True
+    when a non-profile mode had a real host screen size available."""
     if config_claims_mobile(config):
-        return
+        return False
     # No host info — every mode degrades to no-op rather than risk a wrong write.
     host = None if mode == "profile" else _host.host_screen_size()
     scale_fn = None if mode == "profile" else getattr(_host, "host_screen_scale", None)
     host_scale = scale_fn() if callable(scale_fn) else None
-    apply_screen_strategy_with_host(config, mode, host, host_scale)
+    return apply_screen_strategy_with_host(config, mode, host, host_scale)
 
 
 def apply_screen_strategy_with_host(
@@ -36,10 +37,12 @@ def apply_screen_strategy_with_host(
     mode: str,
     host: Optional[Tuple[int, int]],
     host_scale: Optional[float] = None,
-) -> None:
-    """Mutate `config` in place using explicit `(host_w, host_h)` and `host_scale`."""
+) -> bool:
+    """Mutate `config` in place using explicit `(host_w, host_h)` and `host_scale`.
+    Returns True when `mode != "profile"` and `host` was provided."""
     if config_claims_mobile(config):
-        return
+        return False
+    applied_host = mode != "profile" and host is not None
     if host is not None:
         host_w, host_h = host
         if mode == "cap_to_host":
@@ -50,7 +53,9 @@ def apply_screen_strategy_with_host(
         scr = config.get("screen")
         if isinstance(scr, dict):
             scr["device_pixel_ratio"] = host_scale
+    fill_window_from_screen(config)
     fit_window_to_screen(config)
+    return applied_host
 
 
 def _int(v: Any) -> int:
@@ -58,6 +63,53 @@ def _int(v: Any) -> int:
         return int(v or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def fill_window_from_screen(config: dict) -> bool:
+    """Derive a desktop `window` block from `screen` when `window` is missing or
+    names no positive outer dimensions — mirrors `fill_window_from_screen` in
+    `src-tauri/src/launch.rs`. Preserves extra keys such as `keep_focus`."""
+    if config_claims_mobile(config):
+        return False
+    scr = config.get("screen")
+    if not isinstance(scr, dict):
+        return False
+    w, h = _int(scr.get("width")), _int(scr.get("height"))
+    if w <= 0 or h <= 0:
+        return False
+    existing = config.get("window")
+    if isinstance(existing, dict) and _int(existing.get("outer_width")) > 0 and _int(existing.get("outer_height")) > 0:
+        return False
+    raw_aw, raw_ah = _int(scr.get("avail_width")), _int(scr.get("avail_height"))
+    avail_w = max(1, min(raw_aw if raw_aw > 0 else w, w))
+    avail_h = max(1, min(raw_ah if raw_ah > 0 else h, h))
+    outer_h = max(avail_h - 1, 1)
+    win = existing if isinstance(existing, dict) else _win(config)
+    win["outer_width"] = avail_w
+    win["outer_height"] = outer_h
+    win["inner_width"] = avail_w
+    win["inner_height"] = max(outer_h - 87, 1)
+    return True
+
+
+def real_screen_window_size(config: dict) -> Optional[Tuple[int, int]]:
+    """Fitted landscape window size for `--window-size=W,H` when `--shardx-real-screen`
+    is passed. Uses `window.outer_width`/`outer_height`, falling back to
+    `screen.avail_width` x `screen.avail_height - 1`."""
+    win = config.get("window")
+    if isinstance(win, dict):
+        ow, oh = _int(win.get("outer_width")), _int(win.get("outer_height"))
+        if ow > 0 and oh > 0:
+            return (ow, oh)
+    scr = config.get("screen")
+    if isinstance(scr, dict):
+        w, h = _int(scr.get("width")), _int(scr.get("height"))
+        raw_aw, raw_ah = _int(scr.get("avail_width")), _int(scr.get("avail_height"))
+        aw = min(raw_aw, w) if (raw_aw > 0 and w > 0) else (raw_aw if raw_aw > 0 else w)
+        ah = min(raw_ah, h) if (raw_ah > 0 and h > 0) else (raw_ah if raw_ah > 0 else h)
+        if aw > 0 and ah > 0:
+            return (aw, max(ah - 1, 1))
+    return None
 
 
 def fit_window_to_screen(config: dict) -> bool:

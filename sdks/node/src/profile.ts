@@ -77,6 +77,22 @@ export class Profile {
     return this;
   }
 
+  /**
+   * Use the host's real GPU instead of spoofing WebGL/WebGPU: strips `webgl`
+   * and `webgpu` and sets `_meta.real_gpu = true` so launch keeps real WebGPU
+   * enabled (avoids GPU/shader-math contradictions on mismatched or software
+   * GPUs).
+   */
+  useRealGpu(): this {
+    applyRealGpu(this.config);
+    return this;
+  }
+
+  /** Whether the profile passes through the host GPU (`_meta.real_gpu === true`). */
+  get usesRealGpu(): boolean {
+    return configUsesRealGpu(this.config);
+  }
+
   get platform(): string {
     const nav = this.config["navigator"] as Record<string, unknown> | undefined;
     return (nav?.["platform"] as string | undefined) ?? "";
@@ -89,9 +105,7 @@ export class Profile {
 
   /** Desktop Linux. Android is excluded: its platform is Linux too, and a phone has WebGPU. */
   get claimsLinuxDesktop(): boolean {
-    if (this.claimsMobile) return false;
-    const p = this.platform.toLowerCase();
-    return p.startsWith("linux") || p.startsWith("x11");
+    return configClaimsLinuxDesktop(this.config);
   }
 
   get hasWebGPU(): boolean {
@@ -100,6 +114,28 @@ export class Profile {
     const limits = wgp["limits"];
     return !!(limits && typeof limits === "object" && Object.keys(limits as object).length > 0);
   }
+}
+
+/** Mutates in-place: strip spoofed `webgl`/`webgpu` blocks and record `_meta.real_gpu = true`. */
+export function applyRealGpu(config: Record<string, unknown>): void {
+  delete config["webgl"];
+  delete config["webgpu"];
+  const meta = isObj(config["_meta"]) ? (config["_meta"] as Obj) : ((config["_meta"] = {}) as Obj);
+  meta["real_gpu"] = true;
+}
+
+/** Whether a config opts into host GPU passthrough (`_meta.real_gpu === true`). */
+export function configUsesRealGpu(config: Record<string, unknown>): boolean {
+  const meta = config["_meta"];
+  return isObj(meta) && meta["real_gpu"] === true;
+}
+
+/** Whether a config claims desktop Linux (excluding Android phones). */
+export function configClaimsLinuxDesktop(config: Record<string, unknown>): boolean {
+  if (configClaimsMobile(config)) return false;
+  const nav = config["navigator"] as Record<string, unknown> | undefined;
+  const p = String(nav?.["platform"] ?? "").toLowerCase();
+  return p.startsWith("linux") || p.startsWith("x11");
 }
 
 /** Whether a config claims a phone: the engine's three signals, in its order. */
@@ -259,6 +295,7 @@ export function adoptLibraryFields(config: Record<string, unknown>, fingerprints
   adoptPhoneAngleWebgl(config);
   adoptPhonePlatformVersion(config, src, fingerprintsDir);
   adoptDesktopMinCores(config);
+  adoptLinuxWebauthn(config);
   if (!src) return;
   for (const k of ["fonts", "fonts_local"]) {
     if (config[k] === undefined && src[k] !== undefined) config[k] = src[k];
@@ -373,6 +410,22 @@ function adoptDesktopMinCores(config: Obj): void {
   if (configClaimsMobile(config) || !isObj(nav)) return;
   const n = nav["hardware_concurrency"];
   if (Number.isInteger(n) && (n as number) >= 1 && (n as number) <= 3) nav["hardware_concurrency"] = 4;
+}
+
+/** Desktop Linux has no OS-level user-verifying platform authenticator (Windows Hello / Touch ID).
+ * All bundled Linux templates shipped `webauthn.uvpa = true`; normalize desktop Linux to `false`. */
+function adoptLinuxWebauthn(config: Obj): void {
+  if (configClaimsMobile(config)) return;
+  if (configClaimsLinuxDesktop(config)) {
+    const wa = isObj(config["webauthn"]) ? (config["webauthn"] as Obj) : ((config["webauthn"] = {}) as Obj);
+    wa["uvpa"] = false;
+    return;
+  }
+  const nav = config["navigator"];
+  const ua = isObj(nav) && typeof nav["user_agent"] === "string" ? nav["user_agent"].toLowerCase() : "";
+  if (ua.includes("x11; linux") && isObj(config["webauthn"]) && config["webauthn"]["uvpa"] === true) {
+    config["webauthn"]["uvpa"] = false;
+  }
 }
 
 /** GPU makers whose bare driver strings the Android templates carried before 19.11. */

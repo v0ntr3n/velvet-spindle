@@ -30,6 +30,8 @@ struct Secret {
     extensions: Vec<String>,
     screen_custom: bool,
     android_media: bool,
+    #[serde(default)]
+    real_gpu: bool,
 }
 
 pub(in crate::space) fn is_protected(stored: &StoredProfile) -> bool {
@@ -46,6 +48,7 @@ pub(in crate::space) fn shows_secrets(stored: &StoredProfile) -> bool {
         || !m.extensions.is_empty()
         || m.screen_custom
         || m.android_media
+        || m.real_gpu
 }
 
 pub(in crate::space) fn data_path(id: &str) -> Result<PathBuf> {
@@ -83,6 +86,7 @@ fn stub_of(full: &StoredProfile, key: &DataKey, lock: &seal::Lock) -> Result<Sto
         extensions: full.meta.extensions.clone(),
         screen_custom: full.meta.screen_custom,
         android_media: full.meta.android_media,
+        real_gpu: full.meta.real_gpu,
     };
     let blob = seal::seal_blob(&full.meta.id, key, "profile", &serde_json::to_vec(&secret)?)?;
     let meta = StoredMeta {
@@ -92,6 +96,7 @@ fn stub_of(full: &StoredProfile, key: &DataKey, lock: &seal::Lock) -> Result<Sto
         extensions: Vec::new(),
         screen_custom: false,
         android_media: false,
+        real_gpu: false,
         lock: Some(lock.clone()),
         ..full.meta.clone()
     };
@@ -118,6 +123,7 @@ fn full_of(stub: &StoredProfile, key: &DataKey) -> Result<StoredProfile> {
         extensions: secret.extensions,
         screen_custom: secret.screen_custom,
         android_media: secret.android_media,
+        real_gpu: secret.real_gpu,
         ..stub.meta.clone()
     };
     Ok(StoredProfile { meta, config })
@@ -319,11 +325,14 @@ mod tests {
         let (mut full, key) = unlock("a3", "long enough").unwrap();
         full.config.insert("notes".into(), "edited".into());
         full.meta.folder = "ignored".into();
+        full.meta.real_gpu = true;
         save_full(&full, &key).unwrap();
         let stub = profile::load_raw("a3").unwrap();
         assert_eq!(stub.meta.folder, "Work", "the folder belongs to set_folder");
+        assert!(!stub.meta.real_gpu, "real_gpu stays sealed in stub");
         assert!(!shows_secrets(&stub));
         let (again, _) = unlock("a3", "long enough").unwrap();
         assert_eq!(again.config.get("notes").unwrap(), "edited");
+        assert!(again.meta.real_gpu, "real_gpu restored on unlock");
     }
 }

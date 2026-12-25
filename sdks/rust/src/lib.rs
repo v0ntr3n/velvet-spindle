@@ -58,30 +58,40 @@ use rand::seq::SliceRandom;
 use serde_json::Value;
 
 pub use auto_resolve::{has_auto_fields, resolve_auto_fields};
-pub use browser::{Browser, BrowserSession, LaunchOptions, WebRtcMode};
+pub use browser::{
+    build_browser_env, build_launch_args, valid_iana_timezone, Browser, BrowserSession,
+    BuildLaunchArgsInput, LaunchOptions, WebRtcMode,
+};
 #[cfg(feature = "control")]
 pub use chromiumoxide;
 #[cfg(feature = "control")]
-pub use control::Session;
+pub use control::{Session, StealthCdp};
 #[cfg(feature = "control")]
 pub use motion::Motion;
 pub use geo::{geo_check_via, GeoInfo};
 pub use host::{host_logical_cores, host_ram_bucket_gb, host_ram_gb, host_screen_scale, host_screen_size, Size};
-pub use profile::{apply_engine_version, user_data_dir, FingerprintLibrary, Profile};
+pub use profile::{
+    apply_engine_version, apply_real_gpu, config_uses_real_gpu, user_data_dir, FingerprintLibrary,
+    Profile,
+};
 pub use proxy::{
     parse_proxy, probe_proxy, probe_tls, probe_udp, probe_udp_reach, proxy_tls_args, proxy_to_arg, proxy_to_arg_tls,
     ParsedProxy, ProxyProbe, ProxyScheme, TlsReach, UdpReach,
 };
 pub use proxy_tls::TlsTrust;
 pub use randomize::{
-    mac_hw_configs, randomize_device_claims, randomize_hardware, randomize_platform_version, settle_platform_version,
-    LINUX_PLATFORM_VERSIONS, MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, X86_CORES,
+    mac_hw_configs, randomize_device_claims, randomize_hardware, randomize_platform_version,
+    settle_platform_version, x86_cores_for, LINUX_PLATFORM_VERSIONS, MACOS_PLATFORM_VERSIONS,
+    WINDOWS_PLATFORM_VERSIONS, X86_CORES,
 };
 pub use runtime::{
     default_cache_dir, host_spec, Archive, HostSpec, ProgressCb, Runtime, CHROMIUM_VERSION,
     PUB_BASE,
 };
-pub use screen::{apply_screen_strategy, apply_screen_strategy_with_host, default_screen_mode_for, ScreenStrategy};
+pub use screen::{
+    apply_screen_strategy, apply_screen_strategy_with_host, default_screen_mode_for,
+    fill_window_from_screen, fit_window_to_screen, real_screen_window_size, ScreenStrategy,
+};
 
 /// Construction options for [`ShardX`].
 #[derive(Default)]
@@ -198,33 +208,11 @@ impl ShardX {
         refresh_rate: Option<u32>,
     ) -> Result<Profile> {
         self.runtime.install(false).await?;
-        let mut config = match template {
-            Some(id) => self.library.load(id)?.config,
-            None => self.random_profile(None).await?.config,
+        let src = match template {
+            Some(id) => self.library.load(id)?,
+            None => self.random_profile(None).await?,
         };
-        let id = new_profile_id();
-        // Seed hardware by the new id so the pick is stable across reopens.
-        randomize_hardware(&mut config, Some(&id));
-        randomize_platform_version(&mut config);
-        randomize_device_claims(&mut config);
-        if let Some(hz) = refresh_rate {
-            if !(24..=480).contains(&hz) {
-                anyhow::bail!("refresh_rate must be 24..480, got {hz}");
-            }
-            let obj = config
-                .as_object_mut()
-                .ok_or_else(|| anyhow!("fingerprint config is not an object"))?;
-            let screen = obj
-                .entry("screen")
-                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-            match screen.as_object_mut() {
-                Some(o) => {
-                    o.insert("refresh_rate".into(), serde_json::json!(hz));
-                }
-                None => anyhow::bail!("`screen` is not an object"),
-            }
-        }
-        let profile = Profile::new(config, Some(id));
+        let profile = prepare_created_profile(src, refresh_rate)?;
         self.save_profile(&profile)?;
         Ok(profile)
     }
@@ -438,5 +426,102 @@ mod delete_profile_tests {
         let d = profile(&sdk.runtime.profiles_root());
         fs::set_permissions(d.join("Default").join("Network"), fs::Permissions::from_mode(0o500)).unwrap();
         assert!(sdk.delete_profile(&"a".repeat(32)).is_err());
+    }
+}
+
+fn prepare_created_profile(src: Profile, refresh_rate: Option<u32>) -> Result<Profile> {
+    let preset_id = src.id;
+    let mut config = src.config;
+    let id = new_profile_id();
+    {
+        let obj = config
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("fingerprint config is not an object"))?;
+        let meta = obj
+            .entry("_meta")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !meta.is_object() {
+            *meta = Value::Object(serde_json::Map::new());
+        }
+        if let Some(m) = meta.as_object_mut() {
+            m.insert("gpu_preset_id".into(), Value::String(preset_id.clone()));
+        }
+        // Match launcher `merge_library_fingerprint`: launch-time auto-resolve fills
+        // timezone / language / geolocation from the bound proxy (or direct geo).
+        obj.insert("timezone".into(), Value::String("auto".into()));
+        let nav = obj
+            .entry("navigator")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !nav.is_object() {
+            *nav = Value::Object(serde_json::Map::new());
+        }
+        if let Some(n) = nav.as_object_mut() {
+            n.insert("language".into(), Value::String("auto".into()));
+            n.remove("accept_language");
+            n.remove("languages");
+        }
+        obj.insert("icu_locale".into(), Value::Null);
+        obj.insert("geolocation".into(), serde_json::json!({ "mode": "auto" }));
+    }
+    // Pass the library template id (not the random UUID) so mac_hw_configs matches.
+    randomize_hardware(&mut config, Some(&preset_id));
+    randomize_platform_version(&mut config);
+    randomize_device_claims(&mut config);
+    if let Some(hz) = refresh_rate {
+        if !(24..=480).contains(&hz) {
+            anyhow::bail!("refresh_rate must be 24..480, got {hz}");
+        }
+        let obj = config
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("fingerprint config is not an object"))?;
+        let screen = obj
+            .entry("screen")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        match screen.as_object_mut() {
+            Some(o) => {
+                o.insert("refresh_rate".into(), serde_json::json!(hz));
+            }
+            None => anyhow::bail!("`screen` is not an object"),
+        }
+    }
+    Ok(Profile::new(config, Some(id)))
+}
+
+#[cfg(test)]
+mod create_profile_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_profile_defaults_auto_fields_sets_preset_id_and_randomizes_macos_hw() {
+        let src = Profile::new(
+            json!({
+                "name": "mac-m4-mbp14",
+                "timezone": "Europe/Warsaw",
+                "icu_locale": "pl-PL",
+                "navigator": {
+                    "platform": "macOS",
+                    "language": "pl-PL",
+                    "accept_language": "pl-PL,pl;q=0.9",
+                    "languages": ["pl-PL", "pl"],
+                    "hardware_concurrency": 99,
+                    "device_memory": 99
+                },
+                "webgl": { "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)" }
+            }),
+            Some("mac-m4-mbp14".into()),
+        );
+        let p = prepare_created_profile(src, Some(120)).unwrap();
+        assert_ne!(p.id, "mac-m4-mbp14");
+        assert_eq!(p.config["timezone"], "auto");
+        assert!(p.config["icu_locale"].is_null());
+        assert_eq!(p.config["geolocation"], json!({ "mode": "auto" }));
+        assert_eq!(p.config["navigator"]["language"], "auto");
+        assert!(p.config["navigator"].get("accept_language").is_none());
+        assert!(p.config["navigator"].get("languages").is_none());
+        assert_eq!(p.config["_meta"]["gpu_preset_id"], "mac-m4-mbp14");
+        assert_eq!(p.config["navigator"]["hardware_concurrency"], 10);
+        assert!(matches!(p.config["navigator"]["device_memory"].as_u64(), Some(16 | 32)));
+        assert_eq!(p.config["screen"]["refresh_rate"], 120);
     }
 }

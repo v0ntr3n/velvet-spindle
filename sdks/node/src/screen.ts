@@ -14,12 +14,12 @@ import { configClaimsMobile } from "./profile.js";
 
 export type ScreenStrategy = "profile" | "cap_to_host" | "use_host";
 
-export function applyScreenStrategy(cfg: Record<string, unknown>, mode: ScreenStrategy | string): void {
+export function applyScreenStrategy(cfg: Record<string, unknown>, mode: ScreenStrategy | string): boolean {
   // A phone keeps the handset's screen in every mode, as in the launcher (#131).
-  if (configClaimsMobile(cfg)) return;
+  if (configClaimsMobile(cfg)) return false;
   const host = mode === "profile" ? null : hostScreenSize();
   const scale = mode === "profile" ? null : hostScreenScale();
-  applyScreenStrategyWithHost(cfg, mode, host, scale);
+  return applyScreenStrategyWithHost(cfg, mode, host, scale);
 }
 
 export function applyScreenStrategyWithHost(
@@ -27,8 +27,9 @@ export function applyScreenStrategyWithHost(
   mode: ScreenStrategy | string,
   host: readonly [number, number] | null,
   hostScale: number | null = null,
-): void {
-  if (configClaimsMobile(cfg)) return;
+): boolean {
+  if (configClaimsMobile(cfg)) return false;
+  const appliedHost = mode !== "profile" && host !== null;
   if (host) {
     const [hw, hh] = host;
     if (mode === "cap_to_host") capToHost(cfg, hw, hh);
@@ -40,12 +41,72 @@ export function applyScreenStrategyWithHost(
       (scr as Record<string, unknown>)["device_pixel_ratio"] = hostScale;
     }
   }
+  fillWindowFromScreen(cfg);
   fitWindowToScreen(cfg);
+  return appliedHost;
 }
 
 function asInt(v: unknown): number {
   const n = typeof v === "number" ? v : Number(v);
   return Number.isFinite(n) ? Math.floor(n) : 0;
+}
+
+/**
+ * Derive a desktop `window` block from `screen` when `window` is missing or
+ * names no positive outer dimensions — mirrors `fill_window_from_screen` in
+ * `src-tauri/src/launch.rs`. Preserves extra keys such as `keep_focus`.
+ */
+export function fillWindowFromScreen(cfg: Record<string, unknown>): boolean {
+  if (configClaimsMobile(cfg)) return false;
+  const scr = cfg["screen"] as Record<string, unknown> | undefined;
+  if (!scr || typeof scr !== "object" || Array.isArray(scr)) return false;
+  const w = asInt(scr["width"]);
+  const h = asInt(scr["height"]);
+  if (w <= 0 || h <= 0) return false;
+  const existing = cfg["window"] as Record<string, unknown> | undefined;
+  if (existing && typeof existing === "object" && !Array.isArray(existing)
+      && asInt(existing["outer_width"]) > 0 && asInt(existing["outer_height"]) > 0) {
+    return false;
+  }
+  const rawAw = asInt(scr["avail_width"]);
+  const rawAh = asInt(scr["avail_height"]);
+  const availW = Math.max(1, Math.min(rawAw > 0 ? rawAw : w, w));
+  const availH = Math.max(1, Math.min(rawAh > 0 ? rawAh : h, h));
+  const outerH = Math.max(availH - 1, 1);
+  const win: Record<string, unknown> = existing && typeof existing === "object" && !Array.isArray(existing)
+    ? existing
+    : (cfg["window"] = {}) as Record<string, unknown>;
+  win["outer_width"] = availW;
+  win["outer_height"] = outerH;
+  win["inner_width"] = availW;
+  win["inner_height"] = Math.max(outerH - 87, 1);
+  return true;
+}
+
+/**
+ * Fitted landscape window size for `--window-size=W,H` when `--shardx-real-screen`
+ * is passed (which bypasses the engine's auto-applied `--window-size`). Uses
+ * `window.outer_width`/`outer_height`, falling back to `screen.avail_width` ×
+ * `screen.avail_height - 1`.
+ */
+export function realScreenWindowSize(cfg: Record<string, unknown>): readonly [number, number] | null {
+  const win = cfg["window"] as Record<string, unknown> | undefined;
+  if (win && typeof win === "object" && !Array.isArray(win)) {
+    const ow = asInt(win["outer_width"]);
+    const oh = asInt(win["outer_height"]);
+    if (ow > 0 && oh > 0) return [ow, oh];
+  }
+  const scr = cfg["screen"] as Record<string, unknown> | undefined;
+  if (scr && typeof scr === "object" && !Array.isArray(scr)) {
+    const w = asInt(scr["width"]);
+    const h = asInt(scr["height"]);
+    const rawAw = asInt(scr["avail_width"]);
+    const rawAh = asInt(scr["avail_height"]);
+    const aw = rawAw > 0 ? (w > 0 ? Math.min(rawAw, w) : rawAw) : w;
+    const ah = rawAh > 0 ? (h > 0 ? Math.min(rawAh, h) : rawAh) : h;
+    if (aw > 0 && ah > 0) return [aw, Math.max(ah - 1, 1)];
+  }
+  return null;
 }
 
 /** A window bigger than its screen's work area shrinks to fit (#215), as the launcher's

@@ -97,25 +97,37 @@ export class ShardX {
    *  slowed, so a rate above the host's panel runs at the panel's. */
   async createProfile(
     template?: string,
-    opts: { platform?: string; refreshRate?: number } = {},
+    opts: { platform?: string; refreshRate?: number; realGpu?: boolean } = {},
   ): Promise<Profile> {
     await this.runtime.install();
     const src = template == null
       ? await this.randomProfile({ platform: opts.platform })
       : this.library.load(template);
+    const presetId = src.id;
     const id = randomUUID().replace(/-/g, "");
     const profile = new Profile(src.config, id);   // ctor deep-clones
-    // Seed hardware by the new id so the pick is stable across reopens.
-    randomizeHardware(profile.config, id);
+    const cfg = profile.config as Record<string, any>;
+    cfg._meta = { ...(cfg._meta && typeof cfg._meta === "object" ? cfg._meta : {}), gpu_preset_id: presetId };
+    // Match launcher `merge_library_fingerprint`: launch-time auto-resolve fills
+    // timezone / language / geolocation from the bound proxy (or direct geo).
+    cfg.timezone = "auto";
+    if (!cfg.navigator || typeof cfg.navigator !== "object") cfg.navigator = {};
+    cfg.navigator.language = "auto";
+    delete cfg.navigator.accept_language;
+    delete cfg.navigator.languages;
+    cfg.icu_locale = null;
+    cfg.geolocation = { mode: "auto" };
+    // Pass the library template id (not the random UUID) so MAC_HW_CONFIGS matches.
+    randomizeHardware(profile.config, presetId);
     randomizePlatformVersion(profile.config);
     randomizeDeviceClaims(profile.config);
     if (opts.refreshRate != null) {
       if (!Number.isInteger(opts.refreshRate) || opts.refreshRate < 24 || opts.refreshRate > 480) {
         throw new Error(`refreshRate must be an integer 24..480, got ${opts.refreshRate}`);
       }
-      const cfg = profile.config as Record<string, any>;
       cfg.screen = { ...(cfg.screen || {}), refresh_rate: opts.refreshRate };
     }
+    if (opts.realGpu) profile.useRealGpu();
     this.saveProfile(profile);
     return profile;
   }
@@ -267,9 +279,9 @@ export class ShardX {
 
 export { Runtime, defaultCacheDir, PUB_BASE, CHROMIUM_VERSION, hostSpec } from "./runtime.js";
 export type { ProgressCb, HostSpec, Archive } from "./runtime.js";
-export { Profile, FingerprintLibrary, userDataDir, applyEngineVersion } from "./profile.js";
-export { Browser, BrowserSession } from "./browser.js";
-export type { LaunchOptions, WebRtcMode, ScreenMode } from "./browser.js";
+export { Profile, FingerprintLibrary, userDataDir, applyEngineVersion, applyRealGpu, configUsesRealGpu } from "./profile.js";
+export { Browser, BrowserSession, validIanaTimezone, buildBrowserEnv, buildLaunchArgs } from "./browser.js";
+export type { LaunchOptions, BuildLaunchArgsInput, WebRtcMode, ScreenMode } from "./browser.js";
 export { parseProxy, probeProxy, probeTls, probeUdp, probeUdpReach, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach } from "./proxy.js";
 export type { ParsedProxy, TlsReach, UdpReach } from "./proxy.js";
 export { checksProxyRoots, PROXY_TLS_MARKER } from "./engineCaps.js";
@@ -278,7 +290,7 @@ export {
 } from "./proxyTls.js";
 export type { ProxyTlsOptions, ProxyTlsSticky, ProxyTlsTrust } from "./proxyTls.js";
 export {
-  randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, settlePlatformVersion,
+  randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, settlePlatformVersion, x86CoresFor,
   MAC_HW_CONFIGS, X86_CORES,
   MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS,
 } from "./randomize.js";
@@ -286,10 +298,12 @@ export {
   hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize, hostScreenScale,
 } from "./host.js";
 export type { Size } from "./host.js";
-export { applyScreenStrategy, applyScreenStrategyWithHost, defaultScreenModeFor } from "./screen.js";
+export { applyScreenStrategy, applyScreenStrategyWithHost, defaultScreenModeFor, fillWindowFromScreen, fitWindowToScreen, realScreenWindowSize } from "./screen.js";
 export type { ScreenStrategy } from "./screen.js";
 export { geoCheckVia } from "./geo.js";
 export type { GeoInfo, GeoProvider } from "./geo.js";
 export { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
+export type { GeoLookup } from "./autoResolve.js";
 export { Motion } from "./motion.js";
 export type { MouseButton, ScreenAngle, OrientationResult } from "./motion.js";
+export { StealthCdp } from "./stealthCdp.js";

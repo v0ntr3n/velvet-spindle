@@ -135,7 +135,7 @@ def _host_timezone() -> Optional[str]:
 
 
 def _host_locale() -> str:
-    for var in ("LANG", "LC_ALL", "LC_MESSAGES"):
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
         v = os.environ.get(var, "")
         if not v:
             continue
@@ -145,10 +145,15 @@ def _host_locale() -> str:
     return "en-US"
 
 
-def resolve_auto_fields(cfg: dict, proxy: Optional[ParsedProxy]) -> Optional[GeoInfo]:
+def resolve_auto_fields(
+    cfg: dict,
+    proxy: Optional[ParsedProxy],
+    geo_lookup=None,
+) -> Optional[GeoInfo]:
     """Apply the launcher's "auto" resolution. Returns the GeoInfo that
-    actually fed the resolution (or None when both proxy + direct probes
-    failed and the host fallback was used)."""
+    actually fed the resolution (or None when lookup failed and fallback was
+    used). When a proxy is bound and proxy geo fails, falls back to UTC / en-US
+    — never falls back to a direct lookup or host timezone/locale."""
     want_tz   = cfg.get("timezone") == "auto"
     want_lang = (cfg.get("navigator") or {}).get("language") == "auto"
     geo_dict  = cfg.get("geolocation") or {}
@@ -156,16 +161,16 @@ def resolve_auto_fields(cfg: dict, proxy: Optional[ParsedProxy]) -> Optional[Geo
     if not (want_tz or want_lang or want_geo):
         return None
 
+    lookup = geo_lookup or geo_check_via
     geo: Optional[GeoInfo] = None
     if proxy is not None:
         try:
-            geo = geo_check_via(proxy)
+            geo = lookup(proxy)
         except Exception:
             geo = None
-    if geo is None:
-        # Direct fallback (also the path for no-proxy launches).
+    else:
         try:
-            geo = geo_check_via(None)
+            geo = lookup(None)
         except Exception:
             geo = None
 
@@ -175,8 +180,14 @@ def resolve_auto_fields(cfg: dict, proxy: Optional[ParsedProxy]) -> Optional[Geo
         # table — NOT the host TZ (would leak the launcher's real zone).
         resolved_tz = geo.timezone or _country_to_timezone(geo.country_code)
         resolved_locale = _country_to_locale(geo.country_code)
-        lat = geo.latitude if geo.latitude != 0.0 else None
-        lng = geo.longitude if geo.longitude != 0.0 else None
+        has_coords = not (geo.latitude == 0.0 and geo.longitude == 0.0)
+        lat = geo.latitude if has_coords else None
+        lng = geo.longitude if has_coords else None
+    elif proxy is not None:
+        # A profile behind a proxy must never fall back to this computer's clock or IP.
+        resolved_tz = "UTC"
+        resolved_locale = "en-US"
+        lat = lng = None
     else:
         resolved_tz = _host_timezone() or "UTC"
         resolved_locale = _host_locale()

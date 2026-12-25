@@ -219,12 +219,32 @@ export function settlePlatformVersion(cfg: Record<string, unknown>): boolean {
   return changed;
 }
 
+/** Pick an x86 logical-core count from `X86_CORES` within `[host-4, host]` (floor 4). */
+export function x86CoresFor(hostCores: number): number {
+  const lo = Math.max(0, hostCores - 4);
+  const hi = hostCores >= 4 ? hostCores : 4;
+  const candidates = X86_CORES.filter((n) => n >= lo && n <= hi);
+  if (candidates.length > 0) return pickRandom(candidates);
+  const capped = hostCores >= 4 ? X86_CORES.filter((n) => n <= hostCores) : X86_CORES;
+  const pool = capped.length > 0 ? capped : X86_CORES;
+  return pool.reduce((best, n) =>
+    Math.abs(n - hostCores) < Math.abs(best - hostCores) ? n : best, pool[0]);
+}
+
+function macHwKey(cfg: Record<string, unknown>, profileId?: string): string | undefined {
+  const meta = cfg["_meta"] as Record<string, unknown> | undefined;
+  for (const key of [profileId, meta?.["gpu_preset_id"], cfg["name"]]) {
+    if (typeof key === "string" && key in MAC_HW_CONFIGS) return key;
+  }
+  return undefined;
+}
+
 /**
  * Mutates in-place: pick fresh (hardware_concurrency, device_memory).
  *
- * macOS: curated MAC_HW_CONFIGS table by profile id.
- * Windows / Linux: bracket the host CPU count within [C-4, C+2] from
- * X86_CORES; floor device_memory by core count (>=12 → 16, else 8) and
+ * macOS: curated MAC_HW_CONFIGS table by template/preset id.
+ * Windows / Linux: bracket the host CPU count within `[C-4, C]` (never under 4)
+ * from X86_CORES; floor device_memory by core count (>=12 → 16, else 8) and
  * cap by `hostRamBucketGb()`.
  */
 export function randomizeHardware(cfg: Record<string, unknown>, profileId?: string): void {
@@ -232,19 +252,12 @@ export function randomizeHardware(cfg: Record<string, unknown>, profileId?: stri
   let cores: number;
   let mem: number;
 
-  if (plat === "macOS" && profileId && profileId in MAC_HW_CONFIGS) {
-    [cores, mem] = pickRandom(MAC_HW_CONFIGS[profileId]);
+  if (plat === "macOS") {
+    const key = macHwKey(cfg, profileId);
+    if (!key) return;
+    [cores, mem] = pickRandom(MAC_HW_CONFIGS[key]);
   } else if (plat === "Windows" || plat === "Linux") {
-    const c = hostLogicalCores();
-    const lo = Math.max(0, c - 4);
-    const hi = c + 2;
-    const candidates = X86_CORES.filter((n) => n >= lo && n <= hi);
-    if (candidates.length > 0) {
-      cores = pickRandom(candidates);
-    } else {
-      cores = X86_CORES.reduce((best, n) =>
-        Math.abs(n - c) < Math.abs(best - c) ? n : best, X86_CORES[0]);
-    }
+    cores = x86CoresFor(hostLogicalCores());
     const real = hostRamBucketGb();
     const floor = cores >= 12 ? 16 : 8;
     const memCand = [8, 16, 32].filter((m) => m >= floor && m <= real);
