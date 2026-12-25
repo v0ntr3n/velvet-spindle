@@ -1,21 +1,21 @@
 """Screen strategies — three modes that match what the launcher does
 in `clamp_screen_to_real_display` (`src-tauri/src/lib.rs`):
 
-* `"profile"`   — keep whatever the fingerprint claims.
+* `"profile"`     — keep whatever the fingerprint claims.
 * `"cap_to_host"` — macOS default. Scale `screen.*` and `window.*` down
-  if the host monitor is smaller than the FP claim; no-op otherwise.
-* `"use_host"`  — Win/Linux default. Overwrite `screen.*` with the host
-  display, subtract a small taskbar inset for avail_height, write
-  matching window outer/inner sizes.
+  if the host monitor is smaller than the FP claim; no-op on size otherwise.
+* `"use_host"`    — Win/Linux default. Overwrite `screen.*` with the host
+  display, keeping/deriving taskbar insets by profile OS.
 
-All modes leave DPR / color_depth / orientation / etc. untouched, and in
-every mode a window bigger than its screen is fitted (`fit_window_to_screen`).
+Non-profile modes sync `device_pixel_ratio` to the host scale when readable,
+and in every mode a window bigger than its screen is fitted (`fit_window_to_screen`).
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Optional, Tuple
 
-from .host import host_screen_size
+from . import host as _host
 from .runtime import config_claims_mobile
 
 
@@ -25,13 +25,31 @@ def apply_screen_strategy(config: dict, mode: str) -> None:
     if config_claims_mobile(config):
         return
     # No host info — every mode degrades to no-op rather than risk a wrong write.
-    host = None if mode == "profile" else host_screen_size()
+    host = None if mode == "profile" else _host.host_screen_size()
+    scale_fn = None if mode == "profile" else getattr(_host, "host_screen_scale", None)
+    host_scale = scale_fn() if callable(scale_fn) else None
+    apply_screen_strategy_with_host(config, mode, host, host_scale)
+
+
+def apply_screen_strategy_with_host(
+    config: dict,
+    mode: str,
+    host: Optional[Tuple[int, int]],
+    host_scale: Optional[float] = None,
+) -> None:
+    """Mutate `config` in place using explicit `(host_w, host_h)` and `host_scale`."""
+    if config_claims_mobile(config):
+        return
     if host is not None:
         host_w, host_h = host
         if mode == "cap_to_host":
             _cap_to_host(config, host_w, host_h)
         elif mode == "use_host":
             _use_host(config, host_w, host_h)
+    if mode != "profile" and host_scale is not None and math.isfinite(host_scale) and host_scale > 0:
+        scr = config.get("screen")
+        if isinstance(scr, dict):
+            scr["device_pixel_ratio"] = host_scale
     fit_window_to_screen(config)
 
 
@@ -133,12 +151,20 @@ def _cap_to_host(config: dict, host_w: int, host_h: int) -> None:
 
 
 def _use_host(config: dict, host_w: int, host_h: int) -> None:
-    import sys
-    taskbar_h = 40 if sys.platform == "win32" else 0
-    avail_w = host_w
-    avail_h = max(1, host_h - taskbar_h)
-
     scr = _scr(config)
+    fp_w = _int(scr.get("width"))
+    fp_h = _int(scr.get("height"))
+    fp_aw = _int(scr.get("avail_width"))
+    fp_ah = _int(scr.get("avail_height"))
+    inset_w = max(0, fp_w - fp_aw) if fp_w > 0 and fp_aw > 0 else 0
+    inset_h = max(0, fp_h - fp_ah) if fp_h > 0 and fp_ah > 0 else 0
+    nav = config.get("navigator")
+    platform = str(nav.get("platform") or "") if isinstance(nav, dict) else ""
+    if inset_h == 0 and platform.lower().startswith("win"):
+        inset_h = 40
+    avail_w = max(1, host_w - inset_w)
+    avail_h = max(1, host_h - inset_h)
+
     scr["width"]  = host_w
     scr["height"] = host_h
     scr["avail_width"]  = avail_w

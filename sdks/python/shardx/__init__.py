@@ -47,6 +47,7 @@ from .host import (
     host_logical_cores,
     host_ram_bucket_gb,
     host_ram_gb,
+    host_screen_scale,
     host_screen_size,
 )
 from .profile import FingerprintLibrary, Profile
@@ -59,7 +60,7 @@ from .randomize import (
     settle_platform_version,
 )
 from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, remove_profile_dir
-from .screen import apply_screen_strategy, default_mode_for
+from .screen import apply_screen_strategy, apply_screen_strategy_with_host, default_mode_for
 
 
 class ShardX:
@@ -312,8 +313,8 @@ __all__ = [
     "randomize_device_claims", "randomize_hardware", "randomize_platform_version", "settle_platform_version",
     "ParsedProxy", "UdpReach", "TlsReach", "parse_proxy", "probe_udp", "probe_udp_reach", "probe_tls",
     "probe_proxy",
-    "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size",
-    "apply_screen_strategy", "default_mode_for",
+    "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size", "host_screen_scale",
+    "apply_screen_strategy", "apply_screen_strategy_with_host", "default_mode_for",
     "GeoInfo", "geo_check_via",
     "has_auto_fields", "resolve_auto_fields",
     "Motion",

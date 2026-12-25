@@ -397,6 +397,45 @@ pub fn clamp_screen_to_real_display(
     clamp_screen_to(payload, real_w, real_h, scale);
 }
 
+/// Keep a desktop profile's `screen.device_pixel_ratio` aligned with the real
+/// monitor scale factor so CSS/ResizeObserver backing dimensions agree with DPR.
+pub fn sync_dpr_to_real_display(
+    window: &tauri::WebviewWindow,
+    payload: &mut serde_json::Map<String, Value>,
+) {
+    let Some(monitor) = display_of(window) else {
+        eprintln!("[launcher] display: no monitor info — DPR sync skipped");
+        return;
+    };
+    let scale = monitor.scale_factor();
+    if scale <= 0.0 || !scale.is_finite() {
+        eprintln!("[launcher] display: bad scale_factor {scale} — DPR sync skipped");
+        return;
+    }
+    if sync_dpr_to(payload, scale) {
+        eprintln!("[launcher] display: synced screen.device_pixel_ratio to real scale {scale}");
+    }
+}
+
+fn sync_dpr_to(payload: &mut serde_json::Map<String, Value>, scale: f64) -> bool {
+    if scale <= 0.0 || !scale.is_finite() || space::profile::claims_mobile(payload) {
+        return false;
+    }
+    let Some(scr_mut) = payload.get_mut("screen").and_then(|v| v.as_object_mut()) else {
+        return false;
+    };
+    let differs = scr_mut
+        .get("device_pixel_ratio")
+        .and_then(|v| v.as_f64())
+        .map(|cur| (cur - scale).abs() > 1e-6)
+        .unwrap_or(true);
+    if !differs {
+        return false;
+    }
+    scr_mut.insert("device_pixel_ratio".into(), Value::from(scale));
+    true
+}
+
 /// The clamp itself, for a display of `real_w`x`real_h` CSS px at `scale`.
 fn clamp_screen_to(payload: &mut serde_json::Map<String, Value>, real_w: i64, real_h: i64, scale: f64) {
     if real_w <= 0 || real_h <= 0 {
@@ -429,9 +468,16 @@ fn clamp_screen_to(payload: &mut serde_json::Map<String, Value>, real_w: i64, re
     // per-profile screen is for, and it ignored what the profile's own API
     // caller had asked for.
     if real_w >= fp_w && real_h >= fp_h {
-        eprintln!(
-            "[launcher] display: real {real_w}x{real_h} >= fp {fp_w}x{fp_h} — keeping FP screen"
-        );
+        let synced = sync_dpr_to(payload, scale);
+        if synced {
+            eprintln!(
+                "[launcher] display: real {real_w}x{real_h} >= fp {fp_w}x{fp_h} — keeping FP screen, synced dpr to {scale}"
+            );
+        } else {
+            eprintln!(
+                "[launcher] display: real {real_w}x{real_h} >= fp {fp_w}x{fp_h} — keeping FP screen"
+            );
+        }
         return;
     }
 
@@ -3544,8 +3590,12 @@ mod phone_tests {
         assert_eq!((p["screen"]["width"].as_i64(), p["screen"]["avail_height"].as_i64()), (Some(1440), Some(852)));
         assert_eq!(p["window"]["outer_height"].as_i64(), Some(851));
         let before = p.clone();
+        clamp_screen_to(&mut p, 2560, 1440, 2.0);
+        assert_eq!(p, before, "a display that holds the claim at the same scale leaves it");
         clamp_screen_to(&mut p, 2560, 1440, 1.0);
-        assert_eq!(p, before, "a display that holds the claim leaves it");
+        assert_eq!((p["screen"]["width"].as_i64(), p["screen"]["avail_height"].as_i64()), (Some(1440), Some(852)));
+        assert_eq!(p["window"]["outer_height"].as_i64(), Some(851));
+        assert_eq!(p["screen"]["device_pixel_ratio"].as_f64(), Some(1.0), "DPR follows the host scale");
     }
 
     /// #131: the pick failed on a phone and the form kept the previous OS's version.

@@ -3,15 +3,16 @@
 //!
 //! * `Profile` — keep whatever the fingerprint claims.
 //! * `CapToHost` — macOS default. Scale screen/window down if the host is
-//!   smaller than the FP claim; no-op otherwise.
+//!   smaller than the FP claim; no-op on size otherwise.
 //! * `UseHost` — Win/Linux default. Overwrite screen/window with the host
-//!   display, subtract a taskbar inset for avail_height.
+//!   display, keeping/deriving taskbar insets by profile OS.
 //!
-//! In every mode a window bigger than its screen is fitted ([`fit_window_to_screen`]).
+//! Non-profile modes sync `device_pixel_ratio` to the host scale when readable,
+//! and in every mode a window bigger than its screen is fitted ([`fit_window_to_screen`]).
 
 use serde_json::{json, Value};
 
-use crate::host::host_screen_size;
+use crate::host::{host_screen_scale, host_screen_size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenStrategy {
@@ -41,12 +42,41 @@ pub fn apply_screen_strategy(cfg: &mut Value, mode: ScreenStrategy) {
     if crate::profile::config_claims_mobile(cfg) {
         return;
     }
-    let host = if mode == ScreenStrategy::Profile { None } else { host_screen_size() };
+    let host = if mode == ScreenStrategy::Profile {
+        None
+    } else {
+        host_screen_size().map(|(w, h)| (w as i64, h as i64))
+    };
+    let scale = if mode == ScreenStrategy::Profile {
+        None
+    } else {
+        host_screen_scale()
+    };
+    apply_screen_strategy_with_host(cfg, mode, host, scale);
+}
+
+/// Apply `mode` to `cfg` in place using an explicit host screen size and scale.
+pub fn apply_screen_strategy_with_host(
+    cfg: &mut Value,
+    mode: ScreenStrategy,
+    host: Option<(i64, i64)>,
+    host_scale: Option<f64>,
+) {
+    if crate::profile::config_claims_mobile(cfg) {
+        return;
+    }
     if let Some((hw, hh)) = host {
         match mode {
-            ScreenStrategy::CapToHost => cap_to_host(cfg, hw as i64, hh as i64),
-            ScreenStrategy::UseHost => use_host(cfg, hw as i64, hh as i64),
+            ScreenStrategy::CapToHost => cap_to_host(cfg, hw, hh),
+            ScreenStrategy::UseHost => use_host(cfg, hw, hh),
             ScreenStrategy::Profile => {}
+        }
+    }
+    if mode != ScreenStrategy::Profile {
+        if let Some(scale) = host_scale.filter(|s| s.is_finite() && *s > 0.0) {
+            if let Some(scr) = cfg.get_mut("screen").and_then(|s| s.as_object_mut()) {
+                scr.insert("device_pixel_ratio".into(), json!(scale));
+            }
         }
     }
     fit_window_to_screen(cfg);
@@ -134,14 +164,29 @@ fn cap_to_host(cfg: &mut Value, hw: i64, hh: i64) {
 }
 
 fn use_host(cfg: &mut Value, hw: i64, hh: i64) {
-    let taskbar = if cfg!(target_os = "windows") { 40 } else { 0 };
-    let avail_w = hw;
-    let avail_h = (hh - taskbar).max(1);
-
+    let claims_windows = cfg
+        .get("navigator")
+        .and_then(|n| n.get("platform"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .starts_with("win");
     if !cfg.get("screen").map(|s| s.is_object()).unwrap_or(false) {
         cfg["screen"] = json!({});
     }
     let scr = cfg["screen"].as_object_mut().unwrap();
+    let fp_w = as_int(scr.get("width"));
+    let fp_h = as_int(scr.get("height"));
+    let fp_aw = as_int(scr.get("avail_width"));
+    let fp_ah = as_int(scr.get("avail_height"));
+    let inset_w = if fp_w > 0 && fp_aw > 0 { (fp_w - fp_aw).max(0) } else { 0 };
+    let mut inset_h = if fp_h > 0 && fp_ah > 0 { (fp_h - fp_ah).max(0) } else { 0 };
+    if inset_h == 0 && claims_windows {
+        inset_h = 40;
+    }
+    let avail_w = (hw - inset_w).max(1);
+    let avail_h = (hh - inset_h).max(1);
+
     scr.insert("width".into(), json!(hw));
     scr.insert("height".into(), json!(hh));
     scr.insert("avail_width".into(), json!(avail_w));
@@ -187,5 +232,79 @@ mod fit_tests {
                                 "window": { "outer_width": 980, "outer_height": 1800 } });
         assert!(!fit_window_to_screen(&mut phone));
         assert_eq!(phone["window"]["outer_width"], 980);
+    }
+
+    #[test]
+    fn use_host_preserves_windows_taskbar_and_syncs_dpr() {
+        let mut cfg = json!({
+            "navigator": { "platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+            "screen": { "width": 2048, "height": 1280, "avail_width": 2048, "avail_height": 1232, "device_pixel_ratio": 1.25 },
+            "window": { "outer_width": 2048, "outer_height": 1231, "inner_width": 2048, "inner_height": 1144 }
+        });
+        apply_screen_strategy_with_host(&mut cfg, ScreenStrategy::UseHost, Some((1920, 1080)), Some(1.0));
+        assert_eq!(cfg["screen"]["width"], 1920);
+        assert_eq!(cfg["screen"]["height"], 1080);
+        assert_eq!(cfg["screen"]["avail_height"], 1032);
+        assert_eq!(cfg["screen"]["device_pixel_ratio"], 1.0);
+        assert_eq!(cfg["window"]["outer_height"], 1031);
+    }
+
+    #[test]
+    fn use_host_defaults_windows_taskbar_to_40_when_absent() {
+        let mut cfg = json!({
+            "navigator": { "platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+            "screen": { "width": 1920, "height": 1080, "device_pixel_ratio": 1.25 }
+        });
+        apply_screen_strategy_with_host(&mut cfg, ScreenStrategy::UseHost, Some((1920, 1080)), Some(1.0));
+        assert_eq!(cfg["screen"]["avail_height"], 1040);
+        assert_eq!(cfg["screen"]["device_pixel_ratio"], 1.0);
+    }
+
+    #[test]
+    fn use_host_leaves_linux_without_taskbar_and_syncs_dpr() {
+        let mut cfg = json!({
+            "navigator": { "platform": "Linux", "user_agent": "Mozilla/5.0 (X11; Linux x86_64)" },
+            "screen": { "width": 1808, "height": 1017, "avail_width": 1808, "avail_height": 1017, "device_pixel_ratio": 1.0625 }
+        });
+        apply_screen_strategy_with_host(&mut cfg, ScreenStrategy::UseHost, Some((1440, 900)), Some(1.0));
+        assert_eq!(cfg["screen"]["width"], 1440);
+        assert_eq!(cfg["screen"]["avail_height"], 900);
+        assert_eq!(cfg["screen"]["device_pixel_ratio"], 1.0);
+    }
+
+    #[test]
+    fn cap_to_host_syncs_dpr_without_shrinking_when_host_is_larger() {
+        let mut cfg = json!({
+            "navigator": { "platform": "macOS", "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+            "screen": { "width": 1440, "height": 900, "avail_width": 1440, "avail_height": 875, "device_pixel_ratio": 2.0 },
+            "window": { "outer_width": 1440, "outer_height": 874, "inner_width": 1440, "inner_height": 787 }
+        });
+        apply_screen_strategy_with_host(&mut cfg, ScreenStrategy::CapToHost, Some((2560, 1440)), Some(1.0));
+        assert_eq!(cfg["screen"]["width"], 1440);
+        assert_eq!(cfg["screen"]["avail_height"], 875);
+        assert_eq!(cfg["screen"]["device_pixel_ratio"], 1.0);
+    }
+
+    #[test]
+    fn profile_and_mobile_keep_screen_and_dpr() {
+        let mut win = json!({
+            "navigator": { "platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+            "screen": { "width": 2048, "height": 1280, "avail_width": 2048, "avail_height": 1232, "device_pixel_ratio": 1.25 },
+            "window": { "outer_width": 2048, "outer_height": 1231, "inner_width": 2048, "inner_height": 1144 }
+        });
+        let before = win.clone();
+        apply_screen_strategy_with_host(&mut win, ScreenStrategy::Profile, Some((1920, 1080)), Some(1.0));
+        assert_eq!(win, before);
+
+        let mut phone = json!({
+            "navigator": { "platform": "Linux armv81", "user_agent": "Mozilla/5.0 (Linux; Android 10; K) Chrome/158.0.0.0 Mobile" },
+            "client_hints": { "mobile": true, "platform": "Android" },
+            "screen": { "width": 412, "height": 892, "avail_width": 412, "avail_height": 892, "device_pixel_ratio": 3.5 },
+            "window": { "outer_width": 412, "outer_height": 892, "inner_width": 412, "inner_height": 806 }
+        });
+        let before_phone = phone.clone();
+        apply_screen_strategy_with_host(&mut phone, ScreenStrategy::UseHost, Some((1920, 1080)), Some(1.0));
+        apply_screen_strategy_with_host(&mut phone, ScreenStrategy::CapToHost, Some((1920, 1080)), Some(1.0));
+        assert_eq!(phone, before_phone);
     }
 }

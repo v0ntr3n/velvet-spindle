@@ -283,10 +283,10 @@ export {
   MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS,
 } from "./randomize.js";
 export {
-  hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize,
+  hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize, hostScreenScale,
 } from "./host.js";
 export type { Size } from "./host.js";
-export { applyScreenStrategy, defaultScreenModeFor } from "./screen.js";
+export { applyScreenStrategy, applyScreenStrategyWithHost, defaultScreenModeFor } from "./screen.js";
 export type { ScreenStrategy } from "./screen.js";
 export { geoCheckVia } from "./geo.js";
 export type { GeoInfo, GeoProvider } from "./geo.js";

@@ -987,6 +987,9 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         if let Some(w) = crate::main_window() {
             crate::clamp_screen_to_real_display(&w, &mut raw);
         }
+    } else if let Some(w) = crate::main_window() {
+        // --shardx-real-screen overrides screen dimensions, not device_pixel_ratio.
+        crate::sync_dpr_to_real_display(&w, &mut raw);
     }
     let json = serde_json::to_string(&raw).context("serialize profile")?;
 
@@ -1244,9 +1247,10 @@ fn command_line(
         args.push(format!("--shardx-extension-library={}", lib.display()));
     }
 
-    // Disable WebGPU when profile omits `webgpu` (matches real Linux Chrome).
+    // A desktop Linux profile keeps navigator.gpu and answers the adapter request
+    // with nothing, as Chrome on Linux does; the switch removes the object too.
     let webgpu_present = ready.raw.get("webgpu").map(|v| !v.is_null()).unwrap_or(false);
-    if !webgpu_present {
+    if !webgpu_present && !profile::claims_linux_desktop(&ready.raw) {
         args.push("--disable-features=WebGPU".into());
     }
 
@@ -2313,6 +2317,51 @@ mod tests {
                 human_type.as_str(),
             ]
         );
+    }
+
+    #[test]
+    fn webgpu_flag_matches_sdks_for_linux_desktop_and_mobile() {
+        let linux = input(
+            json!({
+                "_meta": { "id": "p-linux", "rev": 1 },
+                "name": "Linux",
+                "navigator": {
+                    "platform": "Linux",
+                    "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36"
+                },
+                "screen": { "width": 1920, "height": 1080 }
+            }),
+            None,
+        );
+        assert!(!argv(&linux, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"));
+
+        let android_linux = input(
+            json!({
+                "_meta": { "id": "p-android", "rev": 1 },
+                "name": "Android",
+                "navigator": {
+                    "platform": "Linux",
+                    "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/158.0.0.0 Mobile Safari/537.36"
+                },
+                "screen": { "width": 412, "height": 892 }
+            }),
+            None,
+        );
+        assert!(argv(&android_linux, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"));
+
+        let win = input(
+            json!({
+                "_meta": { "id": "p-win", "rev": 1 },
+                "name": "Win",
+                "navigator": {
+                    "platform": "Windows",
+                    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36"
+                },
+                "screen": { "width": 1920, "height": 1080 }
+            }),
+            None,
+        );
+        assert!(argv(&win, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"));
     }
 
     /// #126: off in Settings, the engine is told to show no name, and the pill colour goes too.
