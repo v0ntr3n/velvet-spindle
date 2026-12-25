@@ -116,7 +116,7 @@ function hostTimezone(): string | null {
 }
 
 function hostLocale(): string {
-  for (const v of [process.env.LANG, process.env.LC_ALL, process.env.LC_MESSAGES]) {
+  for (const v of [process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG]) {
     if (!v) continue;
     const stripped = v.split(".", 1)[0].replace(/_/g, "-");
     if (stripped.includes("-")) return stripped;
@@ -124,14 +124,18 @@ function hostLocale(): string {
   return "en-US";
 }
 
+export type GeoLookup = (proxy: ParsedProxy | null) => Promise<GeoInfo>;
+
 /**
  * Apply the launcher's "auto" resolution. Returns the GeoInfo that fed the
- * resolution, or null when both proxy + direct probes failed and the host
- * fallback was used.
+ * resolution, or null when geo lookup failed and fallback was used.
+ * When a proxy is bound and proxy geo fails, falls back to UTC / en-US —
+ * never falls back to a direct lookup or host timezone/locale.
  */
 export async function resolveAutoFields(
   cfg: Record<string, unknown>,
   proxy: ParsedProxy | null,
+  geoLookup: GeoLookup = geoCheckVia,
 ): Promise<GeoInfo | null> {
   const wantTz = cfg["timezone"] === "auto";
   const nav = cfg["navigator"] as Record<string, unknown> | undefined;
@@ -142,10 +146,9 @@ export async function resolveAutoFields(
 
   let geo: GeoInfo | null = null;
   if (proxy) {
-    try { geo = await geoCheckVia(proxy); } catch { geo = null; }
-  }
-  if (!geo) {
-    try { geo = await geoCheckVia(null); } catch { geo = null; }
+    try { geo = await geoLookup(proxy); } catch { geo = null; }
+  } else {
+    try { geo = await geoLookup(null); } catch { geo = null; }
   }
 
   let resolvedTz: string;
@@ -158,8 +161,15 @@ export async function resolveAutoFields(
     // leak the launcher's real zone).
     resolvedTz = geo.timezone || countryToTimezone(geo.countryCode);
     resolvedLocale = countryToLocale(geo.countryCode);
-    lat = geo.latitude !== 0 ? geo.latitude : null;
-    lng = geo.longitude !== 0 ? geo.longitude : null;
+    const hasCoords = !(geo.latitude === 0 && geo.longitude === 0);
+    lat = hasCoords ? geo.latitude : null;
+    lng = hasCoords ? geo.longitude : null;
+  } else if (proxy) {
+    // A profile behind a proxy must never fall back to this computer's clock or IP.
+    resolvedTz = "UTC";
+    resolvedLocale = "en-US";
+    lat = null;
+    lng = null;
   } else {
     resolvedTz = hostTimezone() ?? "UTC";
     resolvedLocale = hostLocale();

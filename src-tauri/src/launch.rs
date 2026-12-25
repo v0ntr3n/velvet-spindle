@@ -248,7 +248,8 @@ pub fn claim_host_screen(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let desktop = platform.starts_with("win")
+    let claims_windows = platform.starts_with("win");
+    let desktop = claims_windows
         || (platform.starts_with("linux") && !platform.starts_with("linux arm"));
     if by_hand || !desktop || profile::claims_mobile(raw) {
         return false;
@@ -260,7 +261,10 @@ pub fn claim_host_screen(
         return false;
     }
     let inset_w = (fw - n("avail_width").unwrap_or(fw)).max(0);
-    let inset_h = (fh - n("avail_height").unwrap_or(fh)).max(0);
+    let mut inset_h = (fh - n("avail_height").unwrap_or(fh)).max(0);
+    if inset_h == 0 && claims_windows {
+        inset_h = 40;
+    }
     scr.insert("width".into(), w.into());
     scr.insert("height".into(), h.into());
     scr.insert("avail_width".into(), (w - inset_w).max(1).into());
@@ -941,7 +945,7 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
 
     // Strip `_meta` wrapper and resolve "auto" sentinels before serialising.
     let mut raw = engine_config(&input.stored);
-    resolve_auto_fields(&mut raw, own_proxy.as_ref()).await;
+    let resolved_proxy_ip = resolve_auto_fields(&mut raw, own_proxy.as_ref()).await;
     // A version Chrome could not report never reaches the engine, wherever the profile came from.
     crate::settle_platform_version(&mut raw);
     // The proxy probe and the geo lookup are the slow part: a cancel made
@@ -1042,8 +1046,11 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         Err(e) => eprintln!("[launcher] bookmarks skipped: {e}"),
     }
 
-    // Live geo for ICE-candidate spoofing, cached snapshot as fallback.
-    let proxy_public_ip: Option<String> = if let Some(p) = own_proxy.as_ref() {
+    // Live geo for ICE-candidate spoofing: reuse the IP resolve_auto_fields
+    // already fetched through this proxy, else query live with cached snapshot fallback.
+    let proxy_public_ip: Option<String> = if let Some(ip) = resolved_proxy_ip.filter(|_| own_proxy.is_some()) {
+        Some(ip)
+    } else if let Some(p) = own_proxy.as_ref() {
         match proxy::geo_check(p, None).await {
             Ok(g) if !g.ip.is_empty() => Some(g.ip),
             _ => proxy::latest_test(&p.id)
@@ -1089,6 +1096,11 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
 
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(&args);
+    // Align OS localtime (Document.lastModified) with the profile's resolved IANA
+    // timezone on POSIX hosts so anti-bot `nv.lz` (lastModified vs tzOffset) is 0.
+    if let Some(tz) = browser_tz_env(&raw) {
+        cmd.env("TZ", tz);
+    }
     // CDP: port=0 makes Chrome pick free port and write DevToolsActivePort.
     if enable_cdp {
         let _ = std::fs::remove_file(udd.join("DevToolsActivePort"));
@@ -1249,8 +1261,10 @@ fn command_line(
 
     // A desktop Linux profile keeps navigator.gpu and answers the adapter request
     // with nothing, as Chrome on Linux does; the switch removes the object too.
+    // A profile using this computer's real GPU omits `webgl`/`webgpu` on purpose,
+    // so WebGPU must stay enabled for the host adapter to answer natively.
     let webgpu_present = ready.raw.get("webgpu").map(|v| !v.is_null()).unwrap_or(false);
-    if !webgpu_present && !profile::claims_linux_desktop(&ready.raw) {
+    if !webgpu_present && !input.stored.meta.real_gpu && !profile::claims_linux_desktop(&ready.raw) {
         args.push("--disable-features=WebGPU".into());
     }
 
@@ -1312,12 +1326,22 @@ fn command_line(
         }
     }
 
+    let extra = settings::parse_extra_args(&s.extra_args);
+    let extra = if input.team { team_extra_args(extra) } else { extra };
+
     // Screen resolution mode: presence-only switch to use host monitor. The
     // setting is there for macOS profiles; a profile whose resolution the
     // operator chose is left alone, or the switch would wipe exactly the
-    // screen they asked for.
+    // screen they asked for. `--shardx-real-screen` bypasses the engine's
+    // auto-applied `--window-size` from `fingerprint.json`, so pass a fitted
+    // window size explicitly to avoid a portrait fallback on a landscape screen.
     if ready.use_real_screen {
         args.push("--shardx-real-screen".into());
+        if !extra.iter().any(|a| a.starts_with("--window-size")) {
+            if let Some((w, h)) = real_screen_window_size(ready.raw) {
+                args.push(format!("--window-size={w},{h}"));
+            }
+        }
     }
 
     // The bus is the process's link to the launcher, not the group's — the page
@@ -1371,9 +1395,6 @@ fn command_line(
         args.push("--shardx-lean".into());
     }
 
-    let extra = settings::parse_extra_args(&s.extra_args);
-    let extra = if input.team { team_extra_args(extra) } else { extra };
-
     // Pin X11 (XWayland under Wayland): a Wayland client may not place its own windows,
     // so SetBounds moves nothing. Not without DISPLAY — forcing x11 then opens no window.
     if ready.x11 && !extra.iter().any(|a| a.starts_with("--ozone-platform")) {
@@ -1421,10 +1442,11 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
 }
 
 /// Resolve "auto" sentinels in profile JSON; with proxy: live → cached → country tag → host warn.
+/// Returns the resolved IP when geo lookup yielded one, so the caller can reuse it for WebRTC.
 async fn resolve_auto_fields(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
     proxy_opt: Option<&proxy::ProxyEntry>,
-) {
+) -> Option<String> {
     let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang_auto = cfg
         .get("navigator")
@@ -1437,7 +1459,7 @@ async fn resolve_auto_fields(
     );
 
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
-        return;
+        return None;
     }
 
     eprintln!(
@@ -1524,8 +1546,7 @@ async fn resolve_auto_fields(
                 proxy::country_to_timezone(&g.country_code).to_string()
             };
             let locale = proxy::country_to_locale(&g.country_code).to_string();
-            let lat = if g.latitude != 0.0 { Some(g.latitude) } else { None };
-            let lng = if g.longitude != 0.0 { Some(g.longitude) } else { None };
+            let (lat, lng) = coords_of(g.latitude, g.longitude);
             (tz, locale, lat, lng)
         }
         None => {
@@ -1586,6 +1607,8 @@ async fn resolve_auto_fields(
             cfg.remove("geolocation");
         }
     }
+
+    geo.map(|g| g.ip).filter(|ip| !ip.is_empty())
 }
 
 /// Version string as numbers, so "4.10.2891.0" sorts above "4.9.9999.0".
@@ -1793,17 +1816,93 @@ fn host_timezone() -> Option<String> {
     iana_time_zone::get_timezone().ok().filter(|s| !s.is_empty())
 }
 
-/// Extract BCP-47 locale from $LANG/$LC_ALL ("en_US.UTF-8" → "en-US").
-fn host_locale() -> Option<String> {
-    for var in ["LANG", "LC_ALL", "LC_MESSAGES"] {
-        if let Ok(v) = std::env::var(var) {
-            let stripped = v.split('.').next().unwrap_or("").replace('_', "-");
+/// Concrete IANA timezone from a resolved profile, suitable for the browser's `TZ` env.
+/// Aligns POSIX `localtime` (`Document.lastModified`) with V8/ICU (`Date.getTimezoneOffset()`).
+fn browser_tz_env(raw: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    let tz = raw.get("timezone")?.as_str()?.trim();
+    is_concrete_iana_tz(tz).then_some(tz)
+}
+
+fn is_concrete_iana_tz(tz: &str) -> bool {
+    if tz.is_empty() || tz.len() > 64 || tz.eq_ignore_ascii_case("auto") {
+        return false;
+    }
+    if tz.contains("..") {
+        return false;
+    }
+    if matches!(tz, "UTC" | "GMT") {
+        return true;
+    }
+    let parts: Vec<&str> = tz.split('/').collect();
+    if parts.len() < 2 || !parts[0].starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && *part != "."
+            && *part != ".."
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+    })
+}
+
+/// Window dimensions for `--window-size=W,H` when `--shardx-real-screen` is active.
+/// Prefer `window.outer_*`, falling back to `screen.avail_*` (one pixel shorter in height).
+fn real_screen_window_size(raw: &serde_json::Map<String, serde_json::Value>) -> Option<(i64, i64)> {
+    if let Some(win) = raw.get("window").and_then(|v| v.as_object()) {
+        let ow = win.get("outer_width").and_then(|v| v.as_i64()).unwrap_or(0);
+        let oh = win.get("outer_height").and_then(|v| v.as_i64()).unwrap_or(0);
+        if ow > 0 && oh > 0 {
+            return Some((ow, oh));
+        }
+    }
+    let scr = raw.get("screen").and_then(|v| v.as_object())?;
+    let w = scr.get("width").and_then(|v| v.as_i64()).unwrap_or(0);
+    let h = scr.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+    let avail_w = scr
+        .get("avail_width")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0)
+        .unwrap_or(w);
+    let avail_h = scr
+        .get("avail_height")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v > 0)
+        .unwrap_or(h);
+    if avail_w > 0 && avail_h > 0 {
+        Some((avail_w, (avail_h - 1).max(1)))
+    } else {
+        None
+    }
+}
+
+/// Treat `(0.0, 0.0)` as absent coordinates while keeping valid equator or prime-meridian points.
+fn coords_of(lat: f64, lng: f64) -> (Option<f64>, Option<f64>) {
+    if !(lat == 0.0 && lng == 0.0) {
+        (Some(lat), Some(lng))
+    } else {
+        (None, None)
+    }
+}
+
+/// Extract BCP-47 locale using POSIX precedence ($LC_ALL > $LC_MESSAGES > $LANG).
+fn host_locale_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Some(v) = get(var) {
+            let stripped = v.split('.').next().unwrap_or("").trim().replace('_', "-");
+            let stripped = stripped.split('@').next().unwrap_or("");
             if stripped.contains('-') {
-                return Some(stripped);
+                return Some(stripped.to_string());
             }
         }
     }
     None
+}
+
+/// Extract BCP-47 locale from $LC_ALL/$LC_MESSAGES/$LANG ("en_US.UTF-8" → "en-US").
+fn host_locale() -> Option<String> {
+    host_locale_from(|k| std::env::var(k).ok())
 }
 
 #[cfg(test)]
@@ -2728,5 +2827,234 @@ mod tests {
         let back: crate::space::profile::StoredProfile =
             serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
         assert_eq!(back.config.get("ui_language"), Some(&json!("profile")));
+    }
+
+    #[test]
+    fn browser_tz_env_accepts_concrete_iana_zones_only() {
+        for tz in [
+            "UTC",
+            "GMT",
+            "Etc/UTC",
+            "Etc/GMT+5",
+            "America/Chicago",
+            "America/Argentina/Buenos_Aires",
+            "America/Port-au-Prince",
+            "Asia/Ho_Chi_Minh",
+            "Europe/Warsaw",
+        ] {
+            let raw = obj(json!({ "timezone": tz }));
+            assert_eq!(super::browser_tz_env(&raw), Some(tz), "{tz}");
+        }
+        for bad in [
+            "",
+            "auto",
+            "AUTO",
+            "EST",
+            "/etc/passwd",
+            "America/../UTC",
+            "America/New York",
+            "America/",
+            "/America/Chicago",
+            "America//Chicago",
+            "America/New_York;id",
+            "123/Chicago",
+            "-America/Chicago",
+            "_Etc/UTC",
+        ] {
+            let raw = obj(json!({ "timezone": bad }));
+            assert_eq!(super::browser_tz_env(&raw), None, "must reject {bad:?}");
+        }
+        let too_long = format!("America/{}", "a".repeat(57)); // 65 chars > 64
+        assert_eq!(super::browser_tz_env(&obj(json!({ "timezone": too_long }))), None);
+        let at_limit = format!("America/{}", "a".repeat(56)); // 64 chars <= 64
+        assert_eq!(super::browser_tz_env(&obj(json!({ "timezone": at_limit.clone() }))), Some(at_limit.as_str()));
+        assert_eq!(super::browser_tz_env(&obj(json!({}))), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_browser_receives_resolved_tz_env() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = crate::migrate::serial();
+        let root = crate::store::test_root("launch-tz-env");
+        let id = format!("tz-{}", uuid::Uuid::new_v4().simple());
+        let body = json!({
+            "_meta": { "id": id, "rev": 1 },
+            "name": "TzTest",
+            "timezone": "America/Chicago",
+            "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040 }
+        });
+        std::fs::write(crate::store::profiles_dir().unwrap().join(format!("{id}.json")), body.to_string()).unwrap();
+
+        let tz_out = root.path.join("tz.txt");
+        let engine = root.path.join("engine.sh");
+        std::fs::write(&engine, format!("#!/bin/sh\nprintf '%s' \"$TZ\" > '{}'\nexec sleep 30\n", tz_out.display())).unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        super::launch_using(|| Ok(engine.clone()), &id, &UI).await.unwrap();
+        for _ in 0..100 {
+            if tz_out.exists() && !std::fs::read_to_string(&tz_out).unwrap_or_default().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&tz_out).unwrap_or_default(), "America/Chicago");
+        let _ = crate::process::Tracker::shared().kill(&id).await;
+    }
+
+    #[test]
+    fn real_screen_mode_emits_window_size_and_non_real_does_not() {
+        let with_win = input(
+            json!({
+                "_meta": { "id": "p-rs1", "rev": 1 },
+                "name": "RealWin",
+                "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040 },
+                "window": { "outer_width": 1600, "outer_height": 900 }
+            }),
+            None,
+        );
+        let fp = PathBuf::from("/fp.json");
+        let mut raw = with_win.stored.config.clone();
+        raw.remove("_meta");
+        let run = |use_real_screen: bool, raw: &serde_json::Map<String, serde_json::Value>, p: &LaunchInput| {
+            let ready = Ready {
+                fp_file: &fp,
+                icon: None,
+                raw,
+                proxy_udp_ok: false,
+                proxy_quic_ok: false,
+                proxy_tls: false,
+                proxy_tls_args: &[],
+                proxy_public_ip: None,
+                use_real_screen,
+                x11: false,
+                ext_alone: false,
+                change_ip: false,
+            };
+            command_line(p, &ready, &UI, &settings())
+        };
+
+        let on = run(true, &raw, &with_win);
+        let rs_idx = on.iter().position(|a| a == "--shardx-real-screen").expect("real-screen flag");
+        assert_eq!(on.get(rs_idx + 1).map(String::as_str), Some("--window-size=1600,900"));
+
+        let off = run(false, &raw, &with_win);
+        assert!(!off.iter().any(|a| a == "--shardx-real-screen"));
+        assert!(!off.iter().any(|a| a.starts_with("--window-size=")));
+
+        // Without a window block, fall back to screen avail_width x (avail_height - 1).
+        let scr_only = input(
+            json!({
+                "_meta": { "id": "p-rs2", "rev": 1 },
+                "name": "RealScr",
+                "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040 }
+            }),
+            None,
+        );
+        let mut raw2 = scr_only.stored.config.clone();
+        raw2.remove("_meta");
+        let on2 = run(true, &raw2, &scr_only);
+        assert!(on2.contains(&"--window-size=1920,1039".to_string()), "{on2:?}");
+
+        // Operator's own --window-size in extra_args suppresses the auto one.
+        let s_custom = crate::settings::Settings { extra_args: "--window-size=1280,800".into(), ..settings() };
+        let custom = command_line(
+            &with_win,
+            &Ready {
+                fp_file: &fp,
+                icon: None,
+                raw: &raw,
+                proxy_udp_ok: false,
+                proxy_quic_ok: false,
+                proxy_tls: false,
+                proxy_tls_args: &[],
+                proxy_public_ip: None,
+                use_real_screen: true,
+                x11: false,
+                ext_alone: false,
+                change_ip: false,
+            },
+            &UI,
+            &s_custom,
+        );
+        let ws: Vec<&str> = custom.iter().filter(|a| a.starts_with("--window-size=")).map(String::as_str).collect();
+        assert_eq!(ws, ["--window-size=1280,800"]);
+    }
+
+    #[test]
+    fn real_gpu_profile_keeps_webgpu_enabled_on_windows_and_macos() {
+        for (id, platform, ua) in [
+            ("p-rg-win", "Windows", WIN_UA),
+            ("p-rg-mac", "macOS", MAC_UA),
+        ] {
+            let real_gpu = input(
+                json!({
+                    "_meta": { "id": id, "rev": 1, "real_gpu": true },
+                    "name": "RealGpu",
+                    "navigator": { "platform": platform, "user_agent": ua },
+                    "screen": { "width": 1920, "height": 1080 }
+                }),
+                None,
+            );
+            assert!(
+                !argv(&real_gpu, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"),
+                "{platform} with real_gpu must keep WebGPU enabled"
+            );
+
+            let no_real_gpu = input(
+                json!({
+                    "_meta": { "id": id, "rev": 1 },
+                    "name": "NoWebGpu",
+                    "navigator": { "platform": platform, "user_agent": ua },
+                    "screen": { "width": 1920, "height": 1080 }
+                }),
+                None,
+            );
+            assert!(
+                argv(&no_real_gpu, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"),
+                "{platform} without real_gpu or webgpu still disables WebGPU"
+            );
+        }
+    }
+
+    #[test]
+    fn claim_host_screen_defaults_windows_taskbar_inset_when_template_has_none() {
+        let mut win = obj(json!({
+            "_meta": { "id": "" },
+            "navigator": { "platform": "Windows", "user_agent": WIN_UA },
+            "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1080, "device_pixel_ratio": 1 }
+        }));
+        assert!(claim_host_screen(&mut win, Some((1920, 1080, 1.0))));
+        assert_eq!(win["screen"]["avail_height"], 1040, "Windows gets 40 px taskbar inset when template had 0");
+        assert_eq!(win["window"]["outer_height"], 1039);
+
+        let mut linux = obj(json!({
+            "_meta": { "id": "" },
+            "navigator": { "platform": "Linux", "user_agent": LINUX_UA },
+            "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1080, "device_pixel_ratio": 1 }
+        }));
+        assert!(claim_host_screen(&mut linux, Some((1920, 1080, 1.0))));
+        assert_eq!(linux["screen"]["avail_height"], 1080, "Linux keeps 0 inset");
+    }
+
+    #[test]
+    fn host_locale_follows_posix_precedence_and_coords_keep_zero_axis() {
+        let pick = |lc_all: Option<&str>, lc_msg: Option<&str>, lang: Option<&str>| {
+            super::host_locale_from(|k| match k {
+                "LC_ALL" => lc_all.map(str::to_string),
+                "LC_MESSAGES" => lc_msg.map(str::to_string),
+                "LANG" => lang.map(str::to_string),
+                _ => None,
+            })
+        };
+        assert_eq!(pick(Some("de_DE.UTF-8@euro"), Some("fr_FR.UTF-8"), Some("en_US.UTF-8")), Some("de-DE".into()));
+        assert_eq!(pick(Some("C.UTF-8"), Some("fr_FR.UTF-8"), Some("en_US.UTF-8")), Some("fr-FR".into()));
+        assert_eq!(pick(None, None, Some("en_US.UTF-8")), Some("en-US".into()));
+        assert_eq!(pick(Some("POSIX"), None, Some("C")), None);
+
+        assert_eq!(super::coords_of(0.0, 0.0), (None, None));
+        assert_eq!(super::coords_of(51.5, 0.0), (Some(51.5), Some(0.0)));
+        assert_eq!(super::coords_of(0.0, -78.5), (Some(0.0), Some(-78.5)));
+        assert_eq!(super::coords_of(41.88, -87.63), (Some(41.88), Some(-87.63)));
     }
 }

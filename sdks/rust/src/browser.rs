@@ -3,7 +3,7 @@
 //! screen strategy, UDP probe, and the Widevine CDM from Google put into the
 //! profile before the engine starts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,10 +12,69 @@ use anyhow::Result;
 
 use crate::auto_resolve::{has_auto_fields, resolve_auto_fields};
 use crate::geo::{geo_check_via, GeoInfo};
-use crate::profile::{user_data_dir, Profile};
+use crate::profile::{apply_real_gpu, user_data_dir, Profile};
 use crate::proxy::{parse_proxy, probe_proxy, proxy_tls_args, proxy_to_arg_tls, ParsedProxy, UdpReach};
 use crate::runtime::Runtime;
-use crate::screen::{apply_screen_strategy, default_screen_mode_for, ScreenStrategy};
+use crate::screen::{apply_screen_strategy, default_screen_mode_for, real_screen_window_size, ScreenStrategy};
+
+/// Whether `tz` is a valid concrete IANA timezone safe for child process `TZ` env.
+pub fn valid_iana_timezone(tz: &str) -> bool {
+    let trimmed = tz.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.eq_ignore_ascii_case("auto") {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    if trimmed == "UTC" || trimmed == "GMT" {
+        return true;
+    }
+    let mut parts = trimmed.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !first.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in parts {
+        if seg.is_empty()
+            || seg == "."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 1
+}
+
+/// Build the extra environment overrides for the spawned browser process.
+/// When `config["timezone"]` is a valid concrete IANA timezone, adds `TZ=<tz>`
+/// unless `user_env` explicitly supplies a `TZ` entry.
+pub fn build_browser_env(
+    config: &serde_json::Value,
+    user_env: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(user_env.len() + 1);
+    let caller_set_tz = user_env.iter().any(|(k, _)| k == "TZ");
+    if !caller_set_tz {
+        if let Some(tz) = config.get("timezone").and_then(|v| v.as_str()) {
+            let trimmed = tz.trim();
+            if valid_iana_timezone(trimmed) {
+                out.push(("TZ".to_string(), trimmed.to_string()));
+            }
+        }
+    }
+    out.extend(user_env.iter().cloned());
+    out
+}
 
 /// Deterministic non-zero 32-bit FNV-1a of `<id>::<slot>`.
 fn noise_seed(id: &str, slot: &str) -> u32 {
@@ -104,6 +163,105 @@ pub struct LaunchOptions {
     pub android_media: bool,
     /// No profile name in the address bar and the window title.
     pub hide_profile_name: bool,
+    /// Pass through the host's real GPU (strip spoofed webgl/webgpu and keep WebGPU enabled).
+    pub real_gpu: bool,
+}
+
+/// Inputs to the pure [`build_launch_args`] command-line builder.
+pub struct BuildLaunchArgsInput<'a> {
+    pub profile: &'a Profile,
+    pub fp_file: &'a Path,
+    pub udd: &'a Path,
+    pub opts: &'a LaunchOptions,
+    pub use_real_screen: bool,
+    pub use_real_gpu: bool,
+    pub proxy_arg: Option<&'a str>,
+    pub proxy_tls_flags: &'a [String],
+    pub quic_enabled: bool,
+    pub webrtc_mode: WebRtcMode,
+    pub webrtc_public_ip: Option<&'a str>,
+    pub x11: bool,
+}
+
+/// Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`.
+pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
+    let profile = input.profile;
+    let opts = input.opts;
+    let mut argv: Vec<String> = vec![
+        format!("--fingerprint-profile={}", input.fp_file.display()),
+        format!("--user-data-dir={}", input.udd.display()),
+        "--no-first-run".into(),
+    ];
+    // A profile claiming desktop Linux keeps navigator.gpu and answers the
+    // adapter request with nothing, which is what Chrome on Linux does;
+    // real_gpu keeps real host WebGPU enabled.
+    if !input.use_real_gpu && !profile.has_webgpu() && !profile.claims_linux_desktop() {
+        argv.push("--disable-features=WebGPU".into());
+    }
+    if opts.android_media && profile.claims_mobile() {
+        argv.push("--shardx-android-media".into());
+    }
+    if opts.hide_profile_name {
+        argv.push("--shardx-hide-profile-name".into());
+    }
+    if !opts.headless && !opts.cdp {
+        argv.push("--hide-crash-restore-bubble".into());
+    }
+    // Engine-side real-screen switch only fires when host screen size was resolved
+    // under UseHost, and is paired with explicit landscape --window-size so
+    // Chromium does not fall back to a portrait default window.
+    if input.use_real_screen {
+        argv.push("--shardx-real-screen".into());
+        if !opts.extra_args.iter().any(|a| a.starts_with("--window-size")) {
+            if let Some((w, h)) = real_screen_window_size(&profile.config) {
+                argv.push(format!("--window-size={w},{h}"));
+            }
+        }
+    }
+    if let Some(proxy_arg) = input.proxy_arg {
+        argv.push(format!("--proxy-server={proxy_arg}"));
+        argv.extend(input.proxy_tls_flags.iter().cloned());
+        argv.push(if input.quic_enabled { "--enable-quic" } else { "--disable-quic" }.into());
+    }
+    match input.webrtc_mode {
+        WebRtcMode::Block => {
+            argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+            argv.push("--shardx-webrtc-policy=block".into());
+        }
+        WebRtcMode::TcpOnly => {
+            argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+            argv.push("--shardx-webrtc-policy=tcp_only".into());
+            if let Some(ip) = input.webrtc_public_ip {
+                argv.push(format!("--shardx-webrtc-public-ip={ip}"));
+            }
+        }
+        WebRtcMode::Auto => {}
+    }
+    if opts.cdp {
+        argv.push("--remote-debugging-port=0".into());
+        argv.push("--remote-allow-origins=*".into());
+        // Gates the Motion domain, which every synthesised click and
+        // keystroke goes through. Without it `Motion.createPointer` comes
+        // back as "wasn't found": the domain is absent from
+        // Schema.getDomains and /json/protocol rather than merely
+        // disabled, which is what keeps it free when nobody uses it. The
+        // launcher passes the same flag.
+        argv.push("--shardx-automation".into());
+    }
+    if opts.headless {
+        argv.push("--headless=new".into());
+        if opts.light {
+            argv.push("--shardx-light".into());
+        }
+    } else if opts.lean {
+        argv.push("--shardx-lean".into());
+    }
+    // Pin X11 (XWayland under Wayland) when DISPLAY is set on Linux, matching launch.rs.
+    if input.x11 && !opts.extra_args.iter().any(|a| a.starts_with("--ozone-platform")) {
+        argv.push("--ozone-platform=x11".into());
+    }
+    argv.extend(opts.extra_args.iter().cloned());
+    argv
 }
 
 /// A running engine process + the decisions made at launch.
@@ -266,7 +424,8 @@ impl Browser {
         } else {
             opts.screen_mode.unwrap_or_else(|| default_screen_mode_for(&profile.platform()))
         };
-        apply_screen_strategy(&mut profile.config, mode);
+        let applied_host = apply_screen_strategy(&mut profile.config, mode);
+        let use_real_screen = mode == ScreenStrategy::UseHost && applied_host;
 
         let proxy_udp_ms = reach.ms();
         let quic_enabled = opts.quic.unwrap_or(parsed.is_some() && reach.quic());
@@ -296,6 +455,10 @@ impl Browser {
         if profile.claims_mobile() {
             crate::profile::apply_chrome_brand(&mut profile.config);
         }
+        let use_real_gpu = opts.real_gpu || profile.uses_real_gpu();
+        if use_real_gpu {
+            apply_real_gpu(&mut profile.config);
+        }
         apply_noise_seeds(&mut profile.config, &profile.id);
         let fp_file = udd.join("fingerprint.json");
         std::fs::write(&fp_file, serde_json::to_string(&profile.config)?)?;
@@ -312,95 +475,66 @@ impl Browser {
             eprintln!("[shardx] Widevine not put in place: {e:#}");
         }
 
-        let mut argv: Vec<String> = vec![
-            format!("--fingerprint-profile={}", fp_file.display()),
-            format!("--user-data-dir={}", udd.display()),
-            "--no-first-run".into(),
-        ];
-        // A profile claiming desktop Linux keeps navigator.gpu and answers the
-        // adapter request with nothing, which is what Chrome on Linux does;
-        // disabling the feature would remove the object as well.
-        if !profile.has_webgpu() && !profile.claims_linux_desktop() {
-            argv.push("--disable-features=WebGPU".into());
-        }
-        if opts.android_media && profile.claims_mobile() {
-            argv.push("--shardx-android-media".into());
-        }
-        if opts.hide_profile_name {
-            argv.push("--shardx-hide-profile-name".into());
-        }
-        if !opts.headless && !opts.cdp {
-            argv.push("--restore-last-session".into());
-            argv.push("--hide-crash-restore-bubble".into());
-        }
-        if mode == ScreenStrategy::UseHost {
-            argv.push("--shardx-real-screen".into());
-        }
-        if let Some(p) = &route {
-            argv.push(format!("--proxy-server={}", proxy_to_arg_tls(p, use_tls)));
-            if use_tls {
-                // The floor of the irreversible switch, and the stand's roots when set.
-                argv.extend(proxy_tls_args(&self.runtime.proxy_tls_sticky_path())?);
-            }
-            argv.push(if quic_enabled { "--enable-quic" } else { "--disable-quic" }.into());
-        }
-        match webrtc_mode {
-            WebRtcMode::Block => {
-                argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
-                argv.push("--shardx-webrtc-policy=block".into());
-            }
-            WebRtcMode::TcpOnly => {
-                argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
-                argv.push("--shardx-webrtc-policy=tcp_only".into());
-                // Engine spoofs the public side of ICE candidates with this IP.
-                let mut ip = opts
-                    .webrtc_public_ip
-                    .clone()
-                    .or_else(|| geo.as_ref().map(|g| g.ip.clone()).filter(|s| !s.is_empty()));
-                if ip.is_none() {
-                    if let Some(p) = &route {
-                        if let Ok(g) = geo_check_via(Some(p), "ip-api.com").await {
-                            if !g.ip.is_empty() {
-                                ip = Some(g.ip);
-                            }
+        let proxy_arg = route.as_ref().map(|p| proxy_to_arg_tls(p, use_tls));
+        let proxy_tls_flags = if route.is_some() && use_tls {
+            proxy_tls_args(&self.runtime.proxy_tls_sticky_path())?
+        } else {
+            Vec::new()
+        };
+        let webrtc_public_ip = if webrtc_mode == WebRtcMode::TcpOnly {
+            let mut ip = opts
+                .webrtc_public_ip
+                .clone()
+                .or_else(|| geo.as_ref().map(|g| g.ip.clone()).filter(|s| !s.is_empty()));
+            if ip.is_none() {
+                if let Some(p) = &route {
+                    if let Ok(g) = geo_check_via(Some(p), "ip-api.com").await {
+                        if !g.ip.is_empty() {
+                            ip = Some(g.ip);
                         }
                     }
                 }
-                if let Some(ip) = ip {
-                    argv.push(format!("--shardx-webrtc-public-ip={ip}"));
-                }
             }
-            WebRtcMode::Auto => {}
-        }
+            ip
+        } else {
+            None
+        };
+
+        let spawn_env = build_browser_env(&profile.config, &opts.env);
+        let has_display = spawn_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "DISPLAY")
+            .map(|(_, v)| !v.is_empty())
+            .unwrap_or_else(|| std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()));
+        let x11 = cfg!(target_os = "linux") && has_display;
+
         if opts.cdp {
             let marker = udd.join("DevToolsActivePort");
             let _ = std::fs::remove_file(&marker);
-            argv.push("--remote-debugging-port=0".into());
-            argv.push("--remote-allow-origins=*".into());
-            // Gates the Motion domain, which every synthesised click and
-            // keystroke goes through. Without it `Motion.createPointer` comes
-            // back as "wasn't found": the domain is absent from
-            // Schema.getDomains and /json/protocol rather than merely
-            // disabled, which is what keeps it free when nobody uses it. The
-            // launcher passes the same flag.
-            argv.push("--shardx-automation".into());
         }
-        if opts.headless {
-            argv.push("--headless=new".into());
-            if opts.light {
-                argv.push("--shardx-light".into());
-            }
-        } else if opts.lean {
-            argv.push("--shardx-lean".into());
-        }
-        argv.extend(opts.extra_args.iter().cloned());
+
+        let argv = build_launch_args(&BuildLaunchArgsInput {
+            profile: &profile,
+            fp_file: &fp_file,
+            udd: &udd,
+            opts: &opts,
+            use_real_screen,
+            use_real_gpu,
+            proxy_arg: proxy_arg.as_deref(),
+            proxy_tls_flags: &proxy_tls_flags,
+            quic_enabled,
+            webrtc_mode,
+            webrtc_public_ip: webrtc_public_ip.as_deref(),
+            x11,
+        });
 
         let mut cmd = Command::new(self.runtime.binary_path());
         cmd.args(&argv)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for (k, v) in &opts.env {
+        for (k, v) in &spawn_env {
             cmd.env(k, v);
         }
         let child = cmd.spawn()?;
@@ -520,5 +654,156 @@ mod stop_tests {
         sess.stop().await.unwrap();
         assert!(!profile_in_use(&d));
         assert!(at.elapsed() > Duration::from_millis(400));
+    }
+}
+
+#[cfg(test)]
+mod antibot_launch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn valid_iana_timezone_and_build_browser_env() {
+        for ok in [
+            "America/Chicago",
+            "Asia/Ho_Chi_Minh",
+            "America/Argentina/Buenos_Aires",
+            "Etc/GMT+5",
+            "UTC",
+            "GMT",
+        ] {
+            assert!(valid_iana_timezone(ok), "{ok}");
+        }
+        for bad in ["", "  ", "auto", "AUTO", "EST", "../etc/passwd", "/America/Chicago", "America/", "America/New York"] {
+            assert!(!valid_iana_timezone(bad), "{bad}");
+        }
+
+        let env = build_browser_env(&json!({ "timezone": "America/Chicago" }), &[]);
+        assert_eq!(env, vec![("TZ".into(), "America/Chicago".into())]);
+
+        let custom = build_browser_env(
+            &json!({ "timezone": "America/Chicago" }),
+            &[("TZ".into(), "Europe/London".into())],
+        );
+        assert_eq!(custom, vec![("TZ".into(), "Europe/London".into())]);
+
+        assert!(build_browser_env(&json!({ "timezone": "auto" }), &[]).is_empty());
+        assert!(build_browser_env(&json!({ "timezone": "not a tz" }), &[]).is_empty());
+    }
+
+    #[test]
+    fn build_launch_args_pairs_real_screen_with_window_size_x11_real_gpu_and_no_restore_session() {
+        let mut win = Profile::new(
+            json!({
+                "navigator": { "platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+                "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032 },
+                "window": { "outer_width": 1920, "outer_height": 1031, "inner_width": 1920, "inner_height": 944 },
+                "webgl": { "vendor": "Google Inc. (NVIDIA)", "renderer": "ANGLE (NVIDIA)" },
+                "webgpu": { "vendor": "nvidia", "limits": { "maxBufferSize": 1024 } }
+            }),
+            Some("p1".into()),
+        );
+        let opts = LaunchOptions::default();
+        let args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &win,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &opts,
+            use_real_screen: true,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: true,
+        });
+        assert!(args.iter().any(|a| a == "--shardx-real-screen"));
+        assert!(args.iter().any(|a| a == "--window-size=1920,1031"));
+        assert!(args.iter().any(|a| a == "--ozone-platform=x11"));
+        assert!(args.iter().any(|a| a == "--hide-crash-restore-bubble"));
+        assert!(!args.iter().any(|a| a == "--restore-last-session"));
+        assert!(!args.iter().any(|a| a == "--disable-features=WebGPU"));
+
+        // Caller extra_args override avoids duplicate --window-size / --ozone-platform.
+        let custom_opts = LaunchOptions {
+            extra_args: vec!["--window-size=1280,720".into(), "--ozone-platform=wayland".into()],
+            ..Default::default()
+        };
+        let custom = build_launch_args(&BuildLaunchArgsInput {
+            profile: &win,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &custom_opts,
+            use_real_screen: true,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: true,
+        });
+        assert_eq!(custom.iter().filter(|a| a.starts_with("--window-size")).count(), 1);
+        assert_eq!(custom.iter().filter(|a| a.starts_with("--ozone-platform")).count(), 1);
+
+        // use_real_screen=false omits --shardx-real-screen and --window-size.
+        let no_host = build_launch_args(&BuildLaunchArgsInput {
+            profile: &win,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(!no_host.iter().any(|a| a == "--shardx-real-screen"));
+        assert!(!no_host.iter().any(|a| a.starts_with("--window-size")));
+        assert!(!no_host.iter().any(|a| a == "--ozone-platform=x11"));
+
+        // use_real_gpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPU.
+        win.use_real_gpu();
+        assert!(win.uses_real_gpu());
+        assert!(win.config.get("webgl").is_none());
+        assert!(win.config.get("webgpu").is_none());
+        assert!(!win.has_webgpu());
+        let rg = build_launch_args(&BuildLaunchArgsInput {
+            profile: &win,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &opts,
+            use_real_screen: false,
+            use_real_gpu: true,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(!rg.iter().any(|a| a == "--disable-features=WebGPU"));
+
+        // Without real_gpu, a Windows profile lacking webgpu still disables WebGPU.
+        let no_gpu = Profile::new(json!({ "navigator": { "platform": "Windows" } }), Some("p2".into()));
+        let disabled = build_launch_args(&BuildLaunchArgsInput {
+            profile: &no_gpu,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(disabled.iter().any(|a| a == "--disable-features=WebGPU"));
     }
 }

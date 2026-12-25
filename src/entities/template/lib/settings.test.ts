@@ -54,6 +54,7 @@ test("nothing of the identity or the fingerprint is kept, and each noise seed is
   assert.equal(profile.noise.canvas.seed, 77);
   assert.deepEqual(templateSettingsOf(kept), kept, "cut again, it stays");
   assert.deepEqual(templateSettingsOf(null), {});
+  assert.equal(templateSettingsOf({ _meta: { real_gpu: true, id: "p1" } })._meta.real_gpu, true);
 });
 
 test("a platform reads as the OS control names it", () => {

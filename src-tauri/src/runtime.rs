@@ -978,6 +978,7 @@ fn adopt_value(cfg: &mut serde_json::Value, lib: &std::collections::HashMap<Stri
         let mut changed = adopt_phone_angle_webgl(cfg);
         changed |= adopt_phone_platform_version(cfg, src, lib);
         changed |= adopt_desktop_min_cores(cfg);
+        changed |= adopt_linux_webauthn_uvpa(cfg);
         let Some(src) = src else { return changed };
         for key in ["fonts", "fonts_local"] {
             if cfg.get(key).is_none() {
@@ -1215,6 +1216,29 @@ fn adopt_desktop_min_cores(cfg: &mut serde_json::Value) -> bool {
     }
 }
 
+/// Chrome on desktop Linux has no platform authenticator (`uvpa`), yet the Linux library
+/// templates shipped with `webauthn.uvpa: true`. Ensure desktop Linux profiles report
+/// `false` (matching `randomize_device_claims`), leaving phones and other OSes alone.
+fn adopt_linux_webauthn_uvpa(cfg: &mut serde_json::Value) -> bool {
+    if !cfg.as_object().is_some_and(crate::space::profile::claims_linux_desktop) {
+        return false;
+    }
+    if cfg.pointer("/webauthn/uvpa").and_then(|v| v.as_bool()) == Some(false) {
+        return false;
+    }
+    let Some(obj) = cfg.as_object_mut() else {
+        return false;
+    };
+    let webauthn = obj
+        .entry("webauthn")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(w) = webauthn.as_object_mut() else {
+        return false;
+    };
+    w.insert("uvpa".into(), serde_json::Value::Bool(false));
+    true
+}
+
 /// A phone's bare WebGL vendor/renderer in the ANGLE form Chrome on Android reports (#131):
 /// "Qualcomm" / "Adreno (TM) 619" become "Google Inc. (Qualcomm)" / "ANGLE (Qualcomm, Adreno (TM) 619, OpenGL ES 3.2)".
 fn adopt_phone_angle_webgl(cfg: &mut serde_json::Value) -> bool {
@@ -1307,6 +1331,39 @@ mod adopt_tests {
         let mut phone = json!({ "navigator": { "platform": "Android", "hardware_concurrency": 2, "user_agent": "Mozilla/5.0 (Linux; Android 10; K)" }, "client_hints": { "mobile": true } });
         super::adopt_value(&mut phone, &lib);
         assert_eq!(phone["navigator"]["hardware_concurrency"], 2);
+    }
+
+    #[test]
+    fn adopt_sets_webauthn_uvpa_false_on_desktop_linux_only() {
+        let lib = std::collections::HashMap::new();
+        let mut linux_true = json!({
+            "navigator": { "platform": "Linux", "user_agent": LINUX_UA },
+            "webauthn": { "uvpa": true }
+        });
+        assert!(super::adopt_value(&mut linux_true, &lib));
+        assert_eq!(linux_true["webauthn"]["uvpa"], false);
+        assert!(!super::adopt_value(&mut linux_true, &lib), "idempotent once false");
+
+        let mut linux_missing = json!({
+            "navigator": { "platform": "Linux x86_64", "user_agent": LINUX_UA }
+        });
+        assert!(super::adopt_value(&mut linux_missing, &lib));
+        assert_eq!(linux_missing["webauthn"]["uvpa"], false);
+
+        // Phones (even with Linux platform) and Windows/macOS keep their own uvpa.
+        for mut keep in [
+            json!({ "navigator": { "platform": "Windows" }, "webauthn": { "uvpa": true } }),
+            json!({ "navigator": { "platform": "macOS" }, "webauthn": { "uvpa": true } }),
+            json!({
+                "navigator": { "platform": "Linux armv8l", "user_agent": PHONE_UA },
+                "client_hints": { "mobile": true },
+                "webauthn": { "uvpa": true }
+            }),
+        ] {
+            let before = keep.clone();
+            assert!(!super::adopt_value(&mut keep, &lib), "{keep}");
+            assert_eq!(keep, before);
+        }
     }
 
     #[test]
@@ -1597,7 +1654,8 @@ pub fn migrate_unlocked(cfg: &mut serde_json::Value) -> bool {
 /// extensions the template gained. 7: a phone's WebGL in the ANGLE form, its platform_version an
 /// Android release (#131). 9: Linux WebGL in the GLX form Chrome 158 reports, Cedar retired.
 /// 10: WebGPU features the template gained for the same GPU, Windows 11's only on 11 (#229).
-const MIGRATION_REV: u32 = 10;
+/// 11: desktop Linux profiles set webauthn.uvpa = false.
+const MIGRATION_REV: u32 = 11;
 
 /// What a migration was applied for; the install path and the start share it.
 fn migration_signature(target: &str, m: &RemoteManifest) -> String {

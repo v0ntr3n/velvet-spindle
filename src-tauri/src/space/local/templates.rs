@@ -71,7 +71,7 @@ const NESTED: &[(&str, &[&str])] = &[
     ("navigator", &["language", "accept_language", "languages", "do_not_track"]),
     ("screen", &["refresh_rate"]),
     ("window", &["keep_focus", "maximized"]),
-    ("_meta", &["proxy_id", "color", "extensions", "android_media"]),
+    ("_meta", &["proxy_id", "color", "extensions", "android_media", "real_gpu"]),
 ];
 
 /// A template's part of a stored profile (`_meta` inside); the noise seeds stay each profile's own.
@@ -108,6 +108,16 @@ pub fn apply(config: &mut Map<String, Value>, settings: &Map<String, Value>) {
                 config.insert(k, v);
             }
         }
+    }
+    // Mirror form.ts: real_gpu drops the spoofed graphics blocks so the host GPU answers natively.
+    if config
+        .get("_meta")
+        .and_then(|m| m.get("real_gpu"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        config.remove("webgl");
+        config.remove("webgpu");
     }
 }
 
@@ -356,6 +366,23 @@ mod tests {
         apply(&mut again, &profile());
         assert!(again.get("name").is_none() && again.get("webgl").is_none());
         assert!(again["_meta"].get("gpu_preset_id").is_none());
+    }
+
+    #[test]
+    fn real_gpu_setting_carries_through_template_and_strips_graphics_blocks() {
+        let mut src = profile();
+        src["_meta"]["real_gpu"] = json!(true);
+        let kept = settings_of(&src);
+        assert_eq!(kept["_meta"]["real_gpu"], json!(true));
+        let mut fresh = obj(json!({
+            "_meta": { "id": "", "gpu_preset_id": "win-rtx" },
+            "webgl": { "renderer": "RTX 4060" },
+            "webgpu": { "vendor": "nvidia" },
+        }));
+        apply(&mut fresh, &kept);
+        assert_eq!(fresh["_meta"]["real_gpu"], json!(true));
+        assert!(fresh.get("webgl").is_none(), "real_gpu must drop webgl");
+        assert!(fresh.get("webgpu").is_none(), "real_gpu must drop webgpu");
     }
 
     #[test]

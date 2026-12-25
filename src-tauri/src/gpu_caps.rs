@@ -79,6 +79,11 @@ pub struct Compat {
     /// runs — it just reports a shorter list than the device it names would.
     #[serde(default)]
     pub missing_webgpu: Vec<String>,
+    /// True when this computer renders WebGL in software (SwiftShader, llvmpipe, …)
+    /// while the profile claims a hardware GPU — shader-math probes catch the
+    /// mismatch even when every declared extension is supported.
+    #[serde(default)]
+    pub software_host: bool,
     /// The profile's own GPU string, so the UI can say "this is a Mali profile
     /// on an Apple GPU" without a second lookup.
     pub profile_renderer: String,
@@ -442,6 +447,16 @@ async fn remove_scratch(dir: &Path) {
     }
 }
 
+/// Software WebGL rasterizers whose shader-math / timing signatures contradict
+/// any hardware GPU claim (`cpu_gmath` -> `SPOOFED`).
+pub fn is_software_renderer(renderer: &str) -> bool {
+    let r = renderer.to_ascii_lowercase();
+    r.contains("swiftshader")
+        || r.contains("llvmpipe")
+        || r.contains("software rasterizer")
+        || r.contains("microsoft basic render driver")
+}
+
 /// Which of a fingerprint's declared extensions this machine cannot back.
 ///
 /// Only the direction that matters is checked. A profile that declares FEWER
@@ -493,13 +508,20 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
                 .unwrap_or_default()
         }
     };
+    // A software-rendered host claiming a discrete/integrated hardware GPU is
+    // caught by shader-math / timing checks even when extension lists match.
+    let software_host = is_software_renderer(&caps.renderer)
+        && !profile_renderer.is_empty()
+        && !is_software_renderer(&profile_renderer);
     Compat {
         compatible: missing_webgl1.is_empty()
             && missing_webgl2.is_empty()
-            && missing_webgpu.is_empty(),
+            && missing_webgpu.is_empty()
+            && !software_host,
         missing_webgl1,
         missing_webgl2,
         missing_webgpu,
+        software_host,
         profile_renderer,
     }
 }
@@ -761,6 +783,47 @@ mod tests {
         let disk = serde_json::to_string(&Disk { format: DISK_FORMAT, engine_build: "3".into(), caps: good }).unwrap();
         assert!(read_disk(&disk, "158.0.8127.36", "4").is_none(), "a rebuild of the same Chromium");
         assert!(read_disk(&disk, "158.0.8127.36", "3").is_some());
+    }
+
+    #[test]
+    fn software_rasterizer_host_flags_hardware_gpu_templates() {
+        for sw in [
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+            "ANGLE (Mesa, llvmpipe (LLVM 17.0.6, 256 bits), OpenGL 4.5)",
+            "Google SwiftShader",
+            "Software Rasterizer",
+            "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        ] {
+            assert!(is_software_renderer(sw), "expected software renderer: {sw}");
+            let host = HostGlCaps {
+                renderer: sw.into(),
+                vendor: "Google Inc.".into(),
+                webgl1: strings(M3_MAX_WEBGL1),
+                webgl2: strings(M3_MAX_WEBGL2),
+                webgpu: Some(vec![]),
+                engine_version: "159.0.8154.58".into(),
+            };
+            let hw_profile = json!({
+                "webgl": {
+                    "renderer": "ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.5.0)",
+                    "extensions": ["ANGLE_instanced_arrays"],
+                    "extensions_v2": ["EXT_float_blend"],
+                }
+            });
+            let c = compat(&hw_profile, &host);
+            assert!(!c.compatible, "software host {sw} must flag hardware GPU template");
+            assert!(c.software_host);
+            assert!(c.missing_webgl1.is_empty() && c.missing_webgl2.is_empty());
+
+            // A profile with no webgl block (real_gpu) or matching software renderer stays compatible.
+            assert!(compat(&json!({}), &host).compatible);
+            let sw_profile = json!({ "webgl": { "renderer": sw, "extensions": ["ANGLE_instanced_arrays"] } });
+            let sw_c = compat(&sw_profile, &host);
+            assert!(sw_c.compatible && !sw_c.software_host);
+        }
+        assert!(!is_software_renderer(M3_MAX));
+        assert!(!is_software_renderer(RADEON));
+        assert!(!is_software_renderer(MESA));
     }
 
     use std::sync::atomic::AtomicUsize;

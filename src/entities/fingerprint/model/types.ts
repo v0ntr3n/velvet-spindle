@@ -27,5 +27,7 @@ export type GpuCompat = {
   missing_webgl2: string[];
   /// WebGPU features the profile claims that this machine's adapter lacks.
   missing_webgpu: string[];
+  /// True when the host renders WebGL in software while the profile claims a hardware GPU.
+  software_host?: boolean;
   profile_renderer: string;
 };

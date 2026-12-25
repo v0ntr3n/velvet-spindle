@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -29,18 +30,51 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Mapping, Optional, Sequence, Union
 
 from .auto_resolve import has_auto_fields, resolve_auto_fields
 from .geo import GeoInfo, geo_check_via
-from .profile import Profile, user_data_dir as _user_data_dir
+from .profile import Profile, apply_real_gpu, user_data_dir as _user_data_dir
 from .engine_caps import checks_proxy_roots
 from .proxy import ParsedProxy, UdpReach, parse_proxy, probe_proxy, proxy_tls_args
 from .randomize import settle_platform_version
 from .runtime import (Runtime, adopt_library_fields, apply_apple_webgpu_features, apply_chrome_brand,
                       apply_engine_version, wait_profile_released)
-from .screen import apply_screen_strategy, default_mode_for
+from .screen import apply_screen_strategy, default_mode_for, real_screen_window_size
 from .widevine import ensure_widevine, harvest_widevine, install_widevine
+
+_IANA_TZ_RE = re.compile(r"^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)$", re.ASCII)
+
+
+def valid_iana_timezone(tz: object) -> bool:
+    """Whether `tz` is a valid concrete IANA timezone safe for child process `TZ` env."""
+    if not isinstance(tz, str):
+        return False
+    trimmed = tz.strip()
+    if not trimmed or len(trimmed) > 64 or trimmed.lower() == "auto" or ".." in trimmed:
+        return False
+    return bool(_IANA_TZ_RE.match(trimmed))
+
+
+def build_browser_env(
+    config: dict,
+    base_env: Optional[Mapping[str, str]] = None,
+    user_env: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Build the child browser process environment. When `config["timezone"]` is a
+    valid concrete IANA timezone, sets `TZ=<tz>` so POSIX `localtime()` /
+    `document.lastModified` agrees with ICU/V8 `getTimezoneOffset()`, unless the
+    caller explicitly supplied `TZ` in `user_env`."""
+    out = dict(os.environ if base_env is None else base_env)
+    caller_set_tz = user_env is not None and "TZ" in user_env
+    if not caller_set_tz:
+        raw_tz = config.get("timezone")
+        if isinstance(raw_tz, str) and valid_iana_timezone(raw_tz):
+            out["TZ"] = raw_tz.strip()
+    if user_env:
+        out.update(user_env)
+    return out
+
 
 _NOISE_DEFAULT = {
     "canvas":       {"enabled": False, "seed": 0},
@@ -71,6 +105,96 @@ def apply_noise_seeds(config: dict, profile_id: str) -> None:
     for slot, block in noise.items():
         if isinstance(block, dict) and not block.get("seed"):
             block["seed"] = _noise_seed(profile_id, slot)
+
+
+def build_launch_args(
+    *,
+    binary_path: Union[str, Path],
+    profile: Profile,
+    fp_file: Union[str, Path],
+    udd: Union[str, Path],
+    use_real_screen: bool,
+    use_real_gpu: bool,
+    cdp: bool = False,
+    headless: Union[bool, str] = False,
+    lean: bool = False,
+    android_media: bool = False,
+    hide_profile_name: bool = False,
+    proxy_arg: Optional[str] = None,
+    proxy_tls_flags: Optional[Sequence[str]] = None,
+    quic_enabled: bool = False,
+    webrtc_mode: str = "auto",
+    webrtc_public_ip: Optional[str] = None,
+    x11: bool = False,
+    extra_args: Optional[Sequence[str]] = None,
+) -> list[str]:
+    """Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`."""
+    extra = list(extra_args) if extra_args else []
+    argv: list[str] = [
+        str(binary_path),
+        f"--fingerprint-profile={fp_file}",
+        f"--user-data-dir={udd}",
+        "--no-first-run",
+    ]
+    # A Linux profile keeps navigator.gpu and answers the adapter request
+    # with nothing, as Chrome on Linux does; real_gpu keeps host WebGPU enabled.
+    if not use_real_gpu and not profile.has_webgpu and not profile.claims_linux_desktop:
+        argv.append("--disable-features=WebGPU")
+    if android_media and profile.claims_mobile:
+        argv.append("--shardx-android-media")
+    if hide_profile_name:
+        argv.append("--shardx-hide-profile-name")
+    if not headless and not cdp:
+        argv.append("--hide-crash-restore-bubble")
+    # Engine-side real-screen switch only fires when host screen size was resolved
+    # under use_host, and is paired with explicit landscape --window-size so
+    # Chromium does not fall back to a portrait default window.
+    if use_real_screen:
+        argv.append("--shardx-real-screen")
+        if not any(a.startswith("--window-size") for a in extra):
+            win_size = real_screen_window_size(profile.config)
+            if win_size is not None:
+                argv.append(f"--window-size={win_size[0]},{win_size[1]}")
+    if proxy_arg:
+        argv.append(f"--proxy-server={proxy_arg}")
+        if proxy_tls_flags:
+            argv += list(proxy_tls_flags)
+        argv.append("--enable-quic" if quic_enabled else "--disable-quic")
+    if webrtc_mode == "block":
+        argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                 "--shardx-webrtc-policy=block"]
+    elif webrtc_mode == "tcp_only":
+        argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                 "--shardx-webrtc-policy=tcp_only"]
+        if webrtc_public_ip:
+            argv.append(f"--shardx-webrtc-public-ip={webrtc_public_ip}")
+    if cdp:
+        # Gates the Motion domain, which every synthesised click and
+        # keystroke goes through. Without it `Motion.createPointer` comes
+        # back as "wasn't found": the domain is not merely disabled, it is
+        # absent from Schema.getDomains and /json/protocol, which is what
+        # keeps it free when nobody uses it. The launcher passes the same
+        # flag whenever it opens a profile for automation.
+        argv += [
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            "--shardx-automation",
+        ]
+    # "light": headless in one process (about
+    # half the memory; a page crash closes the browser). lean: a window
+    # without the spare tab process, Gemini and preloaded popups.
+    if headless:
+        argv.append("--headless=new")
+        if headless == "light":
+            argv.append("--shardx-light")
+    elif lean:
+        argv.append("--shardx-lean")
+    # Pin X11 (XWayland under Wayland) when DISPLAY is set on Linux, matching launch.rs.
+    if x11 and not any(a.startswith("--ozone-platform") for a in extra):
+        argv.append("--ozone-platform=x11")
+    if extra:
+        argv += extra
+    return argv
 
 
 def _close_over_cdp(ws_url: str, timeout: float = 2.0) -> bool:
@@ -168,6 +292,7 @@ class Browser:
         extra_args: Optional[list[str]] = None,
         android_media: bool = False,
         hide_profile_name: bool = False,       # no name in the address bar / window title
+        real_gpu: bool = False,                # pass through real host GPU (strip webgl/webgpu)
         env: Optional[dict[str, str]] = None,
         webrtc: str = "auto",                  # "auto" | "block" | "tcp_only"
         webrtc_public_ip: Optional[str] = None,
@@ -210,7 +335,8 @@ class Browser:
 
         # A phone keeps its own screen whatever the option says, as in the launcher (#131).
         mode = "profile" if profile.claims_mobile else (screen_mode or default_mode_for(profile.platform))
-        apply_screen_strategy(profile.config, mode)
+        applied_host = apply_screen_strategy(profile.config, mode)
+        use_real_screen = mode == "use_host" and applied_host
         proxy_udp_ms: Optional[float] = reach.ms
         quic_enabled = quic if quic is not None else (parsed is not None and reach.quic)
         webrtc_mode = webrtc
@@ -236,6 +362,9 @@ class Browser:
         settle_platform_version(profile.config)
         if profile.claims_mobile:
             apply_chrome_brand(profile.config)
+        use_real_gpu = bool(real_gpu) or profile.uses_real_gpu
+        if use_real_gpu:
+            apply_real_gpu(profile.config)
         apply_noise_seeds(profile.config, profile.id)
         fp_file = udd / "fingerprint.json"
         fp_file.write_text(json.dumps(profile.config), encoding="utf-8")
@@ -254,38 +383,8 @@ class Browser:
         except Exception as e:
             print(f"[shardx] Widevine not put in place: {e}", file=sys.stderr, flush=True)
 
-        argv: list[str] = [
-            str(self.runtime.binary_path),
-            f"--fingerprint-profile={fp_file}",
-            f"--user-data-dir={udd}",
-            "--no-first-run",
-        ]
-        # A Linux profile keeps navigator.gpu and answers the adapter request
-        # with nothing, as Chrome on Linux does; the switch removes the object.
-        if not profile.has_webgpu and not profile.claims_linux_desktop:
-            argv.append("--disable-features=WebGPU")
-        if android_media and profile.claims_mobile:
-            argv.append("--shardx-android-media")
-        if hide_profile_name:
-            argv.append("--shardx-hide-profile-name")
-        if not headless and not cdp:
-            argv += ["--restore-last-session", "--hide-crash-restore-bubble"]
-        # Engine-side real-screen switch only fires on use_host (where the
-        # SDK already rewrote screen.* — keep them in sync with the launcher).
-        if mode == "use_host":
-            argv.append("--shardx-real-screen")
-        if parsed is not None:
-            argv.append(f"--proxy-server={route.to_arg()}")
-            if use_tls:
-                # The floor of the irreversible switch, and the stand's roots when set.
-                argv += proxy_tls_args(self.runtime.proxy_tls_sticky_path)
-            argv.append("--enable-quic" if quic_enabled else "--disable-quic")
-        if webrtc_mode == "block":
-            argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                     "--shardx-webrtc-policy=block"]
-        elif webrtc_mode == "tcp_only":
-            argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                     "--shardx-webrtc-policy=tcp_only"]
+        resolved_webrtc_ip: Optional[str] = None
+        if webrtc_mode == "tcp_only":
             # Engine spoofs the public side of ICE candidates with this IP.
             # Match the launcher: ALWAYS resolve when proxy is bound — relying
             # on `geo` from auto-resolve only works when the profile has auto
@@ -296,36 +395,34 @@ class Browser:
                     ip = geo_check_via(route).ip or None
                 except Exception:
                     ip = None
-            if ip:
-                argv.append(f"--shardx-webrtc-public-ip={ip}")
+            resolved_webrtc_ip = ip
+
+        proc_env = build_browser_env(profile.config, os.environ, env)
+        x11 = sys.platform.startswith("linux") and bool(proc_env.get("DISPLAY"))
         if cdp:
             (udd / "DevToolsActivePort").unlink(missing_ok=True)
-            # Gates the Motion domain, which every synthesised click and
-            # keystroke goes through. Without it `Motion.createPointer` comes
-            # back as "wasn't found": the domain is not merely disabled, it is
-            # absent from Schema.getDomains and /json/protocol, which is what
-            # keeps it free when nobody uses it. The launcher passes the same
-            # flag whenever it opens a profile for automation.
-            argv += [
-                "--remote-debugging-port=0",
-                "--remote-allow-origins=*",
-                "--shardx-automation",
-            ]
-        # "light": headless in one process (about
-        # half the memory; a page crash closes the browser). lean: a window
-        # without the spare tab process, Gemini and preloaded popups.
-        if headless:
-            argv.append("--headless=new")
-            if headless == "light":
-                argv.append("--shardx-light")
-        elif lean:
-            argv.append("--shardx-lean")
-        if extra_args:
-            argv += list(extra_args)
 
-        proc_env = os.environ.copy()
-        if env:
-            proc_env.update(env)
+        argv = build_launch_args(
+            binary_path=self.runtime.binary_path,
+            profile=profile,
+            fp_file=fp_file,
+            udd=udd,
+            use_real_screen=use_real_screen,
+            use_real_gpu=use_real_gpu,
+            cdp=cdp,
+            headless=headless,
+            lean=lean,
+            android_media=android_media,
+            hide_profile_name=hide_profile_name,
+            proxy_arg=route.to_arg() if parsed is not None and route is not None else None,
+            proxy_tls_flags=proxy_tls_args(self.runtime.proxy_tls_sticky_path) if (parsed is not None and use_tls) else None,
+            quic_enabled=quic_enabled,
+            webrtc_mode=webrtc_mode,
+            webrtc_public_ip=resolved_webrtc_ip,
+            x11=x11,
+            extra_args=extra_args,
+        )
+
         proc = subprocess.Popen(
             argv,
             env=proc_env,

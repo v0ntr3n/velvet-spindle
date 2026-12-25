@@ -207,27 +207,43 @@ def settle_platform_version(config: dict) -> bool:
     return changed
 
 
+def x86_cores_for(host_cores: int) -> int:
+    """Pick an x86 logical-core count from `X86_CORES` within `[host-4, host]` (floor 4)."""
+    lo = max(0, host_cores - 4)
+    hi = host_cores if host_cores >= 4 else 4
+    candidates = [n for n in X86_CORES if lo <= n <= hi]
+    if candidates:
+        return random.choice(candidates)
+    pool = [n for n in X86_CORES if n <= host_cores] if host_cores >= 4 else X86_CORES
+    pool = pool or X86_CORES
+    return min(pool, key=lambda n: abs(n - host_cores))
+
+
+def _mac_hw_key(config: dict, profile_id: Optional[str]) -> Optional[str]:
+    meta = config.get("_meta") if isinstance(config.get("_meta"), dict) else {}
+    for key in (profile_id, meta.get("gpu_preset_id"), config.get("name")):
+        if isinstance(key, str) and key in MAC_HW_CONFIGS:
+            return key
+    return None
+
+
 def randomize_hardware(config: dict, profile_id: Optional[str] = None) -> None:
     """In-place: pick a fresh (hardware_concurrency, device_memory) pair.
 
-    macOS: curated MAC_HW_CONFIGS table by profile id.
-    Windows / Linux: bracket the host CPU count within [C-4, C+2] from the
-    X86_CORES set; floor device_memory by core count (>=12 → 16, else 8) and
+    macOS: curated MAC_HW_CONFIGS table by template/preset id.
+    Windows / Linux: bracket the host CPU count within `[C-4, C]` (never under 4)
+    from X86_CORES; floor device_memory by core count (>=12 → 16, else 8) and
     cap by `host_ram_bucket_gb()`.
     """
     platform = ((config.get("navigator") or {}).get("platform") or "")
 
-    if platform == "macOS" and profile_id and profile_id in MAC_HW_CONFIGS:
-        cores, mem = random.choice(MAC_HW_CONFIGS[profile_id])
+    if platform == "macOS":
+        key = _mac_hw_key(config, profile_id)
+        if not key:
+            return
+        cores, mem = random.choice(MAC_HW_CONFIGS[key])
     elif platform in ("Windows", "Linux"):
-        c = host_logical_cores()
-        lo = max(0, c - 4)
-        hi = c + 2
-        candidates = [n for n in X86_CORES if lo <= n <= hi]
-        if candidates:
-            cores = random.choice(candidates)
-        else:
-            cores = min(X86_CORES, key=lambda n: abs(n - c))
+        cores = x86_cores_for(host_logical_cores())
         real = host_ram_bucket_gb()
         floor = 16 if cores >= 12 else 8
         mem_cand = [m for m in (8, 16, 32) if floor <= m <= real]

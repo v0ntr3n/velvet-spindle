@@ -77,6 +77,18 @@ class Profile:
                 block.setdefault(knob, soft)
         return self
 
+    def use_real_gpu(self) -> "Profile":
+        """Use the host's real GPU instead of spoofing WebGL/WebGPU: strips
+        `webgl` and `webgpu` and sets `_meta.real_gpu = True` so launch keeps
+        real WebGPU enabled."""
+        apply_real_gpu(self.config)
+        return self
+
+    @property
+    def uses_real_gpu(self) -> bool:
+        """Whether the profile passes through the host GPU (`_meta.real_gpu is True`)."""
+        return config_uses_real_gpu(self.config)
+
     # ---- platform helpers ----
 
     @property
@@ -107,6 +119,23 @@ class Profile:
     def has_webgpu(self) -> bool:
         wgp = self.config.get("webgpu")
         return wgp is not None and bool(wgp.get("limits"))
+
+
+def apply_real_gpu(config: dict) -> None:
+    """In-place: strip spoofed `webgl`/`webgpu` blocks and record `_meta.real_gpu = True`."""
+    config.pop("webgl", None)
+    config.pop("webgpu", None)
+    meta = config.get("_meta")
+    if not isinstance(meta, dict):
+        meta = {}
+        config["_meta"] = meta
+    meta["real_gpu"] = True
+
+
+def config_uses_real_gpu(config: dict) -> bool:
+    """Whether a config opts into host GPU passthrough (`_meta.real_gpu is True`)."""
+    meta = config.get("_meta")
+    return isinstance(meta, dict) and meta.get("real_gpu") is True
 
 
 class FingerprintLibrary:

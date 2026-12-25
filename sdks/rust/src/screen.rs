@@ -38,9 +38,10 @@ fn as_int(v: Option<&Value>) -> i64 {
 
 /// Apply `mode` to `cfg` in place. No-op for `Profile` or when the host size
 /// can't be probed, and for a phone in every mode, as in the launcher (#131).
-pub fn apply_screen_strategy(cfg: &mut Value, mode: ScreenStrategy) {
+/// Returns `true` when a non-profile mode had a real host screen size available.
+pub fn apply_screen_strategy(cfg: &mut Value, mode: ScreenStrategy) -> bool {
     if crate::profile::config_claims_mobile(cfg) {
-        return;
+        return false;
     }
     let host = if mode == ScreenStrategy::Profile {
         None
@@ -52,19 +53,21 @@ pub fn apply_screen_strategy(cfg: &mut Value, mode: ScreenStrategy) {
     } else {
         host_screen_scale()
     };
-    apply_screen_strategy_with_host(cfg, mode, host, scale);
+    apply_screen_strategy_with_host(cfg, mode, host, scale)
 }
 
 /// Apply `mode` to `cfg` in place using an explicit host screen size and scale.
+/// Returns `true` when `mode != Profile` and `host` was provided.
 pub fn apply_screen_strategy_with_host(
     cfg: &mut Value,
     mode: ScreenStrategy,
     host: Option<(i64, i64)>,
     host_scale: Option<f64>,
-) {
+) -> bool {
     if crate::profile::config_claims_mobile(cfg) {
-        return;
+        return false;
     }
+    let applied_host = mode != ScreenStrategy::Profile && host.is_some();
     if let Some((hw, hh)) = host {
         match mode {
             ScreenStrategy::CapToHost => cap_to_host(cfg, hw, hh),
@@ -79,7 +82,76 @@ pub fn apply_screen_strategy_with_host(
             }
         }
     }
+    fill_window_from_screen(cfg);
     fit_window_to_screen(cfg);
+    applied_host
+}
+
+/// Derive a desktop `window` block from `screen` when `window` is missing or
+/// names no positive outer dimensions — mirrors `fill_window_from_screen` in
+/// `src-tauri/src/launch.rs`. Preserves extra keys such as `keep_focus`.
+pub fn fill_window_from_screen(cfg: &mut Value) -> bool {
+    if crate::profile::config_claims_mobile(cfg) {
+        return false;
+    }
+    let Some(scr) = cfg.get("screen").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let (w, h) = (as_int(scr.get("width")), as_int(scr.get("height")));
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    if let Some(win) = cfg.get("window").and_then(|v| v.as_object()) {
+        if as_int(win.get("outer_width")) > 0 && as_int(win.get("outer_height")) > 0 {
+            return false;
+        }
+    }
+    let raw_aw = as_int(scr.get("avail_width"));
+    let raw_ah = as_int(scr.get("avail_height"));
+    let avail_w = (if raw_aw > 0 { raw_aw } else { w }).min(w).max(1);
+    let avail_h = (if raw_ah > 0 { raw_ah } else { h }).min(h).max(1);
+    let outer_h = (avail_h - 1).max(1);
+    if !cfg.get("window").map(|w| w.is_object()).unwrap_or(false) {
+        cfg["window"] = json!({});
+    }
+    let Some(win) = cfg.get_mut("window").and_then(|v| v.as_object_mut()) else {
+        return false;
+    };
+    win.insert("outer_width".into(), json!(avail_w));
+    win.insert("outer_height".into(), json!(outer_h));
+    win.insert("inner_width".into(), json!(avail_w));
+    win.insert("inner_height".into(), json!((outer_h - 87).max(1)));
+    true
+}
+
+/// Fitted landscape window size for `--window-size=W,H` when `--shardx-real-screen`
+/// is passed. Uses `window.outer_width`/`outer_height`, falling back to
+/// `screen.avail_width` × `screen.avail_height - 1`.
+pub fn real_screen_window_size(cfg: &Value) -> Option<(i64, i64)> {
+    if let Some(win) = cfg.get("window").and_then(|v| v.as_object()) {
+        let (ow, oh) = (as_int(win.get("outer_width")), as_int(win.get("outer_height")));
+        if ow > 0 && oh > 0 {
+            return Some((ow, oh));
+        }
+    }
+    if let Some(scr) = cfg.get("screen").and_then(|v| v.as_object()) {
+        let (w, h) = (as_int(scr.get("width")), as_int(scr.get("height")));
+        let (raw_aw, raw_ah) = (as_int(scr.get("avail_width")), as_int(scr.get("avail_height")));
+        let aw = if raw_aw > 0 {
+            if w > 0 { raw_aw.min(w) } else { raw_aw }
+        } else {
+            w
+        };
+        let ah = if raw_ah > 0 {
+            if h > 0 { raw_ah.min(h) } else { raw_ah }
+        } else {
+            h
+        };
+        if aw > 0 && ah > 0 {
+            return Some((aw, (ah - 1).max(1)));
+        }
+    }
+    None
 }
 
 /// A window bigger than its screen's work area shrinks to fit (#215), as the launcher's
@@ -306,5 +378,28 @@ mod fit_tests {
         apply_screen_strategy_with_host(&mut phone, ScreenStrategy::UseHost, Some((1920, 1080)), Some(1.0));
         apply_screen_strategy_with_host(&mut phone, ScreenStrategy::CapToHost, Some((1920, 1080)), Some(1.0));
         assert_eq!(phone, before_phone);
+    }
+
+    #[test]
+    fn fill_window_from_screen_and_real_screen_window_size() {
+        let mut cfg = json!({
+            "navigator": { "platform": "Linux", "user_agent": "Mozilla/5.0 (X11; Linux x86_64)" },
+            "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1080 },
+            "window": { "keep_focus": true }
+        });
+        assert!(fill_window_from_screen(&mut cfg));
+        assert_eq!(
+            cfg["window"],
+            json!({ "keep_focus": true, "outer_width": 1920, "outer_height": 1079, "inner_width": 1920, "inner_height": 992 })
+        );
+        assert!(!fill_window_from_screen(&mut cfg), "already populated window stays");
+        assert_eq!(real_screen_window_size(&cfg), Some((1920, 1079)));
+        assert_eq!(
+            real_screen_window_size(&json!({ "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040 } })),
+            Some((1920, 1039))
+        );
+        assert!(apply_screen_strategy_with_host(&mut cfg.clone(), ScreenStrategy::UseHost, Some((1920, 1080)), Some(1.0)));
+        assert!(!apply_screen_strategy_with_host(&mut cfg.clone(), ScreenStrategy::UseHost, None, None));
+        assert!(!apply_screen_strategy_with_host(&mut cfg.clone(), ScreenStrategy::Profile, Some((1920, 1080)), Some(1.0)));
     }
 }

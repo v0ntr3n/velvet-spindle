@@ -7,7 +7,7 @@ const NESTED: Record<string, readonly string[]> = {
   navigator: ["language", "accept_language", "languages", "do_not_track"],
   screen: ["refresh_rate"],
   window: ["keep_focus", "maximized"],
-  _meta: ["proxy_id", "color", "extensions", "android_media"],
+  _meta: ["proxy_id", "color", "extensions", "android_media", "real_gpu"],
 };
 
 const clone = <T>(v: T): T => (v === undefined ? v : JSON.parse(JSON.stringify(v)));

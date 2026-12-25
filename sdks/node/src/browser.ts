@@ -22,17 +22,49 @@ import { join } from "node:path";
 
 import { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
 import { geoCheckVia, type GeoInfo } from "./geo.js";
-import { Profile, userDataDir, adoptLibraryFields, applyAppleWebGpuFeatures, applyChromeBrand, applyEngineVersion } from "./profile.js";
+import { Profile, userDataDir, adoptLibraryFields, applyAppleWebGpuFeatures, applyChromeBrand, applyEngineVersion, applyRealGpu } from "./profile.js";
 import { checksProxyRoots } from "./engineCaps.js";
 import { parseProxy, probeProxy, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach, type ParsedProxy } from "./proxy.js";
 import { settlePlatformVersion } from "./randomize.js";
 import { waitProfileReleased, type Runtime } from "./runtime.js";
-import { applyScreenStrategy, defaultScreenModeFor, type ScreenStrategy } from "./screen.js";
+import { applyScreenStrategy, defaultScreenModeFor, realScreenWindowSize, type ScreenStrategy } from "./screen.js";
 import { ensureWidevine, harvestWidevine, installWidevine } from "./widevine.js";
 
 export type WebRtcMode   = "auto" | "block" | "tcp_only";
 /** Legacy alias retained for back-compat; prefer `ScreenStrategy`. */
 export type ScreenMode   = ScreenStrategy;
+
+const IANA_TZ_RE = /^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+)$/;
+
+/** Whether `tz` is a valid concrete IANA timezone safe for child process `TZ` env. */
+export function validIanaTimezone(tz: unknown): tz is string {
+  if (typeof tz !== "string") return false;
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 64 || trimmed.toLowerCase() === "auto") return false;
+  if (trimmed.includes("..")) return false;
+  return IANA_TZ_RE.test(trimmed);
+}
+
+/**
+ * Build the child browser process environment. When `config.timezone` is a valid
+ * concrete IANA timezone, sets `TZ=<tz>` so POSIX `localtime()` / `document.lastModified`
+ * agrees with ICU/V8 `getTimezoneOffset()`, unless the caller explicitly supplied `TZ`
+ * in `userEnv`.
+ */
+export function buildBrowserEnv(
+  config: Record<string, unknown>,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  userEnv?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...baseEnv };
+  const callerSetTz = !!(userEnv && Object.prototype.hasOwnProperty.call(userEnv, "TZ"));
+  if (!callerSetTz) {
+    const rawTz = typeof config["timezone"] === "string" ? config["timezone"].trim() : "";
+    if (validIanaTimezone(rawTz)) out["TZ"] = rawTz;
+  }
+  if (userEnv) Object.assign(out, userEnv);
+  return out;
+}
 
 const noiseDefault = (): Record<string, Record<string, number | boolean>> => ({
   canvas:       { enabled: false, seed: 0 },
@@ -81,6 +113,8 @@ export interface LaunchOptions {
   androidMedia?: boolean;
   /** No profile name in the address bar and the window title. */
   hideProfileName?: boolean;
+  /** Pass through the host's real GPU (strip spoofed webgl/webgpu and keep WebGPU enabled). */
+  realGpu?: boolean;
   env?: Record<string, string>;
   webrtc?: WebRtcMode;
   webrtcPublicIp?: string;
@@ -96,6 +130,91 @@ export interface LaunchOptions {
   probeTimeoutMs?: number;
   /** Custom user-data-dir root. Defaults to ./shardx-profiles/<id>/. */
   userDataDir?: string;
+}
+
+export interface BuildLaunchArgsInput {
+  profile: Profile;
+  fpFile: string;
+  udd: string;
+  opts: LaunchOptions;
+  useRealScreen: boolean;
+  useRealGpu: boolean;
+  proxyArg?: string;
+  proxyTlsFlags?: string[];
+  quicEnabled?: boolean;
+  webrtcMode: WebRtcMode;
+  webrtcPublicIp?: string;
+  x11?: boolean;
+}
+
+/** Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`. */
+export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
+  const { profile, fpFile, udd, opts, useRealScreen, useRealGpu } = input;
+  const extra = opts.extraArgs ?? [];
+  const argv: string[] = [
+    `--fingerprint-profile=${fpFile}`,
+    `--user-data-dir=${udd}`,
+    "--no-first-run",
+  ];
+  // A Linux profile keeps navigator.gpu and answers the adapter request with
+  // nothing, as Chrome on Linux does; realGpu keeps real host WebGPU enabled.
+  if (!useRealGpu && !profile.hasWebGPU && !profile.claimsLinuxDesktop) {
+    argv.push("--disable-features=WebGPU");
+  }
+  if (opts.androidMedia && profile.claimsMobile) {
+    argv.push("--shardx-android-media");
+  }
+  if (opts.hideProfileName) argv.push("--shardx-hide-profile-name");
+  if (!opts.headless && !opts.cdp) {
+    argv.push("--hide-crash-restore-bubble");
+  }
+  // Engine-side real-screen switch only fires when host screen size was resolved
+  // under use_host, and is paired with explicit landscape --window-size so
+  // Chromium does not fall back to a portrait default window.
+  if (useRealScreen) {
+    argv.push("--shardx-real-screen");
+    if (!extra.some((a) => a.startsWith("--window-size"))) {
+      const winSize = realScreenWindowSize(profile.config);
+      if (winSize) argv.push(`--window-size=${winSize[0]},${winSize[1]}`);
+    }
+  }
+  if (input.proxyArg) {
+    argv.push(`--proxy-server=${input.proxyArg}`);
+    if (input.proxyTlsFlags?.length) argv.push(...input.proxyTlsFlags);
+    argv.push(input.quicEnabled ? "--enable-quic" : "--disable-quic");
+  }
+  if (input.webrtcMode === "block") {
+    argv.push(
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--shardx-webrtc-policy=block",
+    );
+  } else if (input.webrtcMode === "tcp_only") {
+    argv.push(
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--shardx-webrtc-policy=tcp_only",
+    );
+    if (input.webrtcPublicIp) argv.push(`--shardx-webrtc-public-ip=${input.webrtcPublicIp}`);
+  }
+  if (opts.cdp) {
+    // Gates the Motion domain, which every synthesised click and keystroke
+    // goes through. Without it `Motion.createPointer` comes back as "wasn't
+    // found": the domain is absent from Schema.getDomains and
+    // /json/protocol rather than merely disabled, which is what keeps it
+    // free when nobody uses it. The launcher passes the same flag.
+    argv.push("--remote-debugging-port=0", "--remote-allow-origins=*", "--shardx-automation");
+  }
+  if (opts.headless) {
+    argv.push("--headless=new");
+    if (opts.headless === "light") argv.push("--shardx-light");
+  } else if (opts.lean) {
+    argv.push("--shardx-lean");
+  }
+  // Pin X11 (XWayland under Wayland) when DISPLAY is set on Linux, matching launch.rs.
+  if (input.x11 && !extra.some((a) => a.startsWith("--ozone-platform"))) {
+    argv.push("--ozone-platform=x11");
+  }
+  if (extra.length) argv.push(...extra);
+  return argv;
 }
 
 /**
@@ -218,7 +337,8 @@ export class Browser {
 
     // A phone keeps its own screen whatever the option says, as in the launcher (#131).
     const mode: ScreenStrategy = profile.claimsMobile ? "profile" : opts.screenMode ?? defaultScreenModeFor(profile.platform);
-    applyScreenStrategy(profile.config, mode);
+    const appliedHost = applyScreenStrategy(profile.config, mode);
+    const useRealScreen = mode === "use_host" && appliedHost;
     const proxyUdpMs = reach.ms;
     const quicEnabled = opts.quic ?? (parsed !== null && reach.quic);
     let webrtcMode: WebRtcMode = opts.webrtc ?? "auto";
@@ -236,6 +356,8 @@ export class Browser {
     applyAppleWebGpuFeatures(profile.config);
     settlePlatformVersion(profile.config);
     if (profile.claimsMobile) applyChromeBrand(profile.config);
+    const useRealGpu = Boolean(opts.realGpu) || profile.usesRealGpu;
+    if (useRealGpu) applyRealGpu(profile.config);
     applyNoiseSeeds(profile.config, profile.id);
     const fpFile = join(udd, "fingerprint.json");
     writeFileSync(fpFile, JSON.stringify(profile.config));
@@ -248,40 +370,8 @@ export class Browser {
     try { harvestWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine harvest skipped: ${(e as Error).message}`); }
     try { installWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine not put in place: ${(e as Error).message}`); }
 
-    const argv: string[] = [
-      `--fingerprint-profile=${fpFile}`,
-      `--user-data-dir=${udd}`,
-      "--no-first-run",
-    ];
-    // A Linux profile keeps navigator.gpu and answers the adapter request with
-    // nothing, as Chrome on Linux does; the switch would remove the object too.
-    if (!profile.hasWebGPU && !profile.claimsLinuxDesktop)
-      argv.push("--disable-features=WebGPU");
-    if (opts.androidMedia && profile.claimsMobile)
-      argv.push("--shardx-android-media");
-    if (opts.hideProfileName) argv.push("--shardx-hide-profile-name");
-    if (!opts.headless && !opts.cdp) {
-      argv.push("--restore-last-session", "--hide-crash-restore-bubble");
-    }
-    // Engine-side real-screen switch only fires on use_host (where the SDK
-    // already rewrote screen.* — keep them in sync with the launcher).
-    if (mode === "use_host") argv.push("--shardx-real-screen");
-    if (parsed) {
-      argv.push(`--proxy-server=${proxyToArg(route ?? parsed)}`);
-      // The floor of the irreversible switch, and the stand's roots when set.
-      if (useTls) argv.push(...proxyTlsArgs(this.runtime.proxyTlsStickyPath));
-      argv.push(quicEnabled ? "--enable-quic" : "--disable-quic");
-    }
-    if (webrtcMode === "block") {
-      argv.push(
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-        "--shardx-webrtc-policy=block",
-      );
-    } else if (webrtcMode === "tcp_only") {
-      argv.push(
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-        "--shardx-webrtc-policy=tcp_only",
-      );
+    let webrtcPublicIp: string | undefined;
+    if (webrtcMode === "tcp_only") {
       // Engine spoofs the public side of ICE candidates with this IP.
       // Match the launcher: ALWAYS resolve when proxy is bound — relying
       // on `geo` from auto-resolve only works when the profile has auto
@@ -290,28 +380,31 @@ export class Browser {
       if (!ip && route) {
         try { ip = (await geoCheckVia(route)).ip || undefined; } catch { /* leave undefined */ }
       }
-      if (ip) argv.push(`--shardx-webrtc-public-ip=${ip}`);
+      webrtcPublicIp = ip;
     }
+
+    const spawnEnv = buildBrowserEnv(profile.config, process.env, opts.env);
+    const x11 = process.platform === "linux" && Boolean(spawnEnv["DISPLAY"]);
     const cdpMarker = join(udd, "DevToolsActivePort");
-    if (opts.cdp) {
-      if (existsSync(cdpMarker)) rmSync(cdpMarker, { force: true });
-      // Gates the Motion domain, which every synthesised click and keystroke
-      // goes through. Without it `Motion.createPointer` comes back as "wasn't
-      // found": the domain is absent from Schema.getDomains and
-      // /json/protocol rather than merely disabled, which is what keeps it
-      // free when nobody uses it. The launcher passes the same flag.
-      argv.push("--remote-debugging-port=0", "--remote-allow-origins=*", "--shardx-automation");
-    }
-    if (opts.headless) {
-      argv.push("--headless=new");
-      if (opts.headless === "light") argv.push("--shardx-light");
-    } else if (opts.lean) {
-      argv.push("--shardx-lean");
-    }
-    if (opts.extraArgs) argv.push(...opts.extraArgs);
+    if (opts.cdp && existsSync(cdpMarker)) rmSync(cdpMarker, { force: true });
+
+    const argv = buildLaunchArgs({
+      profile,
+      fpFile,
+      udd,
+      opts,
+      useRealScreen,
+      useRealGpu,
+      proxyArg: parsed ? proxyToArg(route ?? parsed) : undefined,
+      proxyTlsFlags: parsed && useTls ? proxyTlsArgs(this.runtime.proxyTlsStickyPath) : undefined,
+      quicEnabled,
+      webrtcMode,
+      webrtcPublicIp,
+      x11,
+    });
 
     const child = spawn(this.runtime.binaryPath, argv, {
-      env: { ...process.env, ...(opts.env ?? {}) },
+      env: spawnEnv,
       stdio: "ignore",
       detached: process.platform !== "win32",
     });

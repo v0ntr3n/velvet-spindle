@@ -173,6 +173,9 @@ pub struct StoredMeta {
     /// Blending in and playing video pull apart here, so the operator chooses.
     #[serde(default, skip_serializing_if = "is_false")]
     pub android_media: bool,
+    /// Use this computer's real GPU instead of the fingerprint's `webgl`/`webgpu` blocks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub real_gpu: bool,
     /// Bumped by every write. An editor sends back the number it opened, so a
     /// save landing on top of someone else's is refused instead of silent.
     #[serde(default)]
@@ -898,6 +901,28 @@ mod tests {
 
         let old: StoredMeta = serde_json::from_str("{}").unwrap();
         assert!(!old.screen_custom);
+    }
+
+    #[test]
+    fn real_gpu_round_trips_and_stays_absent_when_off() {
+        let mut meta = StoredMeta::default();
+        assert!(!meta.real_gpu);
+        let off = serde_json::to_string(&meta).unwrap();
+        assert!(!off.contains("real_gpu"), "{off}");
+
+        meta.real_gpu = true;
+        let on = serde_json::to_string(&meta).unwrap();
+        assert!(on.contains("\"real_gpu\":true"), "{on}");
+
+        let sent = r#"{"_meta":{"id":"p1","real_gpu":true},"name":"Host GPU"}"#;
+        let stored: StoredProfile = serde_json::from_str(sent).unwrap();
+        assert!(stored.meta.real_gpu);
+        let back: StoredProfile =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert!(back.meta.real_gpu, "real_gpu must survive save/load");
+
+        let old: StoredMeta = serde_json::from_str("{}").unwrap();
+        assert!(!old.real_gpu);
     }
 
     #[test]

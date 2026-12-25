@@ -39,10 +39,11 @@ from contextlib import asynccontextmanager
 from patchright.async_api import Browser as PatchrightBrowser, async_playwright
 
 from .auto_resolve import has_auto_fields, resolve_auto_fields
-from .browser import Browser, BrowserSession
+from .browser import Browser, BrowserSession, build_browser_env, build_launch_args, valid_iana_timezone
 from .engine_caps import checks_proxy_roots
 from .geo import GeoInfo, geo_check_via
 from .motion import Motion
+from .stealth_cdp import StealthCdp
 from .host import (
     host_logical_cores,
     host_ram_bucket_gb,
@@ -50,7 +51,7 @@ from .host import (
     host_screen_scale,
     host_screen_size,
 )
-from .profile import FingerprintLibrary, Profile
+from .profile import FingerprintLibrary, Profile, apply_real_gpu, config_uses_real_gpu
 from .proxy import (ParsedProxy, TlsReach, UdpReach, parse_proxy, probe_proxy, probe_tls, probe_udp,
                     probe_udp_reach)
 from .randomize import (
@@ -58,9 +59,17 @@ from .randomize import (
     randomize_hardware,
     randomize_platform_version,
     settle_platform_version,
+    x86_cores_for,
 )
 from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, remove_profile_dir
-from .screen import apply_screen_strategy, apply_screen_strategy_with_host, default_mode_for
+from .screen import (
+    apply_screen_strategy,
+    apply_screen_strategy_with_host,
+    default_mode_for,
+    fill_window_from_screen,
+    fit_window_to_screen,
+    real_screen_window_size,
+)
 
 
 class ShardX:
@@ -116,6 +125,7 @@ class ShardX:
         *,
         platform: Optional[str] = None,
         refresh_rate: Optional[int] = None,
+        real_gpu: bool = False,
     ) -> Profile:
         """Create a new persistent profile from a library template (or a random
         one when `template` is None), enriched with randomized hardware +
@@ -128,13 +138,29 @@ class ShardX:
         most machines report, instead of the host's own screen. Frames can only
         be slowed, so a rate above the host's panel runs at the panel's."""
         self.runtime.install()
-        if template is None:
-            config = dict(self.random_profile(platform=platform).config)
-        else:
-            config = dict(self.library.load(template).config)
+        src = self.random_profile(platform=platform) if template is None else self.library.load(template)
+        preset_id = src.id
+        config = json.loads(json.dumps(src.config))
         pid = uuid.uuid4().hex
-        # Seed hardware by the new id so the pick is stable across reopens.
-        randomize_hardware(config, profile_id=pid)
+        meta = config.get("_meta")
+        if not isinstance(meta, dict):
+            meta = {}
+            config["_meta"] = meta
+        meta["gpu_preset_id"] = preset_id
+        # Match launcher `merge_library_fingerprint`: launch-time auto-resolve fills
+        # timezone / language / geolocation from the bound proxy (or direct geo).
+        config["timezone"] = "auto"
+        nav = config.get("navigator")
+        if not isinstance(nav, dict):
+            nav = {}
+            config["navigator"] = nav
+        nav["language"] = "auto"
+        nav.pop("accept_language", None)
+        nav.pop("languages", None)
+        config["icu_locale"] = None
+        config["geolocation"] = {"mode": "auto"}
+        # Pass the library template id (not the random UUID) so MAC_HW_CONFIGS matches.
+        randomize_hardware(config, profile_id=preset_id)
         randomize_platform_version(config)
         randomize_device_claims(config)
         if refresh_rate is not None:
@@ -144,6 +170,8 @@ class ShardX:
             screen["refresh_rate"] = refresh_rate
             config["screen"] = screen
         profile = Profile(config, id=pid)
+        if real_gpu:
+            profile.use_real_gpu()
         self.save_profile(profile)
         return profile
 
@@ -198,8 +226,8 @@ class ShardX:
                 `device_memory` and `platform_version` before launch. Leave it
                 off for a saved profile or its frozen fingerprint will drift.
             proxy, cdp, headless (True, False or "light"), lean, webrtc,
-            webrtc_public_ip, quic, proxy_tls, screen_mode, extra_args, env,
-            probe_timeout, hide_profile_name: passed to `Browser.launch` —
+            webrtc_public_ip, quic, proxy_tls, screen_mode, real_gpu, extra_args,
+            env, probe_timeout, hide_profile_name: passed to `Browser.launch` —
             see its docstring.
         """
         if isinstance(profile, dict):
@@ -308,16 +336,18 @@ class ShardX:
 __all__ = [
     "ShardX",
     "Runtime", "RUNTIME_DIR", "apply_engine_version",
-    "Profile", "FingerprintLibrary",
-    "Browser", "BrowserSession",
-    "randomize_device_claims", "randomize_hardware", "randomize_platform_version", "settle_platform_version",
+    "Profile", "FingerprintLibrary", "apply_real_gpu", "config_uses_real_gpu",
+    "Browser", "BrowserSession", "valid_iana_timezone", "build_browser_env", "build_launch_args",
+    "randomize_device_claims", "randomize_hardware", "randomize_platform_version", "settle_platform_version", "x86_cores_for",
     "ParsedProxy", "UdpReach", "TlsReach", "parse_proxy", "probe_udp", "probe_udp_reach", "probe_tls",
     "probe_proxy",
     "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size", "host_screen_scale",
     "apply_screen_strategy", "apply_screen_strategy_with_host", "default_mode_for",
+    "fill_window_from_screen", "fit_window_to_screen", "real_screen_window_size",
     "GeoInfo", "geo_check_via",
     "has_auto_fields", "resolve_auto_fields",
     "Motion",
+    "StealthCdp",
     "checks_proxy_roots",
 ]
 __version__ = "2.1.9"
