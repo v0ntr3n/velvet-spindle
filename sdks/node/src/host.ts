@@ -138,3 +138,82 @@ function linuxScreenSize(): Size | null {
   }
   return null;
 }
+
+const MAC_UI_RE = /UI Looks like:\s*(\d+)\s*x\s*(\d+)/g;
+const XFT_DPI_RE = /^Xft\.dpi:\s*([0-9]+(?:\.[0-9]+)?)/m;
+
+function roundScale(v: number): number | null {
+  if (!Number.isFinite(v) || v <= 0 || v > 8) return null;
+  return Math.round(v * 100) / 100;
+}
+
+/** Primary monitor scale factor (CSS DPR), best-effort per OS, or null on failure. */
+export function hostScreenScale(): number | null {
+  const plat = osPlatform();
+  try {
+    if (plat === "darwin") return macScreenScale();
+    if (plat === "win32") return windowsScreenScale();
+    if (plat === "linux") return linuxScreenScale();
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function macScreenScale(): number | null {
+  let out: string;
+  try {
+    out = execFileSync("system_profiler", ["SPDisplaysDataType"],
+      { stdio: ["ignore", "pipe", "ignore"], timeout: 4000 }).toString();
+  } catch {
+    return null;
+  }
+  const res = [...out.matchAll(MAC_RES_RE)];
+  const ui = [...out.matchAll(MAC_UI_RE)];
+  if (res.length > 0 && ui.length > 0) {
+    const physW = Number(res[0][1]);
+    const uiW = Number(ui[0][1]);
+    if (physW > 0 && uiW > 0) return roundScale(physW / uiW);
+  }
+  if (/Retina/i.test(out)) return 2;
+  if (res.length > 0) return 1;
+  return null;
+}
+
+function windowsScreenScale(): number | null {
+  try {
+    const out = execSync(
+      'powershell -NoProfile -Command ' +
+      '"Add-Type -AssemblyName System.Drawing; ' +
+      '[System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX / 96.0"',
+      { stdio: ["ignore", "pipe", "ignore"], timeout: 4000 },
+    ).toString().trim();
+    const s = roundScale(Number(out));
+    if (s !== null) return s;
+  } catch {
+    // Fall back below if screen size is readable.
+  }
+  return windowsScreenSize() !== null ? 1 : null;
+}
+
+function linuxScreenScale(): number | null {
+  for (const key of ["GDK_SCALE", "QT_SCALE_FACTOR"] as const) {
+    const raw = process.env[key];
+    if (raw) {
+      const s = roundScale(Number(raw));
+      if (s !== null) return s;
+    }
+  }
+  try {
+    const out = execFileSync("xrdb", ["-query"],
+      { stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).toString();
+    const m = XFT_DPI_RE.exec(out);
+    if (m) {
+      const s = roundScale(Number(m[1]) / 96);
+      if (s !== null) return s;
+    }
+  } catch {
+    // Fall back below if display size is readable.
+  }
+  return linuxScreenSize() !== null ? 1 : null;
+}

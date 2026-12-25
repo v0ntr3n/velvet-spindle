@@ -3,14 +3,13 @@
 //
 //   "profile"     — keep whatever the fingerprint claims.
 //   "cap_to_host" — macOS default. Scale screen/window down if host is
-//                   smaller than the FP claim; no-op otherwise.
+//                   smaller than the FP claim; no-op on size otherwise.
 //   "use_host"    — Win/Linux default. Overwrite screen/window with the
-//                   host display, subtract a taskbar inset for avail_h.
+//                   host display, keeping/deriving taskbar insets by profile OS.
 //
-// All modes leave DPR / color_depth / orientation / etc. untouched, and in
-// every mode a window bigger than its screen is fitted (fitWindowToScreen).
-import { platform as osPlatform } from "node:os";
-import { hostScreenSize } from "./host.js";
+// Non-profile modes sync `device_pixel_ratio` to the host scale when readable,
+// and in every mode a window bigger than its screen is fitted (fitWindowToScreen).
+import { hostScreenScale, hostScreenSize } from "./host.js";
 import { configClaimsMobile } from "./profile.js";
 
 export type ScreenStrategy = "profile" | "cap_to_host" | "use_host";
@@ -19,10 +18,27 @@ export function applyScreenStrategy(cfg: Record<string, unknown>, mode: ScreenSt
   // A phone keeps the handset's screen in every mode, as in the launcher (#131).
   if (configClaimsMobile(cfg)) return;
   const host = mode === "profile" ? null : hostScreenSize();
+  const scale = mode === "profile" ? null : hostScreenScale();
+  applyScreenStrategyWithHost(cfg, mode, host, scale);
+}
+
+export function applyScreenStrategyWithHost(
+  cfg: Record<string, unknown>,
+  mode: ScreenStrategy | string,
+  host: readonly [number, number] | null,
+  hostScale: number | null = null,
+): void {
+  if (configClaimsMobile(cfg)) return;
   if (host) {
     const [hw, hh] = host;
     if (mode === "cap_to_host") capToHost(cfg, hw, hh);
     else if (mode === "use_host") useHost(cfg, hw, hh);
+  }
+  if (mode !== "profile" && hostScale !== null && Number.isFinite(hostScale) && hostScale > 0) {
+    const scr = cfg["screen"];
+    if (scr && typeof scr === "object") {
+      (scr as Record<string, unknown>)["device_pixel_ratio"] = hostScale;
+    }
   }
   fitWindowToScreen(cfg);
 }
@@ -97,11 +113,20 @@ function capToHost(cfg: Record<string, unknown>, hw: number, hh: number): void {
 }
 
 function useHost(cfg: Record<string, unknown>, hw: number, hh: number): void {
-  const taskbar = osPlatform() === "win32" ? 40 : 0;
-  const availW = hw;
-  const availH = Math.max(1, hh - taskbar);
-
   const scr = (cfg["screen"] ??= {}) as Record<string, unknown>;
+  const fpW = asInt(scr["width"]);
+  const fpH = asInt(scr["height"]);
+  const fpAw = asInt(scr["avail_width"]);
+  const fpAh = asInt(scr["avail_height"]);
+  const insetW = fpW > 0 && fpAw > 0 ? Math.max(0, fpW - fpAw) : 0;
+  let insetH = fpH > 0 && fpAh > 0 ? Math.max(0, fpH - fpAh) : 0;
+  const claimsWindows = String((cfg["navigator"] as Record<string, unknown> | undefined)?.["platform"] ?? "")
+    .toLowerCase()
+    .startsWith("win");
+  if (insetH === 0 && claimsWindows) insetH = 40;
+  const availW = Math.max(1, hw - insetW);
+  const availH = Math.max(1, hh - insetH);
+
   scr["width"]        = hw;
   scr["height"]       = hh;
   scr["avail_width"]  = availW;

@@ -141,3 +141,95 @@ fn parse_wxh(s: &str) -> Option<Size> {
     let h: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     Some((w.trim().parse().ok()?, h.parse().ok()?))
 }
+
+#[allow(dead_code)]
+fn round_scale(v: f64) -> Option<f64> {
+    if !v.is_finite() || v <= 0.0 || v > 8.0 {
+        return None;
+    }
+    Some((v * 100.0).round() / 100.0)
+}
+
+/// Primary monitor scale factor (CSS DPR), best-effort per OS, or `None` on failure.
+#[allow(clippy::needless_return)]
+pub fn host_screen_scale() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = cmd_out("system_profiler", &["SPDisplaysDataType"])?;
+        let mut phys_w: Option<u32> = None;
+        let mut ui_w: Option<u32> = None;
+        for line in out.lines() {
+            if phys_w.is_none() {
+                if let Some(idx) = line.find("Resolution:") {
+                    phys_w = line[idx + "Resolution:".len()..]
+                        .split(|c: char| !c.is_ascii_digit())
+                        .find(|s| !s.is_empty())
+                        .and_then(|s| s.parse().ok());
+                }
+            }
+            if ui_w.is_none() {
+                if let Some(idx) = line.find("UI Looks like:") {
+                    ui_w = line[idx + "UI Looks like:".len()..]
+                        .split(|c: char| !c.is_ascii_digit())
+                        .find(|s| !s.is_empty())
+                        .and_then(|s| s.parse().ok());
+                }
+            }
+        }
+        if let (Some(pw), Some(uw)) = (phys_w, ui_w) {
+            if pw > 0 && uw > 0 {
+                return round_scale(pw as f64 / uw as f64);
+            }
+        }
+        if out.to_ascii_lowercase().contains("retina") {
+            return Some(2.0);
+        }
+        return phys_w.map(|_| 1.0);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(out) = cmd_out(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "Add-Type -AssemblyName System.Drawing; [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX / 96.0",
+            ],
+        ) {
+            if let Ok(v) = out.trim().parse::<f64>() {
+                if let Some(s) = round_scale(v) {
+                    return Some(s);
+                }
+            }
+        }
+        return host_screen_size().map(|_| 1.0);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for key in ["GDK_SCALE", "QT_SCALE_FACTOR"] {
+            if let Ok(raw) = std::env::var(key) {
+                if let Ok(v) = raw.trim().parse::<f64>() {
+                    if let Some(s) = round_scale(v) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        if let Some(out) = cmd_out("xrdb", &["-query"]) {
+            for line in out.lines() {
+                if let Some(rest) = line.strip_prefix("Xft.dpi:") {
+                    if let Ok(dpi) = rest.trim().parse::<f64>() {
+                        if let Some(s) = round_scale(dpi / 96.0) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+        }
+        return host_screen_size().map(|_| 1.0);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}

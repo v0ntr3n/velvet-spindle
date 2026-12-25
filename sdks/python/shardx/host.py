@@ -141,3 +141,100 @@ def _linux_screen_size() -> Optional[Tuple[int, int]]:
     if m:
         return (int(m.group(1)), int(m.group(2)))
     return None
+
+
+_MAC_UI_RE = re.compile(r"UI Looks like:\s*(\d+)\s*x\s*(\d+)")
+_XFT_DPI_RE = re.compile(r"^Xft\.dpi:\s*([0-9]+(?:\.[0-9]+)?)", re.MULTILINE)
+
+
+def _round_scale(value: float) -> Optional[float]:
+    if value <= 0 or value > 8:
+        return None
+    if value != value:  # NaN
+        return None
+    return round(value, 2)
+
+
+def host_screen_scale() -> Optional[float]:
+    """Primary monitor scale factor (CSS DPR), best-effort per OS, or None on failure."""
+    try:
+        if sys.platform == "darwin":
+            return _mac_screen_scale()
+        if sys.platform == "win32":
+            return _windows_screen_scale()
+        if sys.platform.startswith("linux"):
+            return _linux_screen_scale()
+    except Exception:
+        return None
+    return None
+
+
+def _mac_screen_scale() -> Optional[float]:
+    try:
+        out = subprocess.check_output(
+            ["system_profiler", "SPDisplaysDataType"],
+            stderr=subprocess.DEVNULL, timeout=4.0,
+        ).decode()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    res = _MAC_RES_RE.search(out)
+    ui = _MAC_UI_RE.search(out)
+    if res and ui:
+        phys_w = int(res.group(1))
+        ui_w = int(ui.group(1))
+        if phys_w > 0 and ui_w > 0:
+            return _round_scale(phys_w / ui_w)
+    if re.search(r"Retina", out, re.IGNORECASE):
+        return 2.0
+    if res:
+        return 1.0
+    return None
+
+
+def _windows_screen_scale() -> Optional[float]:
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        dpi = None
+        if hasattr(user32, "GetDpiForSystem"):
+            dpi = float(user32.GetDpiForSystem())
+        else:
+            gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+            hdc = user32.GetDC(0)
+            if hdc:
+                try:
+                    dpi = float(gdi32.GetDeviceCaps(hdc, 88))  # LOGPIXELSX
+                finally:
+                    user32.ReleaseDC(0, hdc)
+        if dpi is not None:
+            s = _round_scale(dpi / 96.0)
+            if s is not None:
+                return s
+    except Exception:
+        pass
+    return 1.0 if _windows_screen_size() is not None else None
+
+
+def _linux_screen_scale() -> Optional[float]:
+    for key in ("GDK_SCALE", "QT_SCALE_FACTOR"):
+        raw = os.environ.get(key)
+        if raw:
+            try:
+                s = _round_scale(float(raw))
+                if s is not None:
+                    return s
+            except ValueError:
+                pass
+    try:
+        out = subprocess.check_output(
+            ["xrdb", "-query"],
+            stderr=subprocess.DEVNULL, timeout=2.0,
+        ).decode()
+        m = _XFT_DPI_RE.search(out)
+        if m:
+            s = _round_scale(float(m.group(1)) / 96.0)
+            if s is not None:
+                return s
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return 1.0 if _linux_screen_size() is not None else None

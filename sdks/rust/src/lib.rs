@@ -66,7 +66,7 @@ pub use control::Session;
 #[cfg(feature = "control")]
 pub use motion::Motion;
 pub use geo::{geo_check_via, GeoInfo};
-pub use host::{host_logical_cores, host_ram_bucket_gb, host_ram_gb, host_screen_size, Size};
+pub use host::{host_logical_cores, host_ram_bucket_gb, host_ram_gb, host_screen_scale, host_screen_size, Size};
 pub use profile::{apply_engine_version, user_data_dir, FingerprintLibrary, Profile};
 pub use proxy::{
     parse_proxy, probe_proxy, probe_tls, probe_udp, probe_udp_reach, proxy_tls_args, proxy_to_arg, proxy_to_arg_tls,
@@ -81,7 +81,7 @@ pub use runtime::{
     default_cache_dir, host_spec, Archive, HostSpec, ProgressCb, Runtime, CHROMIUM_VERSION,
     PUB_BASE,
 };
-pub use screen::{apply_screen_strategy, default_screen_mode_for, ScreenStrategy};
+pub use screen::{apply_screen_strategy, apply_screen_strategy_with_host, default_screen_mode_for, ScreenStrategy};
 
 /// Construction options for [`ShardX`].
 #[derive(Default)]
