@@ -295,6 +295,12 @@
         "is_default": false
       },
       {
+        "name": "Google italiano",
+        "lang": "it-IT",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -345,12 +351,6 @@
       {
         "name": "Google Bahasa Indonesia",
         "lang": "id-ID",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google italiano",
-        "lang": "it-IT",
         "local_service": false,
         "is_default": false
       },

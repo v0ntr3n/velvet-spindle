@@ -297,6 +297,12 @@
         "is_default": false
       },
       {
+        "name": "Google español",
+        "lang": "es-ES",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -317,12 +323,6 @@
       {
         "name": "Google UK English Male",
         "lang": "en-GB",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google español",
-        "lang": "es-ES",
         "local_service": false,
         "is_default": false
       },
