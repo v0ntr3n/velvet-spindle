@@ -750,6 +750,9 @@ fn make_profile(
     }
     let host_os = crate::host_platform();
     let host_caps = crate::gpu_caps::cached_host_caps();
+    if host_caps.is_none() {
+        crate::gpu_caps::spawn_background_probe();
+    }
     let pool = filter_fingerprint_candidates(&all, platform, &host_os, host_caps.as_ref());
     let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
     let fid = pool[idx].id.clone();
