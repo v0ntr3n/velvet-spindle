@@ -679,7 +679,6 @@ struct Ready<'a> {
     /// TLS to the proxy (`https://`), and the switches that go with it.
     proxy_tls: bool,
     proxy_tls_args: &'a [String],
-    proxy_public_ip: Option<&'a str>,
     use_real_screen: bool,
     /// Linux with an X display, where windows are pinned to X11.
     x11: bool,
@@ -939,7 +938,7 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
 
     // Strip `_meta` wrapper and resolve "auto" sentinels before serialising.
     let mut raw = engine_config(&input.stored);
-    let resolved_proxy_ip = resolve_auto_fields(&mut raw, own_proxy.as_ref()).await;
+    resolve_auto_fields(&mut raw, own_proxy.as_ref()).await;
     // A version Chrome could not report never reaches the engine, wherever the profile came from.
     crate::settle_platform_version(&mut raw);
     // Retained for backward compatibility: Chromium 159's StaticStorageQuota
@@ -998,6 +997,14 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     // Re-run idempotent sanitizer after host-display clamping / DPR sync so
     // window geometry margin and clean DPR hold right before writing `fingerprint.json`.
     crate::fingerprints::sanitize_fingerprint_config(&mut raw);
+    // On same-OS desktop launches without explicit customization, omit `media_devices`
+    // from the runtime UDD payload so Chromium enumerates native OS devices (preserving
+    // OS virtual entries like Windows "default"/"communications" and per-UDD salted IDs).
+    strip_same_os_media_devices_for_host(
+        &mut raw,
+        input.stored.meta.media_devices_custom,
+        current_host_os(),
+    );
     let json = serde_json::to_string(&raw).context("serialize profile")?;
 
     // Pass fingerprint by file path — inline JSON overflows Windows' 32767-char CreateProcess limit.
@@ -1054,20 +1061,6 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         Err(e) => eprintln!("[launcher] bookmarks skipped: {e}"),
     }
 
-    // Live geo for ICE-candidate spoofing: reuse the IP resolve_auto_fields
-    // already fetched through this proxy, else query live with cached snapshot fallback.
-    let proxy_public_ip: Option<String> = if let Some(ip) = resolved_proxy_ip.filter(|_| own_proxy.is_some()) {
-        Some(ip)
-    } else if let Some(p) = own_proxy.as_ref() {
-        match proxy::geo_check(p, None).await {
-            Ok(g) if !g.ip.is_empty() => Some(g.ip),
-            _ => proxy::latest_test(&p.id)
-                .map(|s| s.ip)
-                .filter(|ip| !ip.is_empty()),
-        }
-    } else {
-        None
-    };
     let ext_alone = match ext_alone {
         Some(asked) => asked.await.unwrap_or(false),
         None => false,
@@ -1084,7 +1077,6 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
             proxy_quic_ok,
             proxy_tls: route.tls,
             proxy_tls_args: &proxy_tls_args,
-            proxy_public_ip: proxy_public_ip.as_deref(),
             use_real_screen,
             x11: cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some(),
             ext_alone,
@@ -1224,6 +1216,118 @@ pub async fn change_ip_from_browser(profile_id: &str) -> serde_json::Value {
     }
 }
 
+/// Host desktop OS label matching `space::templates::os_of`.
+fn current_host_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        ""
+    }
+}
+
+/// Claimed OS label (`Windows`, `macOS`, `Linux`, `Android`) inferred from the profile config.
+fn profile_os(cfg: &serde_json::Map<String, serde_json::Value>) -> Option<&'static str> {
+    if profile::claims_mobile(cfg) {
+        return Some("Android");
+    }
+    for (block, key) in [("navigator", "platform"), ("client_hints", "platform")] {
+        if let Some(raw) = cfg.get(block).and_then(|b| b.get(key)).and_then(|v| v.as_str()) {
+            match crate::space::templates::os_of(raw).as_str() {
+                "Windows" => return Some("Windows"),
+                "macOS" => return Some("macOS"),
+                "Linux" => return Some("Linux"),
+                "Android" => return Some("Android"),
+                _ => {}
+            }
+        }
+    }
+    let ua = cfg
+        .get("navigator")
+        .and_then(|n| n.get("user_agent"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("android") {
+        Some("Android")
+    } else if ua.contains("windows") {
+        Some("Windows")
+    } else if ua.contains("macintosh") || ua.contains("mac os x") {
+        Some("macOS")
+    } else if ua.contains("linux") || ua.contains("x11") {
+        Some("Linux")
+    } else {
+        None
+    }
+}
+
+/// True when `cfg` is a non-mobile profile whose claimed OS matches `host_os`.
+fn is_same_os_desktop(cfg: &serde_json::Map<String, serde_json::Value>, host_os: &str) -> bool {
+    if host_os.is_empty() || profile::claims_mobile(cfg) {
+        return false;
+    }
+    profile_os(cfg).is_some_and(|os| os.eq_ignore_ascii_case(host_os))
+}
+
+/// Omit `media_devices` from the runtime UDD payload on same-OS desktop launches
+/// unless `_meta.media_devices_custom` is `true`, so Chromium uses native OS
+/// media device enumeration (preserving OS virtual entries and per-UDD salted IDs).
+fn strip_same_os_media_devices_for_host(
+    raw: &mut serde_json::Map<String, serde_json::Value>,
+    media_devices_custom: bool,
+    host_os: &str,
+) -> bool {
+    let custom_in_meta = raw
+        .get("_meta")
+        .and_then(|m| m.get("media_devices_custom"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    if media_devices_custom || custom_in_meta || !is_same_os_desktop(raw, host_os) {
+        return false;
+    }
+    raw.remove("media_devices").is_some()
+}
+
+/// Format a finite positive `device_pixel_ratio` cleanly without trailing zeros
+/// (e.g. `1`, `1.25`, `2`, `2.8125`).
+fn format_device_scale_factor(dpr: f64) -> Option<String> {
+    if !dpr.is_finite() || dpr <= 0.0 {
+        return None;
+    }
+    let rounded = (dpr * 10_000.0).round() / 10_000.0;
+    let formatted = if rounded > 0.0 {
+        let mut s = format!("{rounded:.4}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        s
+    } else {
+        format!("{dpr}")
+    };
+    Some(formatted)
+}
+
+/// True when `extra` already supplies `--<flag_name>` (with or without `=value`).
+fn has_cli_flag(extra: &[String], flag_name: &str) -> bool {
+    extra.iter().any(|arg| {
+        let trimmed = arg.trim();
+        let body = trimmed
+            .strip_prefix("--")
+            .or_else(|| trimmed.strip_prefix('-'))
+            .or_else(|| trimmed.strip_prefix('/'))
+            .unwrap_or("");
+        body.split('=').next().is_some_and(|name| name.eq_ignore_ascii_case(flag_name))
+    })
+}
+
 /// Merge `feature` into the last `--disable-features=...` switch in `extra`, if
 /// any, because Chromium only honors the final `--disable-features` switch.
 /// Returns `true` when merged into `extra` so the caller omits a duplicate earlier flag.
@@ -1347,9 +1451,6 @@ fn command_line(
         "tcp_only" => {
             args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
             args.push("--shardx-webrtc-policy=tcp_only".into());
-            if let Some(ip) = ready.proxy_public_ip {
-                args.push(format!("--shardx-webrtc-public-ip={ip}"));
-            }
             eprintln!("[launcher] WebRTC: TCP-only (UDP off, TURN over TCP through the proxy)");
         }
         _ => {
@@ -1361,9 +1462,6 @@ fn command_line(
             } else if !ready.proxy_udp_ok {
                 args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
                 args.push("--shardx-webrtc-policy=tcp_only".into());
-                if let Some(ip) = ready.proxy_public_ip {
-                    args.push(format!("--shardx-webrtc-public-ip={ip}"));
-                }
                 eprintln!("[launcher] WebRTC auto -> TCP-only (no proxied UDP available)");
             } else {
                 eprintln!("[launcher] WebRTC auto -> through proxy UDP relay");
@@ -1383,6 +1481,20 @@ fn command_line(
             if let Some((w, h)) = real_screen_window_size(ready.raw) {
                 args.push(format!("--window-size={w},{h}"));
             }
+        }
+    }
+
+    // Keep Chromium's compositor scale factor, ResizeObserver devicePixelContentBoxSize,
+    // and HTTP Accept-CH: DPR / Sec-CH-DPR aligned with the profile's claimed DPR.
+    if !has_cli_flag(&extra, "force-device-scale-factor") {
+        if let Some(dpr) = ready
+            .raw
+            .get("screen")
+            .and_then(|s| s.get("device_pixel_ratio"))
+            .and_then(|v| v.as_f64())
+            .and_then(format_device_scale_factor)
+        {
+            args.push(format!("--force-device-scale-factor={dpr}"));
         }
     }
 
@@ -1486,11 +1598,10 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
 }
 
 /// Resolve "auto" sentinels in profile JSON; with proxy: live → cached → country tag → host warn.
-/// Returns the resolved IP when geo lookup yielded one, so the caller can reuse it for WebRTC.
 async fn resolve_auto_fields(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
     proxy_opt: Option<&proxy::ProxyEntry>,
-) -> Option<String> {
+) {
     let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
     let want_lang_auto = cfg
         .get("navigator")
@@ -1503,8 +1614,8 @@ async fn resolve_auto_fields(
     );
 
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
-        align_speech_default_voice(cfg);
-        return None;
+        align_speech_default_voice_for_host(cfg, current_host_os());
+        return;
     }
 
     eprintln!(
@@ -1637,7 +1748,7 @@ async fn resolve_auto_fields(
         cfg.insert("icu_locale".into(), serde_json::Value::String(resolved_locale));
     }
 
-    align_speech_default_voice(cfg);
+    align_speech_default_voice_for_host(cfg, current_host_os());
 
     if want_geo_auto {
         if let (Some(lat), Some(lng)) = (resolved_lat, resolved_lng) {
@@ -1654,8 +1765,6 @@ async fn resolve_auto_fields(
             cfg.remove("geolocation");
         }
     }
-
-    geo.map(|g| g.ip).filter(|ip| !ip.is_empty())
 }
 
 /// Realistic non-Incognito desktop `storage_estimate.quota_gb` buckets.
@@ -1796,23 +1905,71 @@ fn primary_language(tag: &str) -> String {
     norm_bcp47(tag).split('-').next().unwrap_or("").to_string()
 }
 
+/// Canonical order of Chrome's built-in remote Google TTS voices (`local_service: false`),
+/// with NBSP normalized to ASCII space for matching.
+const CANONICAL_GOOGLE_REMOTE_VOICES: &[&str] = &[
+    "Google Deutsch",
+    "Google US English",
+    "Google UK English Female",
+    "Google UK English Male",
+    "Google español",
+    "Google español de Estados Unidos",
+    "Google français",
+    "Google हिन्दी",
+    "Google Bahasa Indonesia",
+    "Google italiano",
+    "Google 日本語",
+    "Google 한국의",
+    "Google Nederlands",
+    "Google polski",
+    "Google português do Brasil",
+    "Google русский",
+    "Google 普通话（中国大陆）",
+    "Google 粤語（香港）",
+    "Google 國語（臺灣）",
+];
+
+fn canonical_remote_voice_rank(v: &serde_json::Value) -> Option<usize> {
+    let name = v.get("name").and_then(|n| n.as_str())?;
+    let normalized = name.replace('\u{00a0}', " ");
+    CANONICAL_GOOGLE_REMOTE_VOICES
+        .iter()
+        .position(|&canon| canon == normalized)
+}
+
+fn align_speech_default_voice_for_host(
+    cfg: &mut serde_json::Map<String, serde_json::Value>,
+    host_os: &str,
+) -> bool {
+    let preserve_canonical_remote_order = is_same_os_desktop(cfg, host_os);
+    align_speech_default_voice(cfg, preserve_canonical_remote_order)
+}
+
 /// Align `speech.voices` with the profile's resolved `navigator.language`.
 ///
 /// ShardX's `chrome.dll` ignores JSON `is_default` and unconditionally sets
 /// `default = (index == 0)`, so the matched voice is moved to index `0` while
 /// also normalizing `is_default: true` on index `0` and `false` on all others.
 /// When `voices[0]` is `local_service: true` and `voices` also contains
-/// `local_service: false` entries (e.g. macOS/Windows templates), the
-/// locale-matching `local_service: false` voice (`is_default: false`) is also
-/// promoted to the first `local_service: false` slot so hosts that drop
-/// cross-OS `local_service: true` voices still default to the resolved locale
-/// instead of `Google Deutsch [de-DE]`.
+/// `local_service: false` entries (e.g. macOS/Windows templates):
+/// - If `preserve_canonical_remote_order` is `true` (same-OS desktop launch
+///   where local voices stay intact), restore canonical Chrome remote Google
+///   voice ordering (`Google Deutsch` first, `Google US English` second, etc.)
+///   in place among the `local_service: false` entries.
+/// - If `preserve_canonical_remote_order` is `false` (cross-OS launch where
+///   ShardX drops cross-OS `local_service: true` voices), promote the
+///   locale-matching `local_service: false` voice (`is_default: false`) to the
+///   first `local_service: false` slot so the browser does not default to
+///   `Google Deutsch [de-DE]`.
 /// Matching precedence: exact case-insensitive BCP-47 locale -> primary language
 /// prefix -> fallback to `en-US` -> fallback to `en-*`.
 /// On Android profiles where `speech.voices` is absent or empty, seeds a
 /// realistic Android TTS voice array with the resolved locale at index `0` so
 /// the engine does not fall back to its alphabetical `as_IN` default.
-fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+fn align_speech_default_voice(
+    cfg: &mut serde_json::Map<String, serde_json::Value>,
+    preserve_canonical_remote_order: bool,
+) -> bool {
     let Some(locale) = cfg
         .get("navigator")
         .and_then(|n| n.get("language"))
@@ -1927,7 +2084,32 @@ fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Valu
     }
 
     if is_local_voice(&voices[0]) {
-        if let Some(first_remote) = voices.iter().position(is_remote_voice) {
+        if preserve_canonical_remote_order {
+            let remote_indices: Vec<usize> = voices
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| is_remote_voice(v).then_some(i))
+                .collect();
+            if remote_indices.len() > 1 {
+                let mut order: Vec<usize> = (0..remote_indices.len()).collect();
+                order.sort_by_key(|&pos| {
+                    match canonical_remote_voice_rank(&voices[remote_indices[pos]]) {
+                        Some(rank) => (0usize, rank, pos),
+                        None => (1usize, 0usize, pos),
+                    }
+                });
+                if order.iter().enumerate().any(|(i, &p)| i != p) {
+                    let reordered: Vec<serde_json::Value> = order
+                        .into_iter()
+                        .map(|pos| voices[remote_indices[pos]].clone())
+                        .collect();
+                    for (slot_idx, voice) in remote_indices.into_iter().zip(reordered) {
+                        voices[slot_idx] = voice;
+                    }
+                    changed = true;
+                }
+            }
+        } else if let Some(first_remote) = voices.iter().position(is_remote_voice) {
             if let Some(remote_idx) =
                 find_matching_voice(voices, &target_norm, &target_primary, is_remote_voice)
             {
@@ -2245,7 +2427,7 @@ fn is_concrete_iana_tz(tz: &str) -> bool {
 }
 
 /// Window dimensions for `--window-size=W,H` when `--shardx-real-screen` is active.
-/// Prefer `window.outer_*`, falling back to `screen.avail_*` (one pixel shorter in height).
+/// Prefer `window.outer_*`, falling back to `screen.avail_*` (with the DPR-safe desktop margin).
 fn real_screen_window_size(raw: &serde_json::Map<String, serde_json::Value>) -> Option<(i64, i64)> {
     if let Some(win) = raw.get("window").and_then(|v| v.as_object()) {
         let ow = win.get("outer_width").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2621,7 +2803,6 @@ mod tests {
             proxy_quic_ok: false,
             proxy_tls: false,
             proxy_tls_args: &[],
-            proxy_public_ip: None,
             use_real_screen: false,
             x11: false,
             ext_alone,
@@ -2644,7 +2825,6 @@ mod tests {
             proxy_quic_ok: false,
             proxy_tls: false,
             proxy_tls_args: &[],
-            proxy_public_ip: None,
             use_real_screen: false,
             x11: false,
             ext_alone: false,
@@ -2691,7 +2871,6 @@ mod tests {
             proxy_quic_ok: false,
             proxy_tls: tls,
             proxy_tls_args: if tls { &extra } else { &[] },
-            proxy_public_ip: None,
             use_real_screen: false,
             x11: false,
             ext_alone: false,
@@ -3337,7 +3516,6 @@ mod tests {
                 proxy_quic_ok: false,
                 proxy_tls: false,
                 proxy_tls_args: &[],
-                proxy_public_ip: None,
                 use_real_screen,
                 x11: false,
                 ext_alone: false,
@@ -3380,7 +3558,6 @@ mod tests {
                 proxy_quic_ok: false,
                 proxy_tls: false,
                 proxy_tls_args: &[],
-                proxy_public_ip: None,
                 use_real_screen: true,
                 x11: false,
                 ext_alone: false,
@@ -3618,24 +3795,24 @@ mod tests {
             "navigator": { "language": "en-US" },
             "speech": { "voices": voices_fixture() }
         }));
-        assert!(super::align_speech_default_voice(&mut en_us));
+        assert!(super::align_speech_default_voice(&mut en_us, false));
         assert_eq!(first_name(&en_us), "Google US English");
         assert_eq!(default_names(&en_us), vec!["Google US English"]);
-        assert!(!super::align_speech_default_voice(&mut en_us), "idempotent once aligned");
+        assert!(!super::align_speech_default_voice(&mut en_us, false), "idempotent once aligned");
 
         // 2. Exact locale preferred over primary prefix even when index 0 shares primary lang.
         let mut en_gb = obj(json!({
             "navigator": { "language": "en-GB" },
             "speech": { "voices": voices_fixture() }
         }));
-        assert!(super::align_speech_default_voice(&mut en_gb));
+        assert!(super::align_speech_default_voice(&mut en_gb, false));
         assert_eq!(first_name(&en_gb), "Google UK English Female");
         assert_eq!(default_names(&en_gb), vec!["Google UK English Female"]);
 
         // Starting from en-US at index 0, changing to en-GB still promotes exact en-GB to index 0.
         let mut en_us_to_gb = en_us.clone();
         en_us_to_gb["navigator"]["language"] = json!("en-gb");
-        assert!(super::align_speech_default_voice(&mut en_us_to_gb));
+        assert!(super::align_speech_default_voice(&mut en_us_to_gb, false));
         assert_eq!(first_name(&en_us_to_gb), "Google UK English Female");
         assert_eq!(default_names(&en_us_to_gb), vec!["Google UK English Female"]);
 
@@ -3644,21 +3821,21 @@ mod tests {
             "navigator": { "language": "en-AU" },
             "speech": { "voices": voices_fixture() }
         }));
-        assert!(super::align_speech_default_voice(&mut en_au));
+        assert!(super::align_speech_default_voice(&mut en_au, false));
         assert_eq!(first_name(&en_au), "Google US English");
         assert_eq!(default_names(&en_au), vec!["Google US English"]);
 
-        // 4. Exact local match at index 0 stays at index 0 while remote block promotes en-US fallback ahead of de-DE.
+        // 4. Exact local match at index 0 stays at index 0 while cross-OS remote block promotes en-US fallback ahead of de-DE.
         let mut ru = obj(json!({
             "navigator": { "language": "ru-RU" },
             "speech": { "voices": voices_fixture() }
         }));
-        assert!(super::align_speech_default_voice(&mut ru));
+        assert!(super::align_speech_default_voice(&mut ru, false));
         assert_eq!(first_name(&ru), "Microsoft Irina - Russian (Russia)");
         assert_eq!(default_names(&ru), vec!["Microsoft Irina - Russian (Russia)"]);
         assert_eq!(ru["speech"]["voices"][2]["name"], json!("Google US English"));
         assert_eq!(ru["speech"]["voices"][2]["is_default"], json!(false));
-        assert!(!super::align_speech_default_voice(&mut ru), "idempotent once both index 0 and remote block aligned");
+        assert!(!super::align_speech_default_voice(&mut ru, false), "idempotent once both index 0 and remote block aligned");
 
         // 5. Unlisted locale (vi-VN / pl-PL) falls back to en-US at index 0 — never leaves ru-RU/de-DE.
         for unlisted in ["vi-VN", "pl-PL"] {
@@ -3666,10 +3843,10 @@ mod tests {
                 "navigator": { "language": unlisted },
                 "speech": { "voices": voices_fixture() }
             }));
-            assert!(super::align_speech_default_voice(&mut cfg), "{unlisted}");
+            assert!(super::align_speech_default_voice(&mut cfg, false), "{unlisted}");
             assert_eq!(first_name(&cfg), "Google US English", "{unlisted}");
             assert_eq!(default_names(&cfg), vec!["Google US English"], "{unlisted}");
-            assert!(!super::align_speech_default_voice(&mut cfg), "{unlisted} idempotent");
+            assert!(!super::align_speech_default_voice(&mut cfg, false), "{unlisted} idempotent");
         }
 
         // 6. Empty defaults (all is_default: false) still aligns index 0 and sets is_default: true.
@@ -3682,7 +3859,7 @@ mod tests {
                 ]
             }
         }));
-        assert!(super::align_speech_default_voice(&mut no_defaults));
+        assert!(super::align_speech_default_voice(&mut no_defaults, false));
         assert_eq!(first_name(&no_defaults), "Google Deutsch");
         assert_eq!(default_names(&no_defaults), vec!["Google Deutsch"]);
 
@@ -3691,7 +3868,7 @@ mod tests {
             "navigator": { "language": "auto" },
             "speech": { "voices": voices_fixture() }
         }));
-        assert!(!super::align_speech_default_voice(&mut auto_lang));
+        assert!(!super::align_speech_default_voice(&mut auto_lang, false));
         assert_eq!(first_name(&auto_lang), "Microsoft Irina - Russian (Russia)");
         assert_eq!(default_names(&auto_lang), vec!["Microsoft Irina - Russian (Russia)"]);
 
@@ -3724,7 +3901,7 @@ mod tests {
                 },
                 "client_hints": { "mobile": true, "platform": "Android" },
             }));
-            assert!(super::align_speech_default_voice(&mut mobile), "{locale}");
+            assert!(super::align_speech_default_voice(&mut mobile, false), "{locale}");
             let voices = mobile["speech"]["voices"].as_array().expect("populated voices");
             assert!(voices.len() > 20, "realistic Android TTS list");
             assert_eq!(voices[0]["lang"], json!(want_lang), "{locale}");
@@ -3736,7 +3913,7 @@ mod tests {
                 "{locale}: only index 0 may be default"
             );
             // Idempotent on second call.
-            assert!(!super::align_speech_default_voice(&mut mobile), "{locale} idempotent");
+            assert!(!super::align_speech_default_voice(&mut mobile, false), "{locale} idempotent");
         }
 
         // Empty speech.voices array on Android is also populated.
@@ -3744,7 +3921,7 @@ mod tests {
             "navigator": { "platform": "Android", "user_agent": PHONE_UA, "language": "de-DE" },
             "speech": { "voices": [] }
         }));
-        assert!(super::align_speech_default_voice(&mut empty_android));
+        assert!(super::align_speech_default_voice(&mut empty_android, false));
         assert_eq!(empty_android["speech"]["voices"][0]["lang"], json!("de-DE"));
         assert_eq!(empty_android["speech"]["voices"][0]["is_default"], json!(true));
 
@@ -3752,7 +3929,7 @@ mod tests {
         let mut desktop_no_speech = obj(json!({
             "navigator": { "platform": "Windows", "user_agent": WIN_UA, "language": "en-US" }
         }));
-        assert!(!super::align_speech_default_voice(&mut desktop_no_speech));
+        assert!(!super::align_speech_default_voice(&mut desktop_no_speech, true));
         assert!(desktop_no_speech.get("speech").is_none());
     }
 
@@ -3771,6 +3948,7 @@ mod tests {
             ])
         };
 
+        // Cross-OS (macOS profile on Windows host): promotes locale-matched remote voice.
         for (locale, want_local, want_remote) in [
             ("en-US", "Samantha", "Google US English"),
             ("fr-FR", "Thomas", "Google français"),
@@ -3781,7 +3959,7 @@ mod tests {
                 "navigator": { "platform": "macOS", "user_agent": MAC_UA, "language": locale },
                 "speech": { "voices": mac_voices() }
             }));
-            assert!(super::align_speech_default_voice(&mut mac), "{locale}");
+            assert!(super::align_speech_default_voice_for_host(&mut mac, "Windows"), "{locale}");
             let voices = mac["speech"]["voices"].as_array().unwrap();
             assert_eq!(voices[0]["name"], json!(want_local), "{locale} index 0");
             assert_eq!(voices[0]["local_service"], json!(true), "{locale} index 0 local");
@@ -3800,8 +3978,249 @@ mod tests {
             );
 
             // Second call must be a strict no-op (idempotent).
-            assert!(!super::align_speech_default_voice(&mut mac), "{locale} idempotent");
+            assert!(!super::align_speech_default_voice_for_host(&mut mac, "Windows"), "{locale} idempotent");
         }
+    }
+
+    #[test]
+    fn same_os_speech_restores_canonical_google_remote_order_and_is_idempotent() {
+        // Windows template with scrambled remote order (Google 日本語 before Google Deutsch, NBSP zh-CN/zh-HK).
+        let mut win_ja = obj(json!({
+            "navigator": { "platform": "Win32", "user_agent": WIN_UA, "language": "ja-JP" },
+            "speech": {
+                "voices": [
+                    { "name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": true },
+                    { "name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": false },
+                    { "name": "Google 日本語", "lang": "ja-JP", "local_service": false, "is_default": false },
+                    { "name": "Google\u{00a0}普通话（中国大陆）", "lang": "zh-CN", "local_service": false, "is_default": false },
+                    { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                    { "name": "Google 國語（臺灣）", "lang": "zh-TW", "local_service": false, "is_default": false },
+                    { "name": "Google\u{00a0}粤語（香港）", "lang": "zh-HK", "local_service": false, "is_default": false },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice_for_host(&mut win_ja, "Windows"));
+        let names: Vec<&str> = win_ja["speech"]["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Microsoft Ayumi - Japanese (Japan)",
+                "Microsoft Haruka - Japanese (Japan)",
+                "Google Deutsch",
+                "Google US English",
+                "Google 日本語",
+                "Google\u{00a0}普通话（中国大陆）",
+                "Google\u{00a0}粤語（香港）",
+                "Google 國語（臺灣）",
+            ]
+        );
+        assert_eq!(win_ja["speech"]["voices"][0]["is_default"], json!(true));
+        assert!(win_ja["speech"]["voices"].as_array().unwrap()[1..].iter().all(|v| v["is_default"] == json!(false)));
+        assert!(!super::align_speech_default_voice_for_host(&mut win_ja, "Windows"), "idempotent");
+
+        // macOS same-OS preserves trailing local voices (Moira/Rishi Enhanced) while restoring remote order.
+        let mut mac_es = obj(json!({
+            "navigator": { "platform": "MacIntel", "user_agent": MAC_UA, "language": "es-ES" },
+            "speech": {
+                "voices": [
+                    { "name": "Samantha", "lang": "en-US", "local_service": true, "is_default": true },
+                    { "name": "Mónica", "lang": "es-ES", "local_service": true, "is_default": false },
+                    { "name": "Google español", "lang": "es-ES", "local_service": false, "is_default": false },
+                    { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                    { "name": "Moira (Enhanced)", "lang": "en-IE", "local_service": true, "is_default": false },
+                    { "name": "Rishi (Enhanced)", "lang": "en-IN", "local_service": true, "is_default": false },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice_for_host(&mut mac_es, "macOS"));
+        let mac_names: Vec<&str> = mac_es["speech"]["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            mac_names,
+            [
+                "Mónica",
+                "Samantha",
+                "Google Deutsch",
+                "Google US English",
+                "Google español",
+                "Moira (Enhanced)",
+                "Rishi (Enhanced)",
+            ]
+        );
+        assert!(!super::align_speech_default_voice_for_host(&mut mac_es, "macOS"), "idempotent");
+    }
+
+    #[test]
+    fn webrtc_launch_never_emits_shardx_webrtc_public_ip() {
+        let proxy = json!({
+            "id": "x1",
+            "name": "socks",
+            "kind": "socks5",
+            "host": "127.0.0.1",
+            "port": 1080
+        });
+        let fp = PathBuf::from("/fp.json");
+
+        for (mode, proxy_opt, udp_ok, quic_ok, expect_tcp_only) in [
+            ("tcp_only", Some(proxy.clone()), false, false, true),
+            ("tcp_only", Some(proxy.clone()), true, true, true),
+            ("auto", Some(proxy.clone()), false, false, true),
+            ("auto", Some(proxy.clone()), true, true, false),
+            ("auto", None, false, false, false),
+            ("block", Some(proxy.clone()), false, false, false),
+        ] {
+            let p = input(
+                json!({ "_meta": { "id": "p-rtc", "rev": 1 }, "name": "Rtc", "webrtc": mode }),
+                proxy_opt,
+            );
+            let mut raw = p.stored.config.clone();
+            raw.remove("_meta");
+            let ready = Ready {
+                fp_file: &fp,
+                icon: None,
+                raw: &raw,
+                proxy_udp_ok: udp_ok,
+                proxy_quic_ok: quic_ok,
+                proxy_tls: false,
+                proxy_tls_args: &[],
+                use_real_screen: false,
+                x11: false,
+                ext_alone: false,
+                change_ip: false,
+            };
+            let args = command_line(&p, &ready, &UI, &settings());
+            assert!(
+                !args.iter().any(|a| a.starts_with("--shardx-webrtc-public-ip")),
+                "mode={mode} udp_ok={udp_ok} must never emit --shardx-webrtc-public-ip: {args:?}"
+            );
+            if expect_tcp_only {
+                assert!(args.iter().any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"), "{args:?}");
+                assert!(args.iter().any(|a| a == "--shardx-webrtc-policy=tcp_only"), "{args:?}");
+                if !quic_ok {
+                    assert!(args.iter().any(|a| a == "--disable-quic"), "{args:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_line_emits_force_device_scale_factor_and_respects_extra_args() {
+        for (dpr_json, expected_flag) in [
+            (json!(1), Some("--force-device-scale-factor=1")),
+            (json!(1.0), Some("--force-device-scale-factor=1")),
+            (json!(2), Some("--force-device-scale-factor=2")),
+            (json!(2.0), Some("--force-device-scale-factor=2")),
+            (json!(1.25), Some("--force-device-scale-factor=1.25")),
+            (json!(2.8125), Some("--force-device-scale-factor=2.8125")),
+            (json!(0), None),
+            (json!(-1.5), None),
+        ] {
+            let p = input(
+                json!({
+                    "_meta": { "id": "p-dpr", "rev": 1 },
+                    "name": "Dpr",
+                    "screen": { "width": 1920, "height": 1080, "device_pixel_ratio": dpr_json }
+                }),
+                None,
+            );
+            let args = argv(&p, &UI, &settings());
+            let flags: Vec<&str> = args
+                .iter()
+                .filter(|a| a.starts_with("--force-device-scale-factor"))
+                .map(String::as_str)
+                .collect();
+            match expected_flag {
+                Some(want) => assert_eq!(flags, [want], "dpr={dpr_json}"),
+                None => assert!(flags.is_empty(), "dpr={dpr_json}: {flags:?}"),
+            }
+        }
+
+        // User-provided --force-device-scale-factor in extra_args suppresses launcher auto flag.
+        let p = input(
+            json!({
+                "_meta": { "id": "p-dpr-override", "rev": 1 },
+                "name": "DprOverride",
+                "screen": { "width": 1920, "height": 1080, "device_pixel_ratio": 2.8125 }
+            }),
+            None,
+        );
+        for extra in ["--force-device-scale-factor=1.5", "--FORCE-DEVICE-SCALE-FACTOR=1.5"] {
+            let s = crate::settings::Settings { extra_args: extra.into(), ..settings() };
+            let args = argv(&p, &UI, &s);
+            let flags: Vec<&str> = args
+                .iter()
+                .filter(|a| a.to_ascii_lowercase().starts_with("--force-device-scale-factor"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(flags, [extra], "extra={extra}");
+        }
+    }
+
+    #[test]
+    fn same_os_desktop_omits_media_devices_unless_cross_os_mobile_or_custom() {
+        let mk = |platform: &str, ua: &str, mobile: bool| {
+            obj(json!({
+                "navigator": { "platform": platform, "user_agent": ua },
+                "client_hints": { "mobile": mobile },
+                "media_devices": { "audio_input_count": 1, "audio_output_count": 1, "video_input_count": 1 }
+            }))
+        };
+
+        // 1. Same-OS desktop omits media_devices.
+        for (platform, ua, host_os) in [
+            ("Win32", WIN_UA, "Windows"),
+            ("Windows", WIN_UA, "Windows"),
+            ("MacIntel", MAC_UA, "macOS"),
+            ("Linux x86_64", LINUX_UA, "Linux"),
+        ] {
+            let mut cfg = mk(platform, ua, false);
+            assert!(super::strip_same_os_media_devices_for_host(&mut cfg, false, host_os), "{platform} on {host_os}");
+            assert!(cfg.get("media_devices").is_none(), "{platform} on {host_os}");
+        }
+
+        // 2. Cross-OS desktop preserves media_devices.
+        for (platform, ua, host_os) in [
+            ("MacIntel", MAC_UA, "Windows"),
+            ("Win32", WIN_UA, "macOS"),
+            ("Linux x86_64", LINUX_UA, "Windows"),
+        ] {
+            let mut cfg = mk(platform, ua, false);
+            assert!(!super::strip_same_os_media_devices_for_host(&mut cfg, false, host_os), "{platform} on {host_os}");
+            assert!(cfg.get("media_devices").is_some(), "{platform} on {host_os}");
+        }
+
+        // 3. Mobile profiles preserve media_devices on every host OS.
+        for host_os in ["Windows", "macOS", "Linux"] {
+            let mut mobile = mk("Linux armv8l", PHONE_UA, true);
+            assert!(!super::strip_same_os_media_devices_for_host(&mut mobile, false, host_os), "mobile on {host_os}");
+            assert!(mobile.get("media_devices").is_some(), "mobile on {host_os}");
+        }
+
+        // 4. Explicit `_meta.media_devices_custom: true` preserves media_devices on same-OS desktop.
+        let mut custom_flag = mk("Win32", WIN_UA, false);
+        assert!(!super::strip_same_os_media_devices_for_host(&mut custom_flag, true, "Windows"));
+        assert!(custom_flag.get("media_devices").is_some());
+
+        let stored: crate::space::profile::StoredProfile = serde_json::from_value(json!({
+            "_meta": { "id": "p-custom-md", "media_devices_custom": true },
+            "navigator": { "platform": "Win32", "user_agent": WIN_UA },
+            "media_devices": { "audio_input_count": 2, "audio_output_count": 1, "video_input_count": 0 }
+        }))
+        .unwrap();
+        let mut raw = super::engine_config(&stored);
+        assert!(!super::strip_same_os_media_devices_for_host(&mut raw, stored.meta.media_devices_custom, "Windows"));
+        assert_eq!(raw["media_devices"]["audio_input_count"], json!(2));
     }
 
     #[tokio::test]
