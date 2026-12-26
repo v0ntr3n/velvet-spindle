@@ -766,6 +766,93 @@ describe("Rule 5: Locale, Speech, Input, WebAuthn & Corpus diversity", () => {
     assert.ok(rulesOf(acceptSkew).includes("locale-consistency"));
   });
 
+  test("enforces first local_service:false remote voice alignment when voices[0] is local_service:true", () => {
+    // 1. Exact BCP-47 match in remote pool (en-GB): must promote en-GB ahead of de-DE / en-US
+    const macGbBad = makeMacTemplate({
+      timezone: "Europe/London",
+      icu_locale: "en-GB",
+    });
+    macGbBad.navigator.language = "en-GB";
+    macGbBad.navigator.languages = ["en-GB", "en-US", "en"];
+    macGbBad.navigator.accept_language = "en-GB,en-US;q=0.9,en;q=0.8";
+    macGbBad.speech.voices = [
+      { name: "Daniel", lang: "en-GB", local_service: true, is_default: true },
+      { name: "Samantha", lang: "en-US", local_service: true, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      { name: "Google UK English Female", lang: "en-GB", local_service: false, is_default: false },
+    ];
+    assert.ok(rulesOf(macGbBad).includes("speech-remote-first-lang-mismatch"));
+
+    // Putting en-US first when exact en-GB remote exists also fails
+    macGbBad.speech.voices = [
+      { name: "Daniel", lang: "en-GB", local_service: true, is_default: true },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      { name: "Google UK English Female", lang: "en-GB", local_service: false, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+    ];
+    assert.ok(rulesOf(macGbBad).includes("speech-remote-first-lang-mismatch"));
+
+    // Promoting exact en-GB to first remote slot with is_default: false passes
+    macGbBad.speech.voices = [
+      { name: "Daniel", lang: "en-GB", local_service: true, is_default: true },
+      { name: "Google UK English Female", lang: "en-GB", local_service: false, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+    ];
+    assert.deepEqual(rulesOf(macGbBad), []);
+
+    // First remote voice must have is_default: false
+    macGbBad.speech.voices[1].is_default = true;
+    const badDefRules = rulesOf(macGbBad);
+    assert.ok(badDefRules.includes("speech-remote-first-default"));
+    assert.ok(badDefRules.includes("speech-default-index"));
+
+    // 2. Primary-language match when exact BCP-47 absent in remote pool (en-AU)
+    const winAu = makeWindowsTemplate({
+      timezone: "Australia/Sydney",
+      icu_locale: "en-AU",
+    });
+    winAu.navigator.language = "en-AU";
+    winAu.navigator.languages = ["en-AU", "en-GB", "en-US", "en"];
+    winAu.navigator.accept_language = "en-AU,en-GB;q=0.9,en-US;q=0.8,en;q=0.7";
+    winAu.speech.voices = [
+      { name: "Microsoft Catherine - English (Australia)", lang: "en-AU", local_service: true, is_default: true },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+    ];
+    assert.ok(rulesOf(winAu).includes("speech-remote-first-lang-mismatch"));
+
+    winAu.speech.voices = [
+      { name: "Microsoft Catherine - English (Australia)", lang: "en-AU", local_service: true, is_default: true },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+    ];
+    assert.deepEqual(rulesOf(winAu), []);
+
+    // 3. en-US fallback when neither exact BCP-47 nor primary language exists in remote pool (sv-SE)
+    const macSv = makeMacTemplate({
+      timezone: "Europe/Stockholm",
+      icu_locale: "sv-SE",
+    });
+    macSv.navigator.language = "sv-SE";
+    macSv.navigator.languages = ["sv-SE", "sv", "en-US", "en"];
+    macSv.navigator.accept_language = "sv-SE,sv;q=0.9,en-US;q=0.8,en;q=0.7";
+    macSv.speech.voices = [
+      { name: "Alva", lang: "sv-SE", local_service: true, is_default: true },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+    ];
+    assert.ok(rulesOf(macSv).includes("speech-remote-first-lang-mismatch"));
+
+    macSv.speech.voices = [
+      { name: "Alva", lang: "sv-SE", local_service: true, is_default: true },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+    ];
+    assert.deepEqual(rulesOf(macSv), []);
+  });
+
   test("rejects desktop non-laptop touch points, Linux webauthn.uvpa:true, and missing Android color_gamut", () => {
     const winTouch = makeWindowsTemplate();
     winTouch.navigator.max_touch_points = 10;
