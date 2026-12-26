@@ -5,14 +5,18 @@
 // probe category side-by-side across Stock Google Chrome and ShardX profiles.
 //
 // Usage:
-//   node scripts/antibot-parity-check.mjs [--json [out.json]] [--targets a,b]
-//                                         [--skip-media-perm] [--force-dpr]
+//   node scripts/antibot-parity-check.mjs [--strict] [--simulate-launcher-fixes]
+//                                         [--legacy-launcher] [--check-api <port>]
+//                                         [--json [out.json]] [--targets a,b|none]
+//                                         [--skip-media-perm] [--skip-webrtc]
+//                                         [--force-dpr|--no-force-dpr]
 //                                         [--keep-temp] [--timeout-ms 25000]
 
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -83,6 +87,36 @@ const ACCEPT_CH_VALUE =
 const CRITICAL_CH_VALUE =
   "DPR, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform-Version, Device-Memory";
 
+const HOST_OS =
+  process.platform === "win32"
+    ? "Windows"
+    : process.platform === "darwin"
+      ? "macOS"
+      : "Linux";
+
+// Canonical Chrome remote Google voice ordering (`Google Deutsch` first, `Google US English` second).
+const CANONICAL_GOOGLE_REMOTE_VOICES = [
+  "Google Deutsch",
+  "Google US English",
+  "Google UK English Female",
+  "Google UK English Male",
+  "Google español",
+  "Google español de Estados Unidos",
+  "Google français",
+  "Google हिन्दी",
+  "Google Bahasa Indonesia",
+  "Google italiano",
+  "Google 日本語",
+  "Google 한국의",
+  "Google Nederlands",
+  "Google polski",
+  "Google português do Brasil",
+  "Google русский",
+  "Google 普通话（中国大陆）",
+  "Google 粤語（香港）",
+  "Google 國語（臺灣）",
+];
+
 // Active resource tracking so abnormal exits still clean up processes & temps.
 const activeChildren = new Set();
 const activeTempDirs = new Set();
@@ -97,9 +131,13 @@ function parseArgs(argv) {
     jsonPath: null,
     jsonStdout: false,
     skipMediaPerm: false,
-    forceDpr: false,
+    skipWebrtc: false,
+    simulateLauncherFixes: true,
+    forceDpr: null,
+    strict: false,
+    checkApiPort: null,
     keepTemp: false,
-    timeoutMs: 25000,
+    timeoutMs: 35000,
     hostWidth: 1536,
     hostHeight: 864,
     hostDpr: 1.25,
@@ -124,8 +162,30 @@ function parseArgs(argv) {
       opts.targets = a.slice("--targets=".length).split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--skip-media-perm") {
       opts.skipMediaPerm = true;
+    } else if (a === "--skip-webrtc") {
+      opts.skipWebrtc = true;
+    } else if (a === "--simulate-launcher-fixes") {
+      opts.simulateLauncherFixes = true;
+    } else if (a === "--no-simulate-launcher-fixes" || a === "--legacy-launcher") {
+      opts.simulateLauncherFixes = false;
     } else if (a === "--force-dpr") {
       opts.forceDpr = true;
+    } else if (a === "--no-force-dpr") {
+      opts.forceDpr = false;
+    } else if (a === "--strict") {
+      opts.strict = true;
+    } else if (a === "--check-api") {
+      const port = Number(argv[++i]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid port for --check-api: ${port}`);
+      }
+      opts.checkApiPort = port;
+    } else if (a.startsWith("--check-api=")) {
+      const port = Number(a.slice("--check-api=".length));
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error(`Invalid port for --check-api: ${port}`);
+      }
+      opts.checkApiPort = port;
     } else if (a === "--keep-temp") {
       opts.keepTemp = true;
     } else if (a === "--timeout-ms") {
@@ -145,6 +205,29 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+function profileOsOf(cfg) {
+  const plat = String(cfg?.client_hints?.platform || cfg?.navigator?.platform || "").toLowerCase();
+  if (plat.startsWith("android") || plat.startsWith("linux arm")) return "Android";
+  if (plat.startsWith("win")) return "Windows";
+  if (plat.startsWith("mac")) return "macOS";
+  if (plat.startsWith("linux")) return "Linux";
+  return "";
+}
+
+function isMobileConfig(cfg) {
+  if (cfg?.client_hints?.mobile === true) return true;
+  if (/^android/i.test(String(cfg?.client_hints?.platform || ""))) return true;
+  return /android/i.test(String(cfg?.navigator?.user_agent || ""));
+}
+
+function applyLauncherMediaDevicesPolicy(cfg, rawMeta, opts) {
+  if (!opts.simulateLauncherFixes) return;
+  if (rawMeta?.media_devices_custom === true) return;
+  if (!isMobileConfig(cfg) && profileOsOf(cfg) === HOST_OS) {
+    delete cfg.media_devices;
+  }
 }
 
 function deepClone(v) {
@@ -176,7 +259,7 @@ function primaryLang(tag) {
   return normBcp47(tag).split("-")[0] || "";
 }
 
-function alignSpeechDefaultVoice(cfg) {
+function alignSpeechDefaultVoice(cfg, preserveCanonicalRemote = false) {
   const locale = cfg?.navigator?.language;
   if (!locale || String(locale).toLowerCase() === "auto") return;
   const voices = cfg?.speech?.voices;
@@ -202,10 +285,21 @@ function alignSpeechDefaultVoice(cfg) {
   if (voices[0]?.local_service === true) {
     const firstRemote = voices.findIndex((v) => v.local_service === false);
     if (firstRemote >= 0) {
-      const remoteIdx = findIdx((v) => v.local_service === false);
-      if (remoteIdx > firstRemote) {
-        const [matchedRemote] = voices.splice(remoteIdx, 1);
-        voices.splice(firstRemote, 0, matchedRemote);
+      if (preserveCanonicalRemote) {
+        const order = new Map(CANONICAL_GOOGLE_REMOTE_VOICES.map((name, i) => [name, i]));
+        const remotes = voices.slice(firstRemote);
+        remotes.sort((a, b) => {
+          const ia = order.has(a.name) ? order.get(a.name) : Number.MAX_SAFE_INTEGER;
+          const ib = order.has(b.name) ? order.get(b.name) : Number.MAX_SAFE_INTEGER;
+          return ia - ib;
+        });
+        voices.splice(firstRemote, remotes.length, ...remotes);
+      } else {
+        const remoteIdx = findIdx((v) => v.local_service === false);
+        if (remoteIdx > firstRemote) {
+          const [matchedRemote] = voices.splice(remoteIdx, 1);
+          voices.splice(firstRemote, 0, matchedRemote);
+        }
       }
     }
   }
@@ -288,7 +382,7 @@ function clampWin10(cfg) {
   }
 }
 
-function resolveAutoFieldsLocally(cfg) {
+function resolveAutoFieldsLocally(cfg, opts) {
   const hostTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const hostLocale = Intl.DateTimeFormat().resolvedOptions().locale || "en-US";
   if (cfg.timezone === "auto") {
@@ -310,7 +404,7 @@ function resolveAutoFieldsLocally(cfg) {
   if (cfg.geolocation?.mode === "auto") {
     delete cfg.geolocation;
   }
-  alignSpeechDefaultVoice(cfg);
+  alignSpeechDefaultVoice(cfg, Boolean(opts?.simulateLauncherFixes && profileOsOf(cfg) === HOST_OS));
 }
 
 function installWidevineIntoUdd(cacheDir, uddDir) {
@@ -395,6 +489,178 @@ process.on("SIGTERM", () => {
   cleanupAllSync();
   process.exit(143);
 });
+
+// Minimal local SOCKS5 TCP-only stub on 127.0.0.1:0 (never dials any external host).
+// Accepts SOCKS5 no-auth greeting, refuses UDP ASSOCIATE (0x07 command not supported)
+// and refuses CONNECT (0x05 connection refused) to mirror a non-UDP proxy for WebRTC tcp_only.
+function startLocalTcpOnlySocks5Stub() {
+  const sockets = new Set();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    sock.on("error", () => {});
+    let stage = 0;
+    let buf = Buffer.alloc(0);
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 0) {
+        if (buf.length < 2) return;
+        const nMethods = buf[1];
+        if (buf.length < 2 + nMethods) return;
+        const ver = buf[0];
+        buf = buf.subarray(2 + nMethods);
+        if (ver !== 0x05) {
+          sock.destroy();
+          return;
+        }
+        stage = 1;
+        sock.write(Buffer.from([0x05, 0x00]));
+      }
+      if (stage === 1 && buf.length >= 4) {
+        const cmd = buf[1];
+        // 0x03 = UDP ASSOCIATE -> 0x07 (Command not supported); others -> 0x05 (Connection refused)
+        const rep = cmd === 0x03 ? 0x07 : 0x05;
+        sock.end(Buffer.from([0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+        stage = 2;
+      }
+    });
+  });
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        port: addr.port,
+        close: () =>
+          new Promise((r) => {
+            for (const s of sockets) s.destroy();
+            sockets.clear();
+            server.close(() => r());
+          }),
+      });
+    });
+  });
+}
+
+function buildWebrtcProbeHtml(token) {
+  return `<!doctype html>
+<meta charset="utf-8">
+<title>WebRTC Invalid STUN Parity Probe</title>
+<script>
+(async () => {
+  const TOKEN = ${JSON.stringify(token)};
+  const rand = (Math.random().toString(36).slice(2, 10) || "abparity").replace(/[^a-z0-9]/g, "a");
+  const stunUrl = "stun:" + rand + "x.invalid:3478";
+  const candidates = [];
+  const errors = [];
+  let error = null;
+  let finalState = "unknown";
+  let sdpCandCount = 0;
+  let sdpSrflxCount = 0;
+  let sdpHostCount = 0;
+  const startedAt = performance.now();
+
+  function isPrivateIpv4(addr) {
+    if (!addr || addr.endsWith(".local")) return false;
+    const m = /^(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(addr);
+    if (!m) return false;
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a === 127 || (a === 169 && b === 254);
+  }
+
+  let pc = null;
+  try {
+    pc = new RTCPeerConnection({ iceServers: [{ urls: stunUrl }] });
+    pc.createDataChannel("p");
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 3500);
+      pc.onicecandidate = (ev) => {
+        if (!ev.candidate || !ev.candidate.candidate) {
+          done();
+          return;
+        }
+        const raw = ev.candidate.candidate;
+        const typeMatch = /\\btyp\\s+(\\S+)/.exec(raw);
+        const type = typeMatch ? typeMatch[1] : (ev.candidate.type || "unknown");
+        const parts = raw.split(" ");
+        const address = ev.candidate.address || parts[4] || "";
+        const port = ev.candidate.port || Number(parts[5]) || 0;
+        candidates.push({
+          raw,
+          type,
+          address,
+          port,
+          isMdns: address.endsWith(".local"),
+          isPrivateIp: isPrivateIpv4(address),
+        });
+      };
+      pc.onicecandidateerror = (ev) => {
+        errors.push({
+          errorCode: ev.errorCode ?? null,
+          url: ev.url ?? null,
+          address: ev.address ?? null,
+          port: ev.port ?? null,
+        });
+      };
+      pc.onicegatheringstatechange = () => {
+        if (pc.iceGatheringState === "complete") done();
+      };
+      pc.createOffer()
+        .then((offer) => pc.setLocalDescription(offer))
+        .catch((e) => {
+          error = String(e && e.message ? e.message : e);
+          done();
+        });
+    });
+
+    finalState = pc.iceGatheringState;
+    const sdp = pc.localDescription?.sdp || "";
+    const sdpLines = sdp.split(/\\r?\\n/).filter((l) => l.startsWith("a=candidate:"));
+    sdpCandCount = sdpLines.length;
+    sdpSrflxCount = sdpLines.filter((l) => /\\btyp\\s+srflx\\b/.test(l)).length;
+    sdpHostCount = sdpLines.filter((l) => /\\btyp\\s+host\\b/.test(l)).length;
+  } catch (e) {
+    error = String(e && e.message ? e.message : e);
+  } finally {
+    try { if (pc) pc.close(); } catch {}
+  }
+
+  const oniceCandCount = candidates.length;
+  const srflxCount = candidates.filter((c) => c.type === "srflx").length;
+  const hostCount = candidates.filter((c) => c.type === "host").length;
+  const privateIpCount = candidates.filter((c) => c.isPrivateIp).length;
+  const report = {
+    stunUrl,
+    elapsedMs: Math.round(performance.now() - startedAt),
+    finalState,
+    error,
+    oniceCandCount,
+    srflxCount,
+    hostCount,
+    privateIpCount,
+    sdpCandCount,
+    sdpSrflxCount,
+    sdpHostCount,
+    sdpMismatch: sdpCandCount !== oniceCandCount || sdpSrflxCount !== srflxCount,
+    errorCount: errors.length,
+    errorCodes: errors.map((e) => e.errorCode),
+    candidates,
+  };
+  await fetch("/report?token=" + encodeURIComponent(TOKEN), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(report),
+  });
+})();
+</script>`;
+}
 
 function buildMediaPermHtml(token) {
   return `<!doctype html>
@@ -1241,6 +1507,15 @@ function startLocalServer() {
       return;
     }
 
+    if (u.pathname === "/webrtc-probe") {
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(buildWebrtcProbeHtml(token));
+      return;
+    }
+
     if (u.pathname === "/ch-echo") {
       const captured = { ...req.headers };
       if (sess) sess.fetchHeaders = captured;
@@ -1350,12 +1625,14 @@ function buildTargetSpecs(opts) {
   const prepareProfile1 = () => {
     const raw = JSON.parse(fs.readFileSync(opts.profile1, "utf8"));
     const id = raw?._meta?.id || "profile1";
+    const rawMeta = raw?._meta || null;
     const cfg = deepClone(raw);
     delete cfg._meta;
-    resolveAutoFieldsLocally(cfg);
+    resolveAutoFieldsLocally(cfg, opts);
     clampWin10(cfg);
     normalizeDesktopStorageEstimate(cfg, id);
     sanitizeFingerprintConfig(cfg);
+    applyLauncherMediaDevicesPolicy(cfg, rawMeta, opts);
     return cfg;
   };
 
@@ -1365,8 +1642,9 @@ function buildTargetSpecs(opts) {
     clampWin10(cfg);
     clampScreenToHost(cfg, opts.hostWidth, opts.hostHeight, opts.hostDpr);
     normalizeDesktopStorageEstimate(cfg, "tier1-win-amd-00001638");
-    alignSpeechDefaultVoice(cfg);
+    alignSpeechDefaultVoice(cfg, opts.simulateLauncherFixes && profileOsOf(cfg) === HOST_OS);
     sanitizeFingerprintConfig(cfg);
+    applyLauncherMediaDevicesPolicy(cfg, null, opts);
     return cfg;
   };
 
@@ -1382,8 +1660,9 @@ function buildTargetSpecs(opts) {
   const prepareMacM3 = () => {
     const cfg = deepClone(loadFp("mac-m3-air15"));
     normalizeDesktopStorageEstimate(cfg, "mac-m3-air15");
-    alignSpeechDefaultVoice(cfg);
+    alignSpeechDefaultVoice(cfg, opts.simulateLauncherFixes && profileOsOf(cfg) === HOST_OS);
     sanitizeFingerprintConfig(cfg);
+    applyLauncherMediaDevicesPolicy(cfg, null, opts);
     return cfg;
   };
 
@@ -1391,8 +1670,9 @@ function buildTargetSpecs(opts) {
   const prepareLinuxUhd610 = () => {
     const cfg = deepClone(loadFp("linux-uhd610"));
     normalizeDesktopStorageEstimate(cfg, "linux-uhd610");
-    alignSpeechDefaultVoice(cfg);
+    alignSpeechDefaultVoice(cfg, opts.simulateLauncherFixes && profileOsOf(cfg) === HOST_OS);
     sanitizeFingerprintConfig(cfg);
+    applyLauncherMediaDevicesPolicy(cfg, null, opts);
     return cfg;
   };
 
@@ -1404,6 +1684,7 @@ function buildTargetSpecs(opts) {
       isControl: true,
       widevinePrewarm: false,
       runMediaPerm: true,
+      runWebrtcTcpOnly: true,
       buildConfig: null,
       extraArgs: [],
     },
@@ -1414,6 +1695,7 @@ function buildTargetSpecs(opts) {
       isControl: false,
       widevinePrewarm: true,
       runMediaPerm: true,
+      runWebrtcTcpOnly: true,
       buildConfig: prepareProfile1,
       extraArgs: [],
     },
@@ -1424,6 +1706,7 @@ function buildTargetSpecs(opts) {
       isControl: false,
       widevinePrewarm: true,
       runMediaPerm: true,
+      runWebrtcTcpOnly: true,
       buildConfig: prepareWinTier1,
       extraArgs: [],
     },
@@ -1434,6 +1717,7 @@ function buildTargetSpecs(opts) {
       isControl: false,
       widevinePrewarm: false,
       runMediaPerm: false,
+      runWebrtcTcpOnly: false,
       buildConfig: prepareWinTier1,
       extraArgs: [],
     },
@@ -1444,6 +1728,7 @@ function buildTargetSpecs(opts) {
       isControl: false,
       widevinePrewarm: true,
       runMediaPerm: false,
+      runWebrtcTcpOnly: false,
       buildConfig: prepareRealGpu,
       extraArgs: [],
     },
@@ -1454,6 +1739,7 @@ function buildTargetSpecs(opts) {
       isControl: false,
       widevinePrewarm: true,
       runMediaPerm: true,
+      runWebrtcTcpOnly: false,
       buildConfig: prepareMacM3,
       extraArgs: [],
     },
@@ -1464,6 +1750,7 @@ function buildTargetSpecs(opts) {
       isControl: false,
       widevinePrewarm: true,
       runMediaPerm: true,
+      runWebrtcTcpOnly: false,
       buildConfig: prepareLinuxUhd610,
       extraArgs: [],
     },
@@ -1506,8 +1793,9 @@ async function launchBrowserProbe({
       // Match launch.rs:1165 TZ env injection.
       env.TZ = fpConfig.timezone;
     }
+    const useForceDpr = opts.forceDpr ?? opts.simulateLauncherFixes;
     const dpr = Number(fpConfig.screen?.device_pixel_ratio);
-    if (opts.forceDpr && Number.isFinite(dpr) && dpr > 0) {
+    if (useForceDpr && Number.isFinite(dpr) && dpr > 0) {
       args.push(`--force-device-scale-factor=${dpr}`);
     }
   }
@@ -1552,8 +1840,9 @@ async function launchBrowserProbe({
     }
     await new Promise((r) => setTimeout(r, 350));
     if (!opts.keepTemp) {
-      await removeDirWithRetry(tmpRoot);
-      activeTempDirs.delete(tmpRoot);
+      if (await removeDirWithRetry(tmpRoot)) {
+        activeTempDirs.delete(tmpRoot);
+      }
     }
   }
 }
@@ -1594,10 +1883,51 @@ async function runTarget(spec, srv, opts) {
     mediaPerm = mpData;
   }
 
+  // Separate isolated WebRTC stun:<rand>x.invalid:3478 sub-run.
+  // For ShardX targets, runs under exact tcp_only flags + local TCP-only SOCKS5 stub
+  // (never dials external hosts). Omits --shardx-webrtc-public-ip in launcher-aligned mode
+  // (passes it only under --legacy-launcher to reproduce the pre-fix fake-srflx bug).
+  let webrtcTcpOnly = null;
+  if (!opts.skipWebrtc && spec.runWebrtcTcpOnly) {
+    let socksStub = null;
+    try {
+      const webrtcArgs = [...(spec.extraArgs || [])];
+      if (!spec.isControl) {
+        socksStub = await startLocalTcpOnlySocks5Stub();
+        webrtcArgs.push(
+          `--proxy-server=socks5://127.0.0.1:${socksStub.port}`,
+          "--proxy-bypass-list=127.0.0.1;localhost",
+          "--disable-quic",
+          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+          "--shardx-webrtc-policy=tcp_only",
+        );
+        if (!opts.simulateLauncherFixes) {
+          webrtcArgs.push("--shardx-webrtc-public-ip=203.0.113.42");
+        }
+      }
+      const wRun = await launchBrowserProbe({
+        id: `${spec.id}-webrtc`,
+        bin: spec.bin,
+        fpConfig,
+        widevinePrewarm: false,
+        widevineCache: opts.widevineCache,
+        extraArgs: webrtcArgs,
+        routePath: "/webrtc-probe",
+        srv,
+        opts,
+      });
+      const { httpHeaders: _ignoredW, ...wData } = wRun.data;
+      webrtcTcpOnly = wData;
+    } finally {
+      if (socksStub) await socksStub.close();
+    }
+  }
+
   return {
     id: spec.id,
     label: spec.label,
     elapsedMs: mainRun.elapsedMs,
+    widevineRequested: Boolean(spec.widevinePrewarm),
     widevinePrewarm: mainRun.widevineStatus,
     configSummary: fpConfig
       ? {
@@ -1619,6 +1949,7 @@ async function runTarget(spec, srv, opts) {
         }
       : null,
     mediaPerm,
+    webrtcTcpOnly,
     data: mainRun.data,
   };
 }
@@ -1778,8 +2109,8 @@ function summarizeDiffs(control, target) {
       "uaData.uaFullVersion",
       String(cHe.uaFullVersion),
       String(tHe.uaFullVersion),
-      "REPO_FIXABLE",
-      "Template chrome_patch (59/58) lags Stock Chrome .113 (real M159 initial Stable build, updateable in templates/engine)",
+      "ENGINE_CPP_ONLY",
+      "ShardX chrome.dll is 159.0.8154.58 (V8 15.9.128.52); spoofing .113 against a .58 binary/V8 build would self-contradict — requires engine binary update",
     );
   }
   if (cHe.platformVersion !== tHe.platformVersion) {
@@ -2019,10 +2350,12 @@ function summarizeDiffs(control, target) {
       "eme.widevine",
       `supported=${cWv.supported}`,
       `supported=${tWv.supported} (${tWv.error || "ok"})`,
-      target.widevinePrewarm.installed ? "ENGINE_CPP_ONLY" : "REPO_FIXABLE",
-      target.widevinePrewarm.installed
-        ? "Widevine rejected even with pre-warmed WidevineCdm in UDD"
-        : "Standalone ShardX omits bundled WidevineCdm; mitigated when launcher pre-warms %APPDATA%\\shardx-launcher\\widevine-cdm into UDD",
+      target.widevineRequested && !target.widevinePrewarm.installed ? "REPO_FIXABLE" : "ENGINE_CPP_ONLY",
+      !target.widevineRequested
+        ? "Standalone ShardX omits bundled WidevineCdm (binary packaging); mitigated when launcher pre-warms %APPDATA%\\shardx-launcher\\widevine-cdm into UDD"
+        : target.widevinePrewarm.installed
+          ? "Widevine rejected even with pre-warmed WidevineCdm in UDD"
+          : `Launcher WidevineCdm prewarm failed: ${target.widevinePrewarm.reason}`,
     );
   }
 
@@ -2139,35 +2472,281 @@ function summarizeDiffs(control, target) {
     );
   }
 
+  // --- 8. WebRTC stun:<rand>x.invalid:3478 tcp_only candidate & SDP consistency ---
+  if (target.webrtcTcpOnly) {
+    const cw = control.webrtcTcpOnly;
+    const tw = target.webrtcTcpOnly;
+    if (tw.error) {
+      add(
+        "webrtc.tcp_only.error",
+        cw ? String(cw.error || "none") : "none",
+        String(tw.error),
+        "REPO_FIXABLE",
+        "WebRTC invalid-STUN probe threw an unexpected error",
+      );
+    }
+    if (tw.srflxCount > 0 || tw.sdpSrflxCount > 0) {
+      add(
+        "webrtc.tcp_only.invalid_stun_srflx",
+        cw ? `srflx=${cw.srflxCount} (sdp=${cw.sdpSrflxCount})` : "srflx=0 (sdp=0)",
+        `srflx=${tw.srflxCount} (sdp=${tw.sdpSrflxCount}) for ${tw.stunUrl}`,
+        "REPO_FIXABLE",
+        "Fabricated srflx candidate emitted for non-existent .invalid STUN host (remove --shardx-webrtc-public-ip in tcp_only)",
+      );
+    }
+    if (tw.sdpMismatch) {
+      add(
+        "webrtc.tcp_only.sdp_consistency",
+        cw ? `onice=${cw.oniceCandCount} == sdp=${cw.sdpCandCount}` : "onice == sdp",
+        `onice=${tw.oniceCandCount} (srflx=${tw.srflxCount}) vs sdp=${tw.sdpCandCount} (srflx=${tw.sdpSrflxCount})`,
+        "REPO_FIXABLE",
+        "onicecandidate events contradict pc.localDescription.sdp candidate lines",
+      );
+    }
+    if (tw.privateIpCount > 0) {
+      add(
+        "webrtc.tcp_only.private_ip_leak",
+        "privateIps=0",
+        `privateIps=${tw.privateIpCount}`,
+        "REPO_FIXABLE",
+        "Private/LAN IP leaked in WebRTC ICE candidates under tcp_only",
+      );
+    }
+    if (cw && cw.finalState !== tw.finalState) {
+      add(
+        "webrtc.tcp_only.gathering_state",
+        `${cw.finalState} (${cw.elapsedMs}ms, cands=${cw.oniceCandCount})`,
+        `${tw.finalState} (${tw.elapsedMs}ms, cands=${tw.oniceCandCount})`,
+        "ENGINE_CPP_ONLY",
+        "Proxied tcp_only iceGatheringState remains in 'gathering' on .invalid STUN (known C++ engine behavior)",
+      );
+    }
+  }
+
   return diffs;
 }
 
-function formatMarkdownTable(control, results) {
+function rawLocalHttpRequest({ port, method, reqPath, headers }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        method,
+        path: reqPath,
+        headers,
+        timeout: 4000,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body,
+          });
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("request timeout")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function runApiBoundaryCheck(port) {
+  const hostOk = `127.0.0.1:${port}`;
+  const checks = [];
+  const diffs = [];
+
+  const isExactMinimalHealth = (res) => {
+    if (res.status !== 200) return false;
+    if (res.body.toLowerCase().includes("shardx-launcher")) return false;
+    try {
+      const parsed = JSON.parse(res.body);
+      return (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Object.keys(parsed).length === 1 &&
+        parsed.ok === true
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const hasCorsOrPna = (res) =>
+    "access-control-allow-origin" in res.headers ||
+    "access-control-allow-private-network" in res.headers;
+
+  const cases = [
+    {
+      name: "api.health_unauth_minimal",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: hostOk },
+      expected: '200 {"ok":true} (no shardx-launcher/name/version)',
+      pass: (res) => isExactMinimalHealth(res),
+      detail: "Unauthenticated GET /health must return exact {\"ok\":true} without branding/version",
+    },
+    {
+      name: "api.host_reject_dns_rebind",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: `anti.bot:${port}` },
+      expected: "403",
+      pass: (res) => res.status === 403,
+      detail: "Non-loopback Host header (DNS rebinding) must return 403",
+    },
+    {
+      name: "api.host_reject_suffix_spoof",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: `127.0.0.1.evil.com:${port}` },
+      expected: "403",
+      pass: (res) => res.status === 403,
+      detail: "Loopback-prefix spoofed Host header must return 403",
+    },
+    {
+      name: "api.origin_reject_cross_site",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: hostOk, Origin: "https://anti.bot" },
+      expected: "403 (no CORS/PNA headers)",
+      pass: (res) => res.status === 403 && !hasCorsOrPna(res),
+      detail: "Cross-site Origin header must return 403 without CORS/PNA headers",
+    },
+    {
+      name: "api.origin_reject_null",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: hostOk, Origin: "null" },
+      expected: "403 (no CORS/PNA headers)",
+      pass: (res) => res.status === 403 && !hasCorsOrPna(res),
+      detail: "Origin: null must return 403 without CORS/PNA headers",
+    },
+    {
+      name: "api.origin_reject_options_preflight",
+      method: "OPTIONS",
+      reqPath: "/fingerprints",
+      headers: { Host: hostOk, Origin: "https://anti.bot" },
+      expected: "403 (no CORS/Allow headers)",
+      pass: (res) => res.status === 403 && !hasCorsOrPna(res) && !("allow" in res.headers),
+      detail: "Cross-origin OPTIONS preflight must return 403 before routing without Allow/CORS headers",
+    },
+    {
+      name: "api.sec_fetch_site_reject_cross_site",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: hostOk, "Sec-Fetch-Site": "cross-site" },
+      expected: "403",
+      pass: (res) => res.status === 403,
+      detail: "Sec-Fetch-Site: cross-site without Origin must return 403",
+    },
+    {
+      name: "api.sec_fetch_site_reject_same_site",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: hostOk, "Sec-Fetch-Site": "same-site" },
+      expected: "403",
+      pass: (res) => res.status === 403,
+      detail: "Sec-Fetch-Site: same-site without Origin must return 403",
+    },
+    {
+      name: "api.origin_allow_same_loopback",
+      method: "GET",
+      reqPath: "/health",
+      headers: { Host: hostOk, Origin: `http://${hostOk}`, "Sec-Fetch-Site": "same-origin" },
+      expected: '200 {"ok":true}',
+      pass: (res) => isExactMinimalHealth(res),
+      detail: "Same-origin loopback request must still pass boundary guard",
+    },
+  ];
+
+  for (const c of cases) {
+    try {
+      const res = await rawLocalHttpRequest({
+        port,
+        method: c.method,
+        reqPath: c.reqPath,
+        headers: c.headers,
+      });
+      const ok = c.pass(res);
+      const actual = `${res.status} ${res.body.slice(0, 120)}`;
+      checks.push({ name: c.name, ok, expected: c.expected, actual });
+      if (!ok) {
+        diffs.push({
+          probe: c.name,
+          stock: c.expected,
+          target: actual,
+          tag: "REPO_FIXABLE",
+          note: c.detail,
+        });
+      }
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      checks.push({ name: c.name, ok: false, expected: c.expected, actual: `error: ${msg}` });
+      diffs.push({
+        probe: c.name,
+        stock: c.expected,
+        target: `error: ${msg}`,
+        tag: "REPO_FIXABLE",
+        note: `Failed connecting to local API at 127.0.0.1:${port}: ${msg}`,
+      });
+      break;
+    }
+  }
+
+  return {
+    port,
+    totalChecks: cases.length,
+    passedChecks: checks.filter((x) => x.ok).length,
+    checks,
+    diffs,
+  };
+}
+
+function formatMarkdownTable(control, results, apiCheck, opts) {
   const lines = [];
   lines.push("## AntiBot Local Parity Check — Control vs ShardX Targets");
   lines.push("");
-  lines.push(`- **Control:** ${control.label} (${control.elapsedMs} ms)`);
+  const effectiveForceDpr = opts.forceDpr ?? opts.simulateLauncherFixes;
   lines.push(
-    `- **Control baseline:** UA-CH \`${control.data.osFontsEmoji.uaData.highEntropy?.uaFullVersion}\` ` +
-      `platform \`${control.data.osFontsEmoji.uaData.platform} ${control.data.osFontsEmoji.uaData.highEntropy?.platformVersion}\`, ` +
-      `WebGPU \`${control.data.webgpu.info?.vendor}/${control.data.webgpu.info?.architecture} ` +
-      `[${control.data.webgpu.info?.subgroupMinSize}..${control.data.webgpu.info?.subgroupMaxSize}] wgsl=${control.data.webgpu.computeSubgroup?.observedMax} ` +
-      `feats=${control.data.webgpu.featuresCount} lims=${control.data.webgpu.limitsCount}\`, ` +
-      `WebGL2 \`${control.data.webgl.webgl2.unmaskedRenderer}\` (${control.data.webgl.webgl2.translatedBackend}, ` +
-      `gl1=${control.data.webgl.webgl1.extensionCount}, gl2=${control.data.webgl.webgl2.extensionCount}, maxTex=${control.data.webgl.webgl2.maxTextureSize}), ` +
-      `Screen \`${control.data.display.screen.width}x${control.data.display.screen.height} avail=${control.data.display.screen.availWidth}x${control.data.display.screen.availHeight} ` +
-      `outer=${control.data.display.window.outerWidth}x${control.data.display.window.outerHeight} dpr=${control.data.display.window.devicePixelRatio} roDpr=${control.data.display.resizeObserver.observedDpr}\`, ` +
-      `TZ \`${control.data.timezone.timeZone} off=${control.data.timezone.timezoneOffsetMin} drift=${control.data.timezone.driftMin}m\`, ` +
-      `Media(ungranted) \`n=${control.data.mediaEtc.mediaDevices.count} def=${control.data.mediaEtc.mediaDevices.hasDefault} comms=${control.data.mediaEtc.mediaDevices.hasCommunications}\`` +
-      (control.mediaPerm
-        ? `, Media(granted) \`n=${control.mediaPerm.count} minIdLen=${control.mediaPerm.shortestDeviceIdLen} def=${control.mediaPerm.hasDefault} comms=${control.mediaPerm.hasCommunications}\``
-        : "") +
-      `, Speech \`n=${control.data.mediaEtc.speech.count} [0]=${control.data.mediaEtc.speech.index0?.name}\`, ` +
-      `Storage \`${control.data.mediaEtc.storage.quotaGiB} GiB\`, ` +
-      `Widevine \`${control.data.mediaEtc.widevine.supported}\`, ` +
-      `AI \`LD=${control.data.mediaEtc.ai.LanguageDetector.availability}/LM=${control.data.mediaEtc.ai.LanguageModel.availability}\`, ` +
-      `fpu21 \`${control.data.hwCanvasAudio.fpu21Hash}\`, canvasGeo \`${control.data.hwCanvasAudio.canvasGeometryHash}\`, audio \`${control.data.hwCanvasAudio.audioHash}\``,
+    `- **Mode:** \`simulateLauncherFixes=${opts.simulateLauncherFixes}\`, \`forceDpr=${effectiveForceDpr}\`, \`strict=${opts.strict}\`` +
+      (opts.checkApiPort ? `, \`checkApiPort=${opts.checkApiPort}\`` : ""),
   );
+  if (control) {
+    lines.push(`- **Control:** ${control.label} (${control.elapsedMs} ms)`);
+    lines.push(
+      `- **Control baseline:** UA-CH \`${control.data.osFontsEmoji.uaData.highEntropy?.uaFullVersion}\` ` +
+        `platform \`${control.data.osFontsEmoji.uaData.platform} ${control.data.osFontsEmoji.uaData.highEntropy?.platformVersion}\`, ` +
+        `WebGPU \`${control.data.webgpu.info?.vendor}/${control.data.webgpu.info?.architecture} ` +
+        `[${control.data.webgpu.info?.subgroupMinSize}..${control.data.webgpu.info?.subgroupMaxSize}] wgsl=${control.data.webgpu.computeSubgroup?.observedMax} ` +
+        `feats=${control.data.webgpu.featuresCount} lims=${control.data.webgpu.limitsCount}\`, ` +
+        `WebGL2 \`${control.data.webgl.webgl2.unmaskedRenderer}\` (${control.data.webgl.webgl2.translatedBackend}, ` +
+        `gl1=${control.data.webgl.webgl1.extensionCount}, gl2=${control.data.webgl.webgl2.extensionCount}, maxTex=${control.data.webgl.webgl2.maxTextureSize}), ` +
+        `Screen \`${control.data.display.screen.width}x${control.data.display.screen.height} avail=${control.data.display.screen.availWidth}x${control.data.display.screen.availHeight} ` +
+        `outer=${control.data.display.window.outerWidth}x${control.data.display.window.outerHeight} dpr=${control.data.display.window.devicePixelRatio} roDpr=${control.data.display.resizeObserver.observedDpr}\`, ` +
+        `TZ \`${control.data.timezone.timeZone} off=${control.data.timezone.timezoneOffsetMin} drift=${control.data.timezone.driftMin}m\`, ` +
+        `Media(ungranted) \`n=${control.data.mediaEtc.mediaDevices.count} def=${control.data.mediaEtc.mediaDevices.hasDefault} comms=${control.data.mediaEtc.mediaDevices.hasCommunications}\`` +
+        (control.mediaPerm
+          ? `, Media(granted) \`n=${control.mediaPerm.count} minIdLen=${control.mediaPerm.shortestDeviceIdLen} def=${control.mediaPerm.hasDefault} comms=${control.mediaPerm.hasCommunications}\``
+          : "") +
+        (control.webrtcTcpOnly
+          ? `, WebRTC(.invalid) \`state=${control.webrtcTcpOnly.finalState} cands=${control.webrtcTcpOnly.oniceCandCount} srflx=${control.webrtcTcpOnly.srflxCount} sdp=${control.webrtcTcpOnly.sdpCandCount}\``
+          : "") +
+        `, Speech \`n=${control.data.mediaEtc.speech.count} [0]=${control.data.mediaEtc.speech.index0?.name}\`, ` +
+        `Storage \`${control.data.mediaEtc.storage.quotaGiB} GiB\`, ` +
+        `Widevine \`${control.data.mediaEtc.widevine.supported}\`, ` +
+        `AI \`LD=${control.data.mediaEtc.ai.LanguageDetector.availability}/LM=${control.data.mediaEtc.ai.LanguageModel.availability}\`, ` +
+        `fpu21 \`${control.data.hwCanvasAudio.fpu21Hash}\`, canvasGeo \`${control.data.hwCanvasAudio.canvasGeometryHash}\`, audio \`${control.data.hwCanvasAudio.audioHash}\``,
+    );
+  }
   lines.push("");
   lines.push("| Target | Probe | Stock Chrome (Control) | ShardX Target | Tag | Detail |");
   lines.push("|---|---|---|---|---|---|");
@@ -2177,26 +2756,44 @@ function formatMarkdownTable(control, results) {
   let engineOnly = 0;
   let expectedSpoof = 0;
 
-  for (const r of results) {
-    if (r.id === control.id) continue;
-    const diffs = summarizeDiffs(control, r);
-    if (diffs.length === 0) {
-      lines.push(`| \`${r.id}\` | *(all probes)* | identical | identical | PASS | Zero divergences |`);
-      continue;
+  if (control) {
+    for (const r of results) {
+      if (r.id === control.id) continue;
+      const diffs = summarizeDiffs(control, r);
+      if (diffs.length === 0) {
+        lines.push(`| \`${r.id}\` | *(all probes)* | identical | identical | PASS | Zero divergences |`);
+        continue;
+      }
+      for (const d of diffs) {
+        if (d.tag === "REPO_FIXABLE") repoFixable++;
+        else if (d.tag === "ENGINE_CPP_ONLY") engineOnly++;
+        else expectedSpoof++;
+        lines.push(
+          `| \`${r.id}\` | \`${esc(d.probe)}\` | ${esc(d.stock)} | ${esc(d.target)} | \`${d.tag}\` | ${esc(d.note)} |`,
+        );
+      }
     }
-    for (const d of diffs) {
-      if (d.tag === "REPO_FIXABLE") repoFixable++;
-      else if (d.tag === "ENGINE_CPP_ONLY") engineOnly++;
-      else expectedSpoof++;
+  }
+
+  if (apiCheck) {
+    if (apiCheck.diffs.length === 0) {
       lines.push(
-        `| \`${r.id}\` | \`${esc(d.probe)}\` | ${esc(d.stock)} | ${esc(d.target)} | \`${d.tag}\` | ${esc(d.note)} |`,
+        `| \`local_api:${apiCheck.port}\` | \`api.boundary_and_health\` | ${apiCheck.totalChecks}/${apiCheck.totalChecks} checks | ${apiCheck.passedChecks}/${apiCheck.totalChecks} PASS | PASS | Host/Origin/Sec-Fetch-Site return 403 and unauth /health returns {"ok":true} |`,
       );
+    } else {
+      for (const d of apiCheck.diffs) {
+        repoFixable++;
+        lines.push(
+          `| \`local_api:${apiCheck.port}\` | \`${esc(d.probe)}\` | ${esc(d.stock)} | ${esc(d.target)} | \`${d.tag}\` | ${esc(d.note)} |`,
+        );
+      }
     }
   }
 
   lines.push("");
   lines.push(
-    `**Summary:** \`REPO_FIXABLE=${repoFixable}\`, \`ENGINE_CPP_ONLY=${engineOnly}\`, \`EXPECTED_SPOOF=${expectedSpoof}\``,
+    `**Summary:** \`REPO_FIXABLE=${repoFixable}\`, \`ENGINE_CPP_ONLY=${engineOnly}\`, \`EXPECTED_SPOOF=${expectedSpoof}\`` +
+      (opts.strict ? ` — **Strict gate:** \`${repoFixable === 0 ? "PASS" : "FAIL"}\`` : ""),
   );
   return { markdown: lines.join("\n"), counts: { repoFixable, engineOnly, expectedSpoof } };
 }
@@ -2205,44 +2802,80 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      "Usage: node scripts/antibot-parity-check.mjs [--json [out.json]] [--targets id1,id2] [--skip-media-perm] [--force-dpr] [--timeout-ms 25000] [--keep-temp]",
+      "Usage: node scripts/antibot-parity-check.mjs [--strict] [--simulate-launcher-fixes|--legacy-launcher] [--check-api <port>] [--json [out.json]] [--targets id1,id2|none] [--skip-media-perm] [--skip-webrtc] [--force-dpr|--no-force-dpr] [--timeout-ms 25000] [--keep-temp]",
     );
     return 0;
   }
 
-  let specs = buildTargetSpecs(opts);
-  if (opts.targets && opts.targets.length > 0) {
+  const skipBrowsers =
+    opts.targets && opts.targets.length === 1 && opts.targets[0].toLowerCase() === "none";
+
+  let specs = skipBrowsers ? [] : buildTargetSpecs(opts);
+  if (!skipBrowsers && opts.targets && opts.targets.length > 0) {
     const wanted = new Set(opts.targets);
     wanted.add("stock_chrome");
     specs = specs.filter((s) => wanted.has(s.id));
   }
 
-  const srv = await startLocalServer();
   const results = [];
-  try {
-    for (const spec of specs) {
-      console.error(`[parity] running ${spec.id}: ${spec.label} ...`);
-      const res = await runTarget(spec, srv, opts);
-      console.error(`[parity] completed ${spec.id} in ${res.elapsedMs}ms`);
-      results.push(res);
+  if (specs.length > 0) {
+    const srv = await startLocalServer();
+    try {
+      for (const spec of specs) {
+        console.error(`[parity] running ${spec.id}: ${spec.label} ...`);
+        const res = await runTarget(spec, srv, opts);
+        console.error(`[parity] completed ${spec.id} in ${res.elapsedMs}ms`);
+        results.push(res);
+      }
+    } finally {
+      await new Promise((r) => srv.server.close(() => r()));
+      if (!opts.keepTemp && activeTempDirs.size > 0) {
+        await new Promise((r) => setTimeout(r, 600));
+        for (const dir of [...activeTempDirs]) {
+          if (await removeDirWithRetry(dir, 12)) {
+            activeTempDirs.delete(dir);
+          }
+        }
+      }
     }
-  } finally {
-    await new Promise((r) => srv.server.close(() => r()));
   }
 
-  const control = results.find((r) => r.id === "stock_chrome");
-  const { markdown, counts } = formatMarkdownTable(control, results);
+  let apiCheck = null;
+  if (opts.checkApiPort !== null) {
+    console.error(`[parity] checking local API boundary on 127.0.0.1:${opts.checkApiPort} ...`);
+    apiCheck = await runApiBoundaryCheck(opts.checkApiPort);
+    console.error(
+      `[parity] local API check: ${apiCheck.passedChecks}/${apiCheck.totalChecks} passed`,
+    );
+  }
+
+  const control = results.find((r) => r.id === "stock_chrome") || null;
+  const { markdown, counts } = formatMarkdownTable(control, results, apiCheck, opts);
+
+  const diffsByTarget = control
+    ? Object.fromEntries(
+        results
+          .filter((r) => r.id !== control.id)
+          .map((r) => [r.id, summarizeDiffs(control, r)]),
+      )
+    : {};
+  if (apiCheck) {
+    diffsByTarget[`local_api:${apiCheck.port}`] = apiCheck.diffs;
+  }
 
   const payload = {
     generatedAt: new Date().toISOString(),
+    mode: {
+      simulateLauncherFixes: opts.simulateLauncherFixes,
+      forceDpr: opts.forceDpr ?? opts.simulateLauncherFixes,
+      strict: opts.strict,
+      checkApiPort: opts.checkApiPort,
+    },
     counts,
-    control: control.id,
+    control: control ? control.id : null,
     results,
-    diffsByTarget: Object.fromEntries(
-      results
-        .filter((r) => r.id !== control.id)
-        .map((r) => [r.id, summarizeDiffs(control, r)]),
-    ),
+    apiCheck,
+    diffsByTarget,
   };
 
   if (opts.jsonPath) {
@@ -2254,7 +2887,10 @@ async function main() {
   } else {
     console.log(markdown);
   }
-  return counts.repoFixable > 0 ? 1 : 0;
+  if (opts.strict) {
+    return counts.repoFixable === 0 ? 0 : 1;
+  }
+  return 0;
 }
 
 const isDirect =

@@ -134,6 +134,16 @@ export function toStored(
   // Noise seeds the stored profile already has stay; 0 asks the backend for one.
   const seedOf = (k: string): number => (keep ? prev.noise?.[k]?.seed : 0) ?? 0;
 
+  // Only mark media_devices_custom when the operator already customized counts
+  // or actively edited them away from the template/stored baseline, so same-OS
+  // desktop launches can omit `media_devices` and use native OS enumeration.
+  const baselineMd = (prev ?? lib?.payload)?.media_devices ?? {};
+  const mediaDevicesCustom =
+    prev?._meta?.media_devices_custom === true ||
+    f.media_audio_in !== (baselineMd.audio_input_count ?? 1) ||
+    f.media_audio_out !== (baselineMd.audio_output_count ?? 1) ||
+    f.media_video_in !== (baselineMd.video_input_count ?? 1);
+
   base._meta = {
     id: f.id,
     rev: f.rev,
@@ -150,6 +160,7 @@ export function toStored(
     // that setting exists for macOS profiles, and applying it on top of a
     // deliberate choice would silently overrule it.
     ...(f.screen_custom && f.screen_w > 0 && f.screen_h > 0 ? { screen_custom: true } : {}),
+    ...(mediaDevicesCustom ? { media_devices_custom: true } : {}),
   };
   // "This computer's graphics card": when on, the profile carries no graphics
   // block so the browser reports what is really here; turning it off restores
@@ -228,10 +239,11 @@ export function toStored(
     // in a window that does not fit inside its own claimed screen. Only for a
     // picked resolution: a window the template or the API captured stays.
     //
-    // Shape follows the library's own desktop entries: the window fills the
-    // work area, one pixel short, and the viewport is 87 px shorter than that
-    // — the browser's own chrome.
-    const outerH = Math.max(availH - 1, 1);
+    // Shape follows the library's own desktop entries and Rust
+    // `DESKTOP_WINDOW_OUTER_HEIGHT_DERIVED_MARGIN_PX = 4`: the window fills the
+    // work area four pixels short (DPR-safe cushion across 1.0x..2.0x), and the
+    // viewport is 87 px shorter than that — the browser's own chrome.
+    const outerH = Math.max(availH - 4, 1);
     base.window = {
       ...(base.window || {}),
       outer_width: availW,
@@ -260,12 +272,13 @@ export function toStored(
     // A block with no size is one the launcher replaces at start when the
     // profile claims a screen (fill_window_from_screen) — and the flag would go
     // with it. So give it the very block the launcher would derive: the window
-    // fills the work area one pixel short, the viewport 87 px shorter again.
+    // fills the work area four pixels short (matching Rust
+    // DESKTOP_WINDOW_OUTER_HEIGHT_DERIVED_MARGIN_PX), the viewport 87 px shorter again.
     const scr = base.screen || {};
     if (!(win.outer_width > 0 && win.outer_height > 0) && scr.width > 0 && scr.height > 0) {
       const availW = Math.max(scr.avail_width ?? scr.width, 1);
       const availH = Math.max(scr.avail_height ?? scr.height, 1);
-      const outerH = Math.max(availH - 1, 1);
+      const outerH = Math.max(availH - 4, 1);
       win.outer_width = availW;
       win.outer_height = outerH;
       win.inner_width = availW;

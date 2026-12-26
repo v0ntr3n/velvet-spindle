@@ -32,7 +32,7 @@ export function ApiSection({ s, saved, setS, api, setApi, apiError, retryApi }: 
   // restart it, so a switch or port that differs takes effect after a
   // restart (O6; no Restart button without a relaunch command, ruling 7).
   const running = apiServerAtStart();
-  const restartNeeded = !!running && ((saved.api_enabled ?? true) !== running.enabled || (saved.api_port ?? 40325) !== running.port);
+  const restartNeeded = !!running && ((saved.api_enabled ?? false) !== running.enabled || (saved.api_port ?? 40325) !== running.port);
   // Every script and MCP client on the old token stops working: ask first (WRITE-23).
   const regenToken = async () => {
     const yes = await confirmModal({
@@ -84,7 +84,7 @@ export function ApiSection({ s, saved, setS, api, setApi, apiError, retryApi }: 
             </>
           }
           control={({ labelId, helpId }) => (
-            <Switch aria-labelledby={labelId} aria-describedby={helpId} checked={s.api_enabled ?? true} onChange={(on) => setS({ ...s, api_enabled: on })} />
+            <Switch aria-labelledby={labelId} aria-describedby={helpId} checked={s.api_enabled ?? false} onChange={(on) => setS({ ...s, api_enabled: on })} />
           )}
         />
         <SettingRow
