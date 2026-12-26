@@ -5,7 +5,10 @@ use std::sync::{OnceLock, RwLock};
 
 use axum::{
     extract::{Path, Query, Request},
-    http::{header::AUTHORIZATION, HeaderValue, StatusCode},
+    http::{
+        header::{AUTHORIZATION, HOST, ORIGIN},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
@@ -164,10 +167,12 @@ type ApiResult = Result<Json<Value>, ApiError>;
 
 // ---- auth middleware ----
 
-async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
+fn has_valid_bearer(headers: &HeaderMap) -> bool {
     let secret = read_secret();
-    let ok = req
-        .headers()
+    if secret.is_empty() {
+        return false;
+    }
+    headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| {
@@ -175,22 +180,186 @@ async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
                 .or_else(|| h.strip_prefix("bearer "))
         })
         .map(|t| verify(&secret, t.trim()))
-        .unwrap_or(false);
-    if ok {
+        .unwrap_or(false)
+}
+
+async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
+    if has_valid_bearer(req.headers()) {
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
+// ---- loopback boundary middleware ----
+
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+/// Accept only `127.0.0.1`, `localhost` (ASCII case-insensitive), or `[::1]`,
+/// optionally followed by `:port` (`1..=65535`, no leading zero/sign, matching
+/// `expected_port` when `expected_port > 0`).
+fn is_valid_loopback_host(host: &str, expected_port: u16) -> bool {
+    let raw = host.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let port_str = if raw.starts_with('[') {
+        if raw == "[::1]" {
+            None
+        } else if let Some(p) = raw.strip_prefix("[::1]:") {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else {
+        let (name, port) = match raw.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (raw, None),
+        };
+        if name != "127.0.0.1" && !name.eq_ignore_ascii_case("localhost") {
+            return false;
+        }
+        port
+    };
+    if let Some(p) = port_str {
+        if p.is_empty() || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(port) = p.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 || (expected_port > 0 && port != expected_port) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Accept only an exact `http://` loopback origin (`127.0.0.1`, `localhost`,
+/// or `[::1]`) matching `expected_port` when `expected_port > 0`, with no
+/// path, query, fragment, userinfo, or non-canonical host form.
+fn is_allowed_origin(origin: &str, expected_port: u16) -> bool {
+    let raw = origin.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" || parsed.port() == Some(0) {
+        return false;
+    }
+    if !raw.eq_ignore_ascii_case(&parsed.origin().ascii_serialization()) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return false;
+    }
+    if expected_port > 0 && parsed.port_or_known_default() != Some(expected_port) {
+        return false;
+    }
+    true
+}
+
+fn is_allowed_fetch_site(value: &str) -> bool {
+    let raw = value.trim();
+    raw.eq_ignore_ascii_case("same-origin") || raw.eq_ignore_ascii_case("none")
+}
+
+/// Evaluates the local loopback security boundary before routing or lock
+/// checks: validates `Host` (blocks DNS rebinding), rejects cross-origin
+/// `Origin` and `Sec-Fetch-Site` browser probes, and never emits CORS/PNA
+/// headers. Returns `Some(403 Response)` when rejected, `None` when allowed.
+fn guard_boundary(headers: &HeaderMap, expected_port: u16) -> Option<Response> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let host_ok = match (hosts.next(), hosts.next()) {
+        (Some(h), None) => h
+            .to_str()
+            .ok()
+            .is_some_and(|s| is_valid_loopback_host(s, expected_port)),
+        _ => false,
+    };
+    if !host_ok {
+        return Some(err(StatusCode::FORBIDDEN, "forbidden host").into_response());
+    }
+
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin_ok = match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(o), None) => o
+            .to_str()
+            .ok()
+            .is_some_and(|s| is_allowed_origin(s, expected_port)),
+        (Some(_), Some(_)) => false,
+    };
+    if !origin_ok {
+        return Some(err(StatusCode::FORBIDDEN, "forbidden origin").into_response());
+    }
+
+    let mut fetch_sites = headers.get_all(&SEC_FETCH_SITE).iter();
+    let fetch_site_ok = match (fetch_sites.next(), fetch_sites.next()) {
+        (None, _) => true,
+        (Some(v), None) => v.to_str().ok().is_some_and(is_allowed_fetch_site),
+        (Some(_), Some(_)) => false,
+    };
+    if !fetch_site_ok {
+        return Some(err(StatusCode::FORBIDDEN, "forbidden origin").into_response());
+    }
+
+    None
+}
+
+/// Outer tower service wrapping `Router` so `guard_boundary` runs strictly
+/// before Axum's path/method routing and `unless_locked` middleware. Mounting
+/// outside `Router` ensures cross-origin `OPTIONS` probes cannot reach
+/// `MethodRouter` and receive an `Allow` header, and bad requests cannot probe
+/// `404` routes or the `503` data-lock state.
+#[derive(Clone)]
+struct BoundaryService {
+    inner: Router,
+    expected_port: u16,
+}
+
+impl tower_service::Service<Request> for BoundaryService {
+    type Response = Response;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Response, std::convert::Infallible>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        <Router as tower_service::Service<Request>>::poll_ready(&mut self.inner, cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        if let Some(rejection) = guard_boundary(req.headers(), self.expected_port) {
+            return Box::pin(std::future::ready(Ok(rejection)));
+        }
+        Box::pin(<Router as tower_service::Service<Request>>::call(
+            &mut self.inner,
+            req,
+        ))
+    }
+}
+
 // ---- handlers ----
 
-async fn health() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "name": "shardx-launcher",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+async fn health(headers: HeaderMap) -> Json<Value> {
+    if has_valid_bearer(&headers) {
+        Json(json!({
+            "ok": true,
+            "name": "shardx-launcher",
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+    } else {
+        Json(json!({ "ok": true }))
+    }
 }
 
 async fn list_profiles() -> ApiResult {
@@ -1655,11 +1824,20 @@ fn normalize_platform(p: &str) -> String {
 
 /// Select the highest-priority non-empty compatibility tier from evaluated
 /// library entries:
+/// - Tier 0: `compatible && !subgroup_mismatch && !vendor_mismatch && arch_exact`
 /// - Tier 1: `compatible && !subgroup_mismatch && !vendor_mismatch`
 /// - Tier 2: `compatible && !subgroup_mismatch`
 /// - Tier 3: `compatible`
 /// - Tier 4: all candidates (never empty when `items` is non-empty)
 pub(crate) fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
+    let t0: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch && c.arch_exact)
+        .map(|(e, _)| e)
+        .collect();
+    if !t0.is_empty() {
+        return t0;
+    }
     let t1: Vec<&T> = items
         .iter()
         .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch)
@@ -1966,14 +2144,17 @@ async fn remove_module(Path(id): Path<String>) -> ApiResult {
 // ---- server ----
 
 pub async fn serve(secret: String, port: u16) {
+    use axum::ServiceExt as _;
+
     set_secret(&secret);
-    let app = router();
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
-            eprintln!("[launcher] automation API listening on http://{addr}");
-            if let Err(e) = axum::serve(listener, app).await {
+            let bound_addr = listener.local_addr().unwrap_or(addr);
+            let app = router_for_port(bound_addr.port());
+            eprintln!("[launcher] automation API listening on http://{bound_addr}");
+            if let Err(e) = axum::serve(listener, app.into_make_service()).await {
                 eprintln!("[launcher] API server error: {e}");
             }
         }
@@ -1983,7 +2164,12 @@ pub async fn serve(secret: String, port: u16) {
 
 /// Every route, assembled. Split out so a test can build it: axum only catches
 /// two routes on one path at construction, and that is a panic at startup.
-fn router() -> Router {
+#[cfg(test)]
+fn router() -> BoundaryService {
+    router_for_port(0)
+}
+
+fn router_for_port(expected_port: u16) -> BoundaryService {
     let protected = Router::new()
         .route("/profiles", get(list_profiles).post(create_profile))
         .route("/profiles/temporary", post(create_temporary))
@@ -2036,10 +2222,11 @@ fn router() -> Router {
         .route_layer(middleware::from_fn(in_space))
         .route_layer(middleware::from_fn(auth));
 
-    Router::new()
+    let inner = Router::new()
         .route("/health", get(health))
         .merge(protected)
-        .layer(middleware::from_fn(unless_locked))
+        .layer(middleware::from_fn(unless_locked));
+    BoundaryService { inner, expected_port }
 }
 
 /// While the data is being moved or reset (the lock in migrate.rs), every
@@ -2078,6 +2265,7 @@ mod tests {
             let req = Request::builder()
                 .method(method)
                 .uri(path)
+                .header(HOST, "127.0.0.1")
                 .body(Body::empty())
                 .unwrap();
             let res = router().oneshot(req).await.unwrap();
@@ -2093,7 +2281,11 @@ mod tests {
     #[tokio::test]
     async fn health_stays_open() {
         let _serial = crate::migrate::serial();
-        let req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
         let res = router().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
@@ -2105,7 +2297,12 @@ mod tests {
         assert!(crate::migrate::hold());
         let mut answers = Vec::new();
         for (method, path) in [("GET", "/health"), ("GET", "/profiles"), ("POST", "/profiles/x/start")] {
-            let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, "127.0.0.1")
+                .body(Body::empty())
+                .unwrap();
             answers.push(router().oneshot(req).await.unwrap().status());
         }
         crate::migrate::release();
@@ -2116,7 +2313,11 @@ mod tests {
     async fn authed(method: &str, path: &str, body: Option<Value>) -> (StatusCode, Option<String>, Value) {
         set_secret("api-personal-test");
         let token = mint("api-personal-test", 600).unwrap();
-        let req = Request::builder().method(method).uri(path).header(AUTHORIZATION, format!("Bearer {token}"));
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "127.0.0.1")
+            .header(AUTHORIZATION, format!("Bearer {token}"));
         let req = match body {
             Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())),
             None => req.body(Body::empty()),
@@ -2189,6 +2390,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/profiles")
+            .header(HOST, "127.0.0.1")
             .header(AUTHORIZATION, format!("Bearer {}", mint("api-personal-test", 600).unwrap()))
             .header(EPOCH_HEADER, (crate::team::space_epoch() + 1).to_string())
             .header("content-type", "application/json")
@@ -2446,6 +2648,7 @@ mod tests {
                 let mut req = Request::builder()
                     .method(method)
                     .uri(path)
+                    .header(HOST, "127.0.0.1")
                     .header(AUTHORIZATION, format!("Bearer {}", self.token));
                 if let Some(e) = epoch {
                     req = req.header(EPOCH_HEADER, e.to_string());
@@ -2814,24 +3017,28 @@ mod tests {
     }
 
     #[test]
-    fn select_compat_tier_walks_all_four_tiers() {
-        let mk = |compatible, subgroup_mismatch, vendor_mismatch| crate::gpu_caps::Compat {
+    fn select_compat_tier_walks_all_five_tiers() {
+        let mk = |compatible, subgroup_mismatch, vendor_mismatch, arch_exact| crate::gpu_caps::Compat {
             compatible,
             subgroup_mismatch,
             vendor_mismatch,
+            arch_exact,
             ..Default::default()
         };
         let all = vec![
-            ("t1-a", mk(true, false, false)),
-            ("t1-b", mk(true, false, false)),
-            ("t2", mk(true, false, true)),
-            ("t3", mk(true, true, true)),
-            ("t4", mk(false, true, true)),
+            ("t0-a", mk(true, false, false, true)),
+            ("t0-b", mk(true, false, false, true)),
+            ("t1-a", mk(true, false, false, false)),
+            ("t1-b", mk(true, false, false, false)),
+            ("t2", mk(true, false, true, true)),
+            ("t3", mk(true, true, true, false)),
+            ("t4", mk(false, true, true, false)),
         ];
-        assert_eq!(select_compat_tier(&all), vec![&"t1-a", &"t1-b"]);
-        assert_eq!(select_compat_tier(&all[2..]), vec![&"t2"]);
-        assert_eq!(select_compat_tier(&all[3..]), vec![&"t3"]);
-        assert_eq!(select_compat_tier(&all[4..]), vec![&"t4"]);
+        assert_eq!(select_compat_tier(&all), vec![&"t0-a", &"t0-b"]);
+        assert_eq!(select_compat_tier(&all[2..]), vec![&"t1-a", &"t1-b"]);
+        assert_eq!(select_compat_tier(&all[4..]), vec![&"t2"]);
+        assert_eq!(select_compat_tier(&all[5..]), vec![&"t3"]);
+        assert_eq!(select_compat_tier(&all[6..]), vec![&"t4"]);
     }
 
     #[test]
@@ -2902,17 +3109,23 @@ mod tests {
             engine_version: "159".into(),
         };
 
-        // Host OS (Windows) on AMD Wave64 -> Tier 1 selects only AMD Wave64-compatible templates, excluding NVIDIA Wave32.
+        // Host OS (Windows) on AMD GCN-5 64..64 -> Tier 0 prefers exact gcn-5 64..64 over rdna-3 32..64.
         fn ids<'a>(v: Vec<&'a crate::fingerprints::LibraryEntry>) -> Vec<&'a str> {
             v.into_iter().map(|e| e.id.as_str()).collect()
         }
         assert_eq!(
             ids(filter_fingerprint_candidates(&all, Some("windows"), "Windows", Some(&amd_host))),
-            vec!["win-amd-gcn5", "win-amd-rdna3"]
+            vec!["win-amd-gcn5"]
         );
         assert_eq!(
             ids(filter_fingerprint_candidates(&all, None, "Windows", Some(&amd_host))),
-            vec!["win-amd-gcn5", "win-amd-rdna3"]
+            vec!["win-amd-gcn5"]
+        );
+        // Without a Tier 0 arch_exact match, Tier 1 falls back to same-vendor covering range (rdna-3), excluding NVIDIA.
+        let without_exact = vec![amd_rdna.clone(), nv_quadro.clone()];
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&without_exact, Some("windows"), "Windows", Some(&amd_host))),
+            vec!["win-amd-rdna3"]
         );
 
         // NVIDIA Wave32 host with only AMD templates -> Tier 2 picks RDNA (32..=64) over GCN-5 (64..=64).
@@ -3192,6 +3405,305 @@ mod tests {
                 "headless": false,
                 "cdp": null,
                 "cdp_error": null,
+            })
+        );
+    }
+
+    async fn read_json(res: Response) -> (StatusCode, HeaderMap, String, Value) {
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, text, val)
+    }
+
+    #[tokio::test]
+    async fn boundary_rejects_dns_rebinding_and_invalid_hosts() {
+        let _serial = crate::migrate::serial();
+        set_secret("api-boundary-test");
+        let token = mint("api-boundary-test", 600).unwrap();
+
+        let bad_hosts = [
+            "anti.bot:40325",
+            "127.0.0.1.evil.com:40325",
+            "localhost.evil.com:40325",
+            "0.0.0.0:40325",
+            "127.0.0.1:9999",
+            "127.0.0.1:040325",
+            "127.0.0.1:+40325",
+            "127.0.0.1:0",
+            "127.0.0.1:",
+            "[::1]:9999",
+            "127.1:40325",
+            "",
+        ];
+        for host in bad_hosts {
+            for (path, with_auth) in [("/health", false), ("/profiles", true)] {
+                let mut builder = Request::builder().uri(path).header(HOST, host);
+                if with_auth {
+                    builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let req = builder.body(Body::empty()).unwrap();
+                let (status, headers, _, body) =
+                    read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "host={host:?} path={path}");
+                assert_eq!(body, json!({ "error": "forbidden host" }), "host={host:?}");
+                assert!(headers.get("access-control-allow-origin").is_none());
+                assert!(headers.get("access-control-allow-private-network").is_none());
+            }
+        }
+
+        // Missing Host header -> 403 forbidden host (even with valid Bearer).
+        let missing = Request::builder()
+            .uri("/profiles")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(missing).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden host" }));
+
+        // Duplicate Host headers -> 403 forbidden host.
+        let dup = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(HOST, "localhost:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(dup).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden host" }));
+
+        // Boundary runs outside unless_locked: bad Host gets 403, not 503 lock-state oracle.
+        assert!(crate::migrate::hold());
+        let while_locked = Request::builder()
+            .uri("/health")
+            .header(HOST, "anti.bot:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(while_locked).await.unwrap()).await;
+        crate::migrate::release();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden host" }));
+    }
+
+    #[tokio::test]
+    async fn boundary_accepts_valid_loopback_hosts() {
+        let _serial = crate::migrate::serial();
+        for host in [
+            "127.0.0.1:40325",
+            "localhost:40325",
+            "LOCALHOST:40325",
+            "[::1]:40325",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+        ] {
+            let req = Request::builder()
+                .uri("/health")
+                .header(HOST, host)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _, body) =
+                read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "valid host rejected: {host}");
+            assert_eq!(body, json!({ "ok": true }));
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_rejects_cross_origin_and_emits_no_cors_or_allow_headers() {
+        let _serial = crate::migrate::serial();
+        let bad_origins = [
+            "https://anti.bot",
+            "http://anti.bot",
+            "null",
+            "NULL",
+            "",
+            "http://localhost:3000",
+            "http://127.0.0.1:1420",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "https://127.0.0.1:40325",
+            "http://127.0.0.1:40325/path",
+            "http://127.0.0.1:40325/",
+            "http://127.0.0.1:40325?a=1",
+            "http://user:pass@127.0.0.1:40325",
+            "http://127.1:40325",
+            "http://127.0.0.1",
+        ];
+        for origin in bad_origins {
+            for (method, path) in [
+                ("GET", "/health"),
+                ("GET", "/fingerprints"),
+                ("OPTIONS", "/fingerprints"),
+                ("GET", "/"),
+            ] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(HOST, "127.0.0.1:40325")
+                    .header(ORIGIN, origin)
+                    .body(Body::empty())
+                    .unwrap();
+                let (status, headers, _, body) =
+                    read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path} origin={origin:?}"
+                );
+                assert_eq!(body, json!({ "error": "forbidden origin" }));
+                assert!(headers.get("access-control-allow-origin").is_none());
+                assert!(headers.get("access-control-allow-private-network").is_none());
+                assert!(headers.get("allow").is_none());
+            }
+        }
+
+        // Duplicate Origin headers -> 403 forbidden origin.
+        let dup = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(ORIGIN, "http://127.0.0.1:40325")
+            .header(ORIGIN, "http://localhost:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(dup).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden origin" }));
+
+        // Valid loopback origins (and absent Origin) pass with no CORS/PNA headers.
+        for origin in [
+            None,
+            Some("http://127.0.0.1:40325"),
+            Some("http://localhost:40325"),
+            Some("http://LOCALHOST:40325"),
+            Some("http://[::1]:40325"),
+        ] {
+            let mut builder = Request::builder()
+                .uri("/health")
+                .header(HOST, "127.0.0.1:40325");
+            if let Some(o) = origin {
+                builder = builder.header(ORIGIN, o);
+            }
+            let (status, headers, _, body) = read_json(
+                router_for_port(40325)
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "valid origin rejected: {origin:?}");
+            assert_eq!(body, json!({ "ok": true }));
+            assert!(headers.get("access-control-allow-origin").is_none());
+            assert!(headers.get("access-control-allow-private-network").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_enforces_sec_fetch_site() {
+        let _serial = crate::migrate::serial();
+        for site in ["cross-site", "CROSS-SITE", "same-site", "Same-Site", "", "unknown"] {
+            let req = Request::builder()
+                .uri("/health")
+                .header(HOST, "127.0.0.1:40325")
+                .header(&SEC_FETCH_SITE, site)
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, _, body) =
+                read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "sec-fetch-site={site:?}");
+            assert_eq!(body, json!({ "error": "forbidden origin" }));
+            assert!(headers.get("access-control-allow-origin").is_none());
+        }
+
+        // Duplicate Sec-Fetch-Site headers -> 403.
+        let dup = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(&SEC_FETCH_SITE, "same-origin")
+            .header(&SEC_FETCH_SITE, "none")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(dup).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden origin" }));
+
+        for site in [None, Some("same-origin"), Some("SAME-ORIGIN"), Some("none"), Some("None")] {
+            let mut builder = Request::builder()
+                .uri("/health")
+                .header(HOST, "127.0.0.1:40325");
+            if let Some(s) = site {
+                builder = builder.header(&SEC_FETCH_SITE, s);
+            }
+            let (status, _, _, body) = read_json(
+                router_for_port(40325)
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "allowed sec-fetch-site={site:?}");
+            assert_eq!(body, json!({ "ok": true }));
+        }
+    }
+
+    #[tokio::test]
+    async fn health_hides_identity_unauthenticated_and_shows_when_authed() {
+        let _serial = crate::migrate::serial();
+        set_secret("api-health-test");
+        let token = mint("api-health-test", 600).unwrap();
+
+        // Unauthenticated -> exact {"ok":true}, no branding or version leaked.
+        let req = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, raw, body) =
+            read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "ok": true }));
+        assert!(!raw.contains("name"), "unauthed /health leaked name: {raw}");
+        assert!(!raw.contains("version"), "unauthed /health leaked version: {raw}");
+        assert!(!raw.contains("shardx-launcher"), "unauthed /health leaked product name: {raw}");
+
+        // Invalid Bearer -> still 200 {"ok":true} so MCP can distinguish down vs bad token.
+        let bad_auth = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(AUTHORIZATION, "Bearer invalid-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, raw, body) =
+            read_json(router_for_port(40325).oneshot(bad_auth).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "ok": true }));
+        assert!(!raw.contains("shardx-launcher"));
+
+        // Valid Bearer -> includes name and version.
+        let authed_req = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(authed_req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "ok": true,
+                "name": "shardx-launcher",
+                "version": env!("CARGO_PKG_VERSION"),
             })
         );
     }

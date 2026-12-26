@@ -25,7 +25,11 @@ cd <downloaded>/mcp
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PATCHRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install
 ```
 
-### 2. Register with your MCP client (stdio)
+### 2. Enable the local API & register with your MCP client (stdio)
+
+The launcher's local HTTP API is **off by default**. Open
+**Settings → API & MCP** in ShardBrowser, turn on **Enable API server**
+(restart ShardBrowser to apply), and copy your Bearer token:
 
 ```json
 {
@@ -35,7 +39,7 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PATCHRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm instal
       "args": ["/ABSOLUTE/PATH/mcp/index.js"],
       "env": {
         "SHARDX_API": "http://127.0.0.1:40325",
-        "SHARDX_TOKEN": "<Bearer token from Settings → Automation API>"
+        "SHARDX_TOKEN": "<Bearer token from Settings → API & MCP>"
       }
     }
   }
@@ -59,8 +63,8 @@ MCP_HTTP_PORT=40326 MCP_HTTP_TOKEN=… SHARDX_API=http://127.0.0.1:40325 SHARDX_
 
 | Var              | Default                  | Notes                                                                 |
 | ---------------- | ------------------------ | --------------------------------------------------------------------- |
-| `SHARDX_API`     | `http://127.0.0.1:40325` | Launcher API base URL.                                                |
-| `SHARDX_TOKEN`   | —                        | Bearer token (Settings). Required.                                    |
+| `SHARDX_API`     | `http://127.0.0.1:40325` | Launcher API base URL (enable in Settings → API & MCP).               |
+| `SHARDX_TOKEN`   | —                        | Bearer token (Settings → API & MCP). Required.                        |
 | `MCP_HTTP_PORT`  | — (stdio)                | When set, serve HTTP at `127.0.0.1:<port>/mcp`.                       |
 | `MCP_HTTP_TOKEN` | `SHARDX_TOKEN`           | Bearer token required by HTTP mode; server refuses to start if unset. |
 
