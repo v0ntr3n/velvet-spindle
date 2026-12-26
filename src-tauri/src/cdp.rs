@@ -183,6 +183,151 @@ pub fn opened_after(tabs: &[Tab], seq: u64) -> Option<Tab> {
     tabs.iter().rev().find(|t| t.seq > seq && !t.active).cloned()
 }
 
+/// Top-frame navigation and load readiness observed purely from CDP `Page.*`
+/// events (zero `Runtime.evaluate`, zero `DOM.enable`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageLoadState {
+    pub top_frame_id: Option<String>,
+    pub loader_id: Option<String>,
+    pub url: String,
+    /// True while a top-frame navigation/load has started and not yet finished.
+    pub loading: bool,
+    /// True once `Page.domContentEventFired` or top-frame `DOMContentLoaded` fired.
+    pub dom_content_loaded: bool,
+    /// True once `Page.loadEventFired`, top-frame `Page.frameStoppedLoading`, or
+    /// top-frame `load` / `networkAlmostIdle` / `networkIdle` lifecycle fired.
+    pub load_fired: bool,
+    /// True once any top-frame loading/lifecycle/load event has arrived on this session.
+    pub saw_event: bool,
+    /// Monotonic counter bumped on each top-frame navigation or load transition.
+    pub seq: u64,
+}
+
+impl PageLoadState {
+    fn is_top_frame(&self, frame_id: Option<&str>) -> bool {
+        match (self.top_frame_id.as_deref(), frame_id) {
+            (Some(top), Some(id)) => top == id,
+            (None, _) => true,
+            (Some(_), None) => true,
+        }
+    }
+
+    pub(crate) fn apply_event(&mut self, method: &str, params: &Value) {
+        match method {
+            "Page.frameStartedLoading" => {
+                let fid = params.get("frameId").and_then(|v| v.as_str());
+                if !self.is_top_frame(fid) {
+                    return;
+                }
+                if self.top_frame_id.is_none() {
+                    self.top_frame_id = fid.map(str::to_string);
+                }
+                self.loading = true;
+                self.dom_content_loaded = false;
+                self.load_fired = false;
+                self.saw_event = true;
+                self.seq += 1;
+            }
+            "Page.frameNavigated" => {
+                let Some(frame) = params.get("frame") else { return };
+                if frame.get("parentId").is_some() {
+                    return;
+                }
+                if let Some(id) = frame.get("id").and_then(|v| v.as_str()) {
+                    self.top_frame_id = Some(id.to_string());
+                }
+                let new_loader = frame
+                    .get("loaderId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if new_loader.is_some() && new_loader != self.loader_id {
+                    self.loader_id = new_loader;
+                    self.loading = true;
+                    self.dom_content_loaded = false;
+                    self.load_fired = false;
+                }
+                if let Some(u) = frame.get("url").and_then(|v| v.as_str()) {
+                    self.url = u.to_string();
+                }
+                self.saw_event = true;
+                self.seq += 1;
+            }
+            "Page.domContentEventFired" => {
+                self.dom_content_loaded = true;
+                self.saw_event = true;
+                self.seq += 1;
+            }
+            "Page.loadEventFired" => {
+                self.dom_content_loaded = true;
+                self.load_fired = true;
+                self.loading = false;
+                self.saw_event = true;
+                self.seq += 1;
+            }
+            "Page.frameStoppedLoading" => {
+                let fid = params.get("frameId").and_then(|v| v.as_str());
+                if !self.is_top_frame(fid) {
+                    return;
+                }
+                self.loading = false;
+                self.load_fired = true;
+                self.saw_event = true;
+                self.seq += 1;
+            }
+            "Page.lifecycleEvent" => {
+                let fid = params.get("frameId").and_then(|v| v.as_str());
+                if !self.is_top_frame(fid) {
+                    return;
+                }
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let loader = params
+                    .get("loaderId")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match name {
+                    "init" => {
+                        if self.top_frame_id.is_none() {
+                            self.top_frame_id = fid.map(str::to_string);
+                        }
+                        if loader.is_some() && loader != self.loader_id {
+                            self.loader_id = loader;
+                            self.loading = true;
+                            self.dom_content_loaded = false;
+                            self.load_fired = false;
+                        } else if !self.load_fired {
+                            self.loading = true;
+                        }
+                        self.saw_event = true;
+                        self.seq += 1;
+                    }
+                    "DOMContentLoaded" => {
+                        if self.loader_id.is_none() && loader.is_some() {
+                            self.loader_id = loader;
+                        }
+                        self.dom_content_loaded = true;
+                        self.saw_event = true;
+                        self.seq += 1;
+                    }
+                    "load" | "networkAlmostIdle" | "networkIdle" => {
+                        if self.loader_id.is_none() && loader.is_some() {
+                            self.loader_id = loader;
+                        }
+                        self.dom_content_loaded = true;
+                        self.load_fired = true;
+                        self.loading = false;
+                        self.saw_event = true;
+                        self.seq += 1;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Session {
     out: mpsc::UnboundedSender<Message>,
     pending: Pending,
@@ -191,11 +336,16 @@ struct Session {
     page_session: Mutex<Option<String>>,
     /// The tab that session drives.
     page_target: Mutex<Option<String>>,
+    /// Top-frame load/lifecycle readiness for the active page session.
+    page_load: Mutex<PageLoadState>,
     tabs: Mutex<Tabs>,
     /// The live view's screencast settings while it runs, so it moves with the tab.
     screencast: Mutex<Option<Value>>,
     /// One tab change at a time.
     switching: tokio::sync::Mutex<()>,
+    /// One scoped DOM.enable..DOM.disable window at a time so concurrent callers
+    /// cannot disable InspectorDOMAgent out from under each other.
+    dom_lock: tokio::sync::Mutex<()>,
     /// Events the caller wanted, and tab changes.
     notify: Notify,
     /// Every event, by method name, for callers that need to wait for one.
@@ -275,6 +425,11 @@ impl Session {
 
     /// Moves the page session to `target`: attaches to it, carries the screencast over,
     /// then lets go of the tab before, which keeps its page as it was.
+    ///
+    /// Deliberately does NOT enable `DOM` persistently: leaving `InspectorDOMAgent`
+    /// active causes a 2.5x–5x `domTiming` slowdown caught by anti-bot detectors
+    /// (e.g. `anti.bot` `st-aut = 90`). DOM queries enable and disable `DOM`
+    /// transiently via [`with_dom`].
     async fn bind(&self, target: &str) -> Result<()> {
         let attached = self
             .call("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None)
@@ -284,11 +439,43 @@ impl Session {
             .and_then(|s| s.as_str())
             .ok_or_else(|| anyhow!("no sessionId from attachToTarget"))?
             .to_string();
-        self.call("Page.enable", json!({}), Some(&sid)).await?;
-        self.call("DOM.enable", json!({}), Some(&sid)).await?;
 
+        // Reset tracked load state before enabling Page events for the new session.
+        if let Ok(mut pl) = self.page_load.lock() {
+            *pl = PageLoadState::default();
+        }
         let old = self.page_session.lock().map_err(|_| anyhow!("cdp lock poisoned"))?.replace(sid.clone());
         *self.page_target.lock().map_err(|_| anyhow!("cdp lock poisoned"))? = Some(target.to_string());
+
+        let enable_res = self.call("Page.enable", json!({}), Some(&sid)).await;
+        if let Err(err) = enable_res {
+            if let Ok(mut ps) = self.page_session.lock() {
+                *ps = old;
+            }
+            return Err(err);
+        }
+        let _ = self
+            .call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), Some(&sid))
+            .await;
+        if let Ok(tree) = self.call("Page.getFrameTree", json!({}), Some(&sid)).await {
+            if let Some(frame) = tree.pointer("/frameTree/frame") {
+                if let Ok(mut pl) = self.page_load.lock() {
+                    if !pl.saw_event {
+                        pl.top_frame_id = frame.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                        pl.loader_id = frame
+                            .get("loaderId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        pl.url = frame
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                    }
+                }
+            }
+        }
         if let Ok(mut t) = self.tabs.lock() {
             t.touch(target);
         }
@@ -305,6 +492,23 @@ impl Session {
         }
         self.tabs_changed("Shardx.tabActivated", json!({ "targetId": target }));
         Ok(())
+    }
+
+    async fn with_dom<T, F, Fut>(self: &Arc<Self>, f: F) -> Result<T>
+    where
+        F: FnOnce(DomScope) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let _dom_turn = self.dom_lock.lock().await;
+        let page_sid = match self.page() {
+            Some(p) => p,
+            None => self.recover().await?,
+        };
+        let guard = DomGuard::enter(self.clone(), page_sid.clone()).await?;
+        let scope = DomScope { session: self.clone(), page_sid };
+        let result = f(scope).await;
+        guard.disable().await;
+        result
     }
 
     /// The current tab went away on its own (a popup that closed itself): carry on in the one before it.
@@ -371,9 +575,11 @@ where
         next_id: AtomicU64::new(1),
         page_session: Mutex::new(None),
         page_target: Mutex::new(None),
+        page_load: Mutex::new(PageLoadState::default()),
         tabs: Mutex::new(Tabs::default()),
         screencast: Mutex::new(None),
         switching: tokio::sync::Mutex::new(()),
+        dom_lock: tokio::sync::Mutex::new(()),
         notify: notify.clone(),
         events,
         by_run: AtomicBool::new(false),
@@ -426,6 +632,13 @@ where
                 // A page event from a tab that is no longer the current one is not the operator's.
                 let from = v.get("sessionId").and_then(|s| s.as_str());
                 let current = from.is_none() || from.map(str::to_string) == session.page();
+
+                if current && method.starts_with("Page.") {
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    if let Ok(mut pl) = session.page_load.lock() {
+                        pl.apply_event(method, params);
+                    }
+                }
 
                 match Some(method) {
                     Some("Page.screencastFrame") => {
@@ -859,90 +1072,162 @@ fn shadow_prefix(root: &Value, target: i64) -> String {
     }
 }
 
+/// Latest top-frame load/lifecycle state observed from CDP `Page.*` events.
+pub fn page_load_state(profile_id: &str) -> Option<PageLoadState> {
+    let s = get(profile_id)?;
+    s.page_load.lock().ok().map(|pl| pl.clone())
+}
+
+/// Ensures `DOM.disable` is always issued when a scoped DOM operation ends,
+/// whether it returns `Ok`, returns `Err`, or is cancelled mid-flight.
+struct DomGuard {
+    session: Arc<Session>,
+    page_sid: String,
+    disabled: bool,
+}
+
+impl DomGuard {
+    async fn enter(session: Arc<Session>, page_sid: String) -> Result<Self> {
+        session.call("DOM.enable", json!({}), Some(&page_sid)).await?;
+        Ok(Self { session, page_sid, disabled: false })
+    }
+
+    async fn disable(mut self) {
+        self.disabled = true;
+        let _ = self.session.call("DOM.disable", json!({}), Some(&self.page_sid)).await;
+    }
+}
+
+impl Drop for DomGuard {
+    fn drop(&mut self) {
+        if !self.disabled {
+            self.disabled = true;
+            let msg = json!({
+                "id": 0,
+                "method": "DOM.disable",
+                "params": {},
+                "sessionId": self.page_sid,
+            });
+            let _ = self.session.out.send(Message::Text(msg.to_string()));
+        }
+    }
+}
+
+/// Scoped DOM handle active only inside [`with_dom`].
+///
+/// Any `nodeId` returned from `DOM.*` calls is only valid within this scope,
+/// because `DOM.disable` immediately discards Blink's frontend node map.
+pub struct DomScope {
+    session: Arc<Session>,
+    page_sid: String,
+}
+
+impl DomScope {
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.session.call(method, params, Some(&self.page_sid)).await
+    }
+
+    pub async fn query_piercing(&self, selector: &str) -> Result<Vec<i64>> {
+        let doc = self.call("DOM.getDocument", json!({ "depth": 0 })).await?;
+        let root = doc
+            .get("root")
+            .and_then(|r| r.get("nodeId"))
+            .and_then(|v| v.as_i64())
+            .context("no document root")?;
+        self.query_piercing_in(root, selector).await
+    }
+
+    pub async fn query_piercing_in(&self, root_id: i64, selector: &str) -> Result<Vec<i64>> {
+        let mut scope = vec![root_id];
+
+        let hops: Vec<&str> = selector.split(">>>").map(|h| h.trim()).collect();
+        for (i, hop) in hops.iter().enumerate() {
+            if hop.is_empty() {
+                continue;
+            }
+            let mut next = Vec::new();
+            for node in &scope {
+                let found = self
+                    .call(
+                        "DOM.querySelectorAll",
+                        json!({ "nodeId": node, "selector": hop }),
+                    )
+                    .await;
+                let Ok(found) = found else { continue };
+                if let Some(ids) = found.get("nodeIds").and_then(|v| v.as_array()) {
+                    next.extend(ids.iter().filter_map(|v| v.as_i64()));
+                }
+            }
+            // Between hops, step through each match's shadow root.
+            if i + 1 < hops.len() {
+                let mut hosts = Vec::new();
+                for node in &next {
+                    let described = self
+                        .call("DOM.describeNode", json!({ "nodeId": node }))
+                        .await;
+                    let Ok(described) = described else { continue };
+                    if let Some(roots) = described
+                        .get("node")
+                        .and_then(|n| n.get("shadowRoots"))
+                        .and_then(|r| r.as_array())
+                    {
+                        hosts.extend(roots.iter().filter_map(|r| r.get("nodeId")?.as_i64()));
+                    }
+                }
+                next = hosts;
+            }
+            scope = next;
+            if scope.is_empty() {
+                break;
+            }
+        }
+        Ok(scope)
+    }
+}
+
+/// Runs a DOM operation inside a transient `DOM.enable` -> `f` -> `DOM.disable`
+/// scope, guaranteeing `DOM.disable` runs even on error or cancellation.
+pub async fn with_dom<T, F, Fut>(profile_id: &str, f: F) -> Result<T>
+where
+    F: FnOnce(DomScope) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    s.with_dom(f).await
+}
+
 /// Runs a selector that may cross shadow boundaries, one hop at a time:
 /// `host > path >>> inner > path`. Each hop is an ordinary querySelectorAll
 /// under the previous hop's node, which is the only way across — CSS itself
 /// cannot express it.
 pub async fn query_piercing(profile_id: &str, selector: &str) -> Result<Vec<i64>> {
-    let doc = page_call(profile_id, "DOM.getDocument", json!({ "depth": 0 })).await?;
-    let root = doc
-        .get("root")
-        .and_then(|r| r.get("nodeId"))
-        .and_then(|v| v.as_i64())
-        .context("no document root")?;
-    query_piercing_in(profile_id, root, selector).await
+    let sel = selector.to_string();
+    with_dom(profile_id, move |dom| async move { dom.query_piercing(&sel).await }).await
 }
 
-/// The same, but searching under a root the caller already has.
-///
-/// This distinction is load-bearing. DOM.getDocument REASSIGNS node ids: any id
-/// obtained before it is meaningless afterwards. A caller comparing the result
-/// against a node it found earlier must therefore search in that same id space,
-/// or every match comes back as "unique, but a different node" — which is
-/// exactly what happened when this fetched its own root.
-pub async fn query_piercing_in(
-    profile_id: &str,
-    root_id: i64,
-    selector: &str,
-) -> Result<Vec<i64>> {
-    let mut scope = vec![root_id];
-
-    let hops: Vec<&str> = selector.split(">>>").map(|h| h.trim()).collect();
-    for (i, hop) in hops.iter().enumerate() {
-        if hop.is_empty() {
-            continue;
-        }
-        let mut next = Vec::new();
-        for node in &scope {
-            let found = page_call(
-                profile_id,
-                "DOM.querySelectorAll",
-                json!({ "nodeId": node, "selector": hop }),
-            )
-            .await;
-            let Ok(found) = found else { continue };
-            if let Some(ids) = found.get("nodeIds").and_then(|v| v.as_array()) {
-                next.extend(ids.iter().filter_map(|v| v.as_i64()));
-            }
-        }
-        // Between hops, step through each match's shadow root.
-        if i + 1 < hops.len() {
-            let mut hosts = Vec::new();
-            for node in &next {
-                let described =
-                    page_call(profile_id, "DOM.describeNode", json!({ "nodeId": node })).await;
-                let Ok(described) = described else { continue };
-                if let Some(roots) = described
-                    .get("node")
-                    .and_then(|n| n.get("shadowRoots"))
-                    .and_then(|r| r.as_array())
-                {
-                    hosts.extend(roots.iter().filter_map(|r| r.get("nodeId")?.as_i64()));
-                }
-            }
-            next = hosts;
-        }
-        scope = next;
-        if scope.is_empty() {
-            break;
-        }
-    }
-    Ok(scope)
-}
-
-/// Identifies the element under a viewport point WITHOUT running any script in/// Identifies the element under a viewport point WITHOUT running any script in
+/// Identifies the element under a viewport point WITHOUT running any script in
 /// the page: the DOM domain answers all of this, and nothing here ever enters
 /// a JavaScript execution context. `DOM.resolveNode` would — it mints a
 /// Runtime.RemoteObject — so it is deliberately not used.
+///
+/// Scoped inside [`with_dom`] so `InspectorDOMAgent` is disabled immediately
+/// after the lookup finishes (or errors).
 pub async fn pick_element(profile_id: &str, x: f64, y: f64) -> Result<Picked> {
+    with_dom(profile_id, move |dom| async move {
+        pick_element_in(&dom, x, y).await
+    })
+    .await
+}
+
+async fn pick_element_in(dom: &DomScope, x: f64, y: f64) -> Result<Picked> {
     // Deep, because the structural fallback needs the tree and the hit-test
     // only reports a nodeId once the document has been requested.
-    let root = page_call(
-        profile_id,
-        "DOM.getDocument",
-        json!({ "depth": -1, "pierce": true }),
-    )
-    .await?;
+    let root = dom
+        .call(
+            "DOM.getDocument",
+            json!({ "depth": -1, "pierce": true }),
+        )
+        .await?;
     let root_node = root.get("root").cloned().unwrap_or(Value::Null);
     let root_id = root_node
         .get("nodeId")
@@ -957,7 +1242,7 @@ pub async fn pick_element(profile_id: &str, x: f64, y: f64) -> Result<Picked> {
     // viewport point therefore probes `y - scrollY`: correct only at the very
     // top of a page, and above the viewport entirely once the operator has
     // scrolled a screenful — which is when they actually click anything.
-    let metrics = page_call(profile_id, "Page.getLayoutMetrics", json!({})).await?;
+    let metrics = dom.call("Page.getLayoutMetrics", json!({})).await?;
     let scroll = metrics
         .get("cssLayoutViewport")
         .cloned()
@@ -965,27 +1250,27 @@ pub async fn pick_element(profile_id: &str, x: f64, y: f64) -> Result<Picked> {
     let scroll_x = scroll.get("pageX").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let scroll_y = scroll.get("pageY").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-    let hit = page_call(
-        profile_id,
-        "DOM.getNodeForLocation",
-        json!({
-            "x": (x + scroll_x) as i64,
-            "y": (y + scroll_y) as i64,
-            "includeUserAgentShadowDOM": false,
-        }),
-    )
-    .await?;
+    let hit = dom
+        .call(
+            "DOM.getNodeForLocation",
+            json!({
+                "x": (x + scroll_x) as i64,
+                "y": (y + scroll_y) as i64,
+                "includeUserAgentShadowDOM": false,
+            }),
+        )
+        .await?;
     let backend_id = hit
         .get("backendNodeId")
         .and_then(|v| v.as_i64())
         .context("nothing under that point")?;
 
-    let described = page_call(
-        profile_id,
-        "DOM.describeNode",
-        json!({ "backendNodeId": backend_id, "depth": 1 }),
-    )
-    .await?;
+    let described = dom
+        .call(
+            "DOM.describeNode",
+            json!({ "backendNodeId": backend_id, "depth": 1 }),
+        )
+        .await?;
     let node = described.get("node").cloned().unwrap_or(Value::Null);
     let node_id = hit.get("nodeId").and_then(|v| v.as_i64());
 
@@ -1059,7 +1344,7 @@ pub async fn pick_element(profile_id: &str, x: f64, y: f64) -> Result<Picked> {
         );
     }
     for cand in candidates {
-        let ids = match query_piercing_in(profile_id, root_id, &cand).await {
+        let ids = match dom.query_piercing_in(root_id, &cand).await {
             Ok(v) => v,
             Err(e) => {
                 tried.push(format!("{cand} — rejected by the page ({e})"));
@@ -1114,14 +1399,34 @@ pub struct EventWait {
     rx: broadcast::Receiver<String>,
     /// The tab's session at the time; another tab's events do not count.
     page: Option<String>,
+    /// Snapshot of the session so top-frame filtering stays accurate.
+    session: Arc<Session>,
 }
 
 pub fn watch(profile_id: &str) -> Option<EventWait> {
     let s = get(profile_id)?;
-    Some(EventWait { rx: s.events.subscribe(), page: s.page() })
+    Some(EventWait { rx: s.events.subscribe(), page: s.page(), session: s })
 }
 
 impl EventWait {
+    fn is_other_tab(&self, v: &Value) -> bool {
+        let from = v.get("sessionId").and_then(|x| x.as_str());
+        matches!((from, self.page.as_deref()), (Some(a), Some(b)) if a != b)
+    }
+
+    fn is_top_frame(&self, frame_id: Option<&str>) -> bool {
+        let top = self
+            .session
+            .page_load
+            .lock()
+            .ok()
+            .and_then(|pl| pl.top_frame_id.clone());
+        match (top.as_deref(), frame_id) {
+            (Some(t), Some(id)) => t == id,
+            _ => true,
+        }
+    }
+
     pub async fn until(mut self, method: &str, timeout: std::time::Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -1133,9 +1438,7 @@ impl EventWait {
                 Ok(Ok(raw)) => {
                     let v = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
                     let m = v.get("method").and_then(|x| x.as_str());
-                    let from = v.get("sessionId").and_then(|x| x.as_str());
-                    let other_tab = matches!((from, self.page.as_deref()), (Some(a), Some(b)) if a != b);
-                    if m == Some(method) && !other_tab {
+                    if m == Some(method) && !self.is_other_tab(&v) {
                         return true;
                     }
                     continue;
@@ -1147,10 +1450,106 @@ impl EventWait {
             }
         }
     }
+
+    /// Waits for a top-frame load completion signal from the `Page` domain:
+    /// `Page.loadEventFired`, top-frame `Page.frameStoppedLoading`, or
+    /// top-frame `Page.lifecycleEvent` (`load` / `networkAlmostIdle` / `networkIdle`).
+    pub async fn until_load(mut self, timeout: std::time::Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(left, self.rx.recv()).await {
+                Ok(Ok(raw)) => {
+                    let v = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+                    if self.is_other_tab(&v) {
+                        continue;
+                    }
+                    if self.is_load_event(&v) {
+                        return true;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => return false,
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for the next top-frame `Page` lifecycle/load/nav event.
+    /// Keeps the subscription open so callers can wait across multiple transitions.
+    pub async fn next_page_event(&mut self, timeout: std::time::Duration) -> Option<&'static str> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(left, self.rx.recv()).await {
+                Ok(Ok(raw)) => {
+                    let v = serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+                    if self.is_other_tab(&v) {
+                        continue;
+                    }
+                    if self.is_load_event(&v) {
+                        return Some("load");
+                    }
+                    let m = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    match m {
+                        "Page.domContentEventFired" => return Some("domcontentloaded"),
+                        "Page.lifecycleEvent" => {
+                            let fid = params.get("frameId").and_then(|x| x.as_str());
+                            if !self.is_top_frame(fid) {
+                                continue;
+                            }
+                            match params.get("name").and_then(|x| x.as_str()) {
+                                Some("DOMContentLoaded") => return Some("domcontentloaded"),
+                                Some("init") => return Some("loading"),
+                                _ => {}
+                            }
+                        }
+                        "Page.frameStartedLoading" => {
+                            let fid = params.get("frameId").and_then(|x| x.as_str());
+                            if self.is_top_frame(fid) {
+                                return Some("loading");
+                            }
+                        }
+                        "Page.frameNavigated" => {
+                            if params.pointer("/frame/parentId").is_none() {
+                                return Some("navigated");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Err(_)) | Err(_) => return None,
+            }
+        }
+    }
+
+    fn is_load_event(&self, v: &Value) -> bool {
+        let m = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+        let params = v.get("params").unwrap_or(&Value::Null);
+        match m {
+            "Page.loadEventFired" => true,
+            "Page.frameStoppedLoading" => {
+                let fid = params.get("frameId").and_then(|x| x.as_str());
+                self.is_top_frame(fid)
+            }
+            "Page.lifecycleEvent" => {
+                let fid = params.get("frameId").and_then(|x| x.as_str());
+                let name = params.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                self.is_top_frame(fid)
+                    && matches!(name, "load" | "networkAlmostIdle" | "networkIdle")
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn info(id: &str, url: &str, title: &str) -> Value {
@@ -1247,5 +1646,220 @@ mod tests {
         // A known tab that only changed its address is not a new one.
         t.upsert(&info("b", "https://mail.example/2", ""), false);
         assert_eq!(opened_after(&t.view(Some("a")), t.last_seq), None);
+    }
+
+    fn mock_session<F>(
+        responder: F,
+    ) -> (Arc<Session>, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (events, _) = broadcast::channel::<String>(64);
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let session = Arc::new(Session {
+            out: out_tx,
+            pending: pending.clone(),
+            next_id: AtomicU64::new(1),
+            page_session: Mutex::new(Some("sid-1".into())),
+            page_target: Mutex::new(Some("target-1".into())),
+            page_load: Mutex::new(PageLoadState::default()),
+            tabs: Mutex::new(Tabs::default()),
+            screencast: Mutex::new(None),
+            switching: tokio::sync::Mutex::new(()),
+            dom_lock: tokio::sync::Mutex::new(()),
+            notify: Arc::new(|_, _| {}),
+            events,
+            by_run: AtomicBool::new(false),
+        });
+
+        let calls_bg = calls.clone();
+        tokio::spawn(async move {
+            while let Some(Message::Text(text)) = out_rx.recv().await {
+                let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                let params = v.get("params").cloned().unwrap_or(Value::Null);
+                calls_bg.lock().unwrap().push(method.clone());
+                let id = v.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                if id != 0 {
+                    let reply = responder(&method, &params);
+                    if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                        let _ = tx.send(reply);
+                    }
+                }
+            }
+        });
+
+        (session, calls)
+    }
+
+    pub(crate) fn install_mock_session<F>(
+        profile_id: &str,
+        responder: F,
+    ) -> Arc<Mutex<Vec<String>>>
+    where
+        F: Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        let (session, calls) = mock_session(responder);
+        sessions()
+            .lock()
+            .unwrap()
+            .insert(profile_id.to_string(), session);
+        calls
+    }
+
+    pub(crate) fn remove_mock_session(profile_id: &str) {
+        sessions().lock().unwrap().remove(profile_id);
+    }
+
+    pub(crate) fn push_mock_page_event(profile_id: &str, method: &str, params: Value) {
+        let Some(session) = get(profile_id) else { return };
+        if let Ok(mut pl) = session.page_load.lock() {
+            pl.apply_event(method, &params);
+        }
+        let msg = json!({
+            "method": method,
+            "params": params,
+            "sessionId": "sid-1",
+        });
+        let _ = session.events.send(msg.to_string());
+    }
+
+    #[tokio::test]
+    async fn bind_does_not_enable_dom_persistently() {
+        let (session, calls) = mock_session(|method, _| match method {
+            "Target.attachToTarget" => Ok(json!({ "sessionId": "sid-new" })),
+            "Page.getFrameTree" => Ok(json!({
+                "frameTree": { "frame": { "id": "F1", "loaderId": "L1", "url": "https://example.com/" } }
+            })),
+            _ => Ok(json!({})),
+        });
+        *session.page_session.lock().unwrap() = None;
+        *session.page_target.lock().unwrap() = None;
+
+        session.bind("target-1").await.expect("bind succeeds");
+        let sent = calls.lock().unwrap().clone();
+        assert!(sent.iter().any(|m| m == "Page.enable"), "Page.enable expected: {sent:?}");
+        assert!(
+            sent.iter().any(|m| m == "Page.setLifecycleEventsEnabled"),
+            "Page.setLifecycleEventsEnabled expected: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|m| m == "DOM.enable"),
+            "bind must NEVER leave DOM.enable active: {sent:?}"
+        );
+        let pl = session.page_load.lock().unwrap().clone();
+        assert_eq!(pl.top_frame_id.as_deref(), Some("F1"));
+        assert_eq!(pl.loader_id.as_deref(), Some("L1"));
+        assert_eq!(pl.url, "https://example.com/");
+    }
+
+    #[tokio::test]
+    async fn with_dom_scopes_enable_and_always_disables_on_success_and_error() {
+        let (session, calls) = mock_session(|method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelectorAll" => Ok(json!({ "nodeIds": [42] })),
+            _ => Err(format!("unexpected {method}")),
+        });
+
+        // Success path
+        let ids = session
+            .with_dom(|dom| async move { dom.query_piercing("#btn").await })
+            .await
+            .expect("query succeeds");
+        assert_eq!(ids, vec![42]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["DOM.enable", "DOM.getDocument", "DOM.querySelectorAll", "DOM.disable"]
+        );
+
+        // Error path: DOM.disable still runs unconditionally
+        calls.lock().unwrap().clear();
+        let err = session
+            .with_dom(|dom| async move {
+                let _ = dom.call("DOM.getDocument", json!({ "depth": 0 })).await?;
+                Err::<(), _>(anyhow!("simulated failure"))
+            })
+            .await;
+        assert!(err.is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["DOM.enable", "DOM.getDocument", "DOM.disable"]
+        );
+
+        // Cancellation path: dropping a pending with_dom future sends DOM.disable via Drop.
+        calls.lock().unwrap().clear();
+        let fut = session.with_dom(|_dom| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok::<(), anyhow::Error>(())
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(25), fut).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(*calls.lock().unwrap(), vec!["DOM.enable", "DOM.disable"]);
+    }
+
+    #[tokio::test]
+    async fn pick_element_always_disables_dom_even_when_hit_test_fails() {
+        let (session, calls) = mock_session(|method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({
+                "root": { "nodeId": 1, "children": [] }
+            })),
+            "Page.getLayoutMetrics" => Ok(json!({
+                "cssLayoutViewport": { "pageX": 0.0, "pageY": 0.0 }
+            })),
+            "DOM.getNodeForLocation" => Err("no node at point".into()),
+            _ => Ok(json!({})),
+        });
+
+        let pid = format!("pick-test-{}", uuid::Uuid::new_v4().simple());
+        sessions().lock().unwrap().insert(pid.clone(), session);
+        let res = pick_element(&pid, 10.0, 20.0).await;
+        sessions().lock().unwrap().remove(&pid);
+
+        assert!(res.is_err());
+        let sent = calls.lock().unwrap().clone();
+        assert_eq!(sent.first().map(String::as_str), Some("DOM.enable"));
+        assert_eq!(sent.last().map(String::as_str), Some("DOM.disable"));
+    }
+
+    #[test]
+    fn page_load_state_tracks_top_frame_lifecycle_and_ignores_subframes() {
+        let mut st = PageLoadState::default();
+        st.apply_event(
+            "Page.frameNavigated",
+            &json!({ "frame": { "id": "top", "loaderId": "L1", "url": "https://a.example/" } }),
+        );
+        assert!(st.loading && !st.dom_content_loaded && !st.load_fired);
+
+        // Subframe events do not prematurely mark top frame complete.
+        st.apply_event("Page.frameStoppedLoading", &json!({ "frameId": "subframe" }));
+        st.apply_event(
+            "Page.lifecycleEvent",
+            &json!({ "frameId": "subframe", "loaderId": "Lsub", "name": "load" }),
+        );
+        assert!(st.loading && !st.load_fired);
+
+        st.apply_event("Page.domContentEventFired", &json!({ "timestamp": 1.0 }));
+        assert!(st.dom_content_loaded && !st.load_fired);
+
+        st.apply_event(
+            "Page.lifecycleEvent",
+            &json!({ "frameId": "top", "loaderId": "L1", "name": "load" }),
+        );
+        assert!(!st.loading && st.load_fired && st.dom_content_loaded);
+
+        // New navigation resets load_fired.
+        st.apply_event(
+            "Page.frameNavigated",
+            &json!({ "frame": { "id": "top", "loaderId": "L2", "url": "https://b.example/" } }),
+        );
+        assert!(st.loading && !st.load_fired && st.url == "https://b.example/");
+
+        st.apply_event("Page.loadEventFired", &json!({ "timestamp": 2.0 }));
+        assert!(!st.loading && st.load_fired);
     }
 }
