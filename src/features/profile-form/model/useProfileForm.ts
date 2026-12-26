@@ -7,7 +7,7 @@ import { explainError } from "../../../shared/lib/errors";
 import { HOST_OS } from "../../../shared/lib/utils";
 import { hostScreen, type HostScreen } from "../../../shared/lib/hostScreen";
 import { AUTO_LANG, AUTO_TZ, matchesOs } from "../../../shared/constants";
-import { useGpuCompat, verdictsLoaded } from "../../../shared/model/gpuCompat";
+import { selectCompatTier, useGpuCompat, verdictsLoaded } from "../../../shared/model/gpuCompat";
 import { inFolder, teamRefusal } from "../../../entities/space";
 import {
   cookiesImport, editsSettled, forgetForm, isProtected, passwordProblem, profileProtect, profileRefusal, enrichPicksForPreset, fromStored, resolveId,
@@ -157,13 +157,12 @@ function nextName(): string {
   return t("useProfile.instantName", { n });
 }
 
-/** A new profile's fingerprint: one of `os` (this machine's) that its GPU can back, at random. */
+/** A new profile's fingerprint: one of `os` (this machine's) chosen via 4-tier GPU compat ranking, at random. */
 function pickFingerprint(fingerprints: FingerprintEntry[], os: string = HOST_OS): FingerprintEntry | undefined {
   const compat = useGpuCompat.getState().byId;
   const hostOs = fingerprints.filter((f) => matchesOs(f.platform, os));
   const base = hostOs.length > 0 ? hostOs : fingerprints;
-  const fitting = base.filter((f) => compat[f.id]?.compatible !== false);
-  const pool = fitting.length > 0 ? fitting : base;
+  const pool = selectCompatTier(base, compat);
   return pool[Math.floor(Math.random() * pool.length)];
 }
 

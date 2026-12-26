@@ -6,7 +6,7 @@ test("use_host preserves Windows taskbar inset and syncs DPR to host scale", () 
   const cfg = {
     navigator: { platform: "Windows", user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
     screen: { width: 2048, height: 1280, avail_width: 2048, avail_height: 1232, device_pixel_ratio: 1.25 },
-    window: { outer_width: 2048, outer_height: 1231, inner_width: 2048, inner_height: 1144 },
+    window: { outer_width: 2048, outer_height: 1230, inner_width: 2048, inner_height: 1143 },
   };
   applyScreenStrategyWithHost(cfg, "use_host", [1920, 1080], 1);
   assert.equal(cfg.screen.width, 1920);
@@ -14,7 +14,7 @@ test("use_host preserves Windows taskbar inset and syncs DPR to host scale", () 
   assert.equal(cfg.screen.avail_width, 1920);
   assert.equal(cfg.screen.avail_height, 1032);
   assert.equal(cfg.screen.device_pixel_ratio, 1);
-  assert.equal(cfg.window.outer_height, 1031);
+  assert.equal(cfg.window.outer_height, 1030);
 });
 
 test("use_host defaults Windows taskbar inset to 40 when profile omits avail_height", () => {
@@ -56,7 +56,7 @@ test("profile mode keeps screen and DPR untouched", () => {
   const cfg = {
     navigator: { platform: "Windows", user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
     screen: { width: 2048, height: 1280, avail_width: 2048, avail_height: 1232, device_pixel_ratio: 1.25 },
-    window: { outer_width: 2048, outer_height: 1231, inner_width: 2048, inner_height: 1144 },
+    window: { outer_width: 2048, outer_height: 1230, inner_width: 2048, inner_height: 1143 },
   };
   const before = structuredClone(cfg);
   applyScreenStrategyWithHost(cfg, "profile", [1920, 1080], 1);

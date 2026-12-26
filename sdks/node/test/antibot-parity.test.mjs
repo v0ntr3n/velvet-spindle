@@ -57,15 +57,15 @@ test("fillWindowFromScreen derives fitted landscape window and realScreenWindowS
   assert.deepEqual(cfg.window, {
     keep_focus: true,
     outer_width: 1920,
-    outer_height: 1079,
+    outer_height: 1078,
     inner_width: 1920,
-    inner_height: 992,
+    inner_height: 991,
   });
   assert.equal(fillWindowFromScreen(cfg), false, "already populated window stays");
-  assert.deepEqual(realScreenWindowSize(cfg), [1920, 1079]);
+  assert.deepEqual(realScreenWindowSize(cfg), [1920, 1078]);
 
   // Fallback to screen when window is absent.
-  assert.deepEqual(realScreenWindowSize({ screen: { width: 1920, height: 1080, avail_width: 1920, avail_height: 1040 } }), [1920, 1039]);
+  assert.deepEqual(realScreenWindowSize({ screen: { width: 1920, height: 1080, avail_width: 1920, avail_height: 1040 } }), [1920, 1038]);
 
   // applyScreenStrategyWithHost reports whether a real host screen was applied.
   assert.equal(applyScreenStrategyWithHost(structuredClone(cfg), "use_host", [1920, 1080], 1), true);
@@ -97,7 +97,9 @@ test("buildLaunchArgs pairs --shardx-real-screen with --window-size, adds --ozon
   assert.ok(args.includes("--ozone-platform=x11"));
   assert.ok(args.includes("--hide-crash-restore-bubble"));
   assert.ok(!args.includes("--restore-last-session"));
+  assert.ok(!args.includes("--disable-features=WebGPUService"));
   assert.ok(!args.includes("--disable-features=WebGPU"));
+  assert.ok(args.includes("--shardx-camera"));
 
   // Caller extraArgs override avoids duplicate --window-size / --ozone-platform.
   const customArgs = buildLaunchArgs({
@@ -128,7 +130,7 @@ test("buildLaunchArgs pairs --shardx-real-screen with --window-size, adds --ozon
   assert.ok(!noHostArgs.some((a) => a.startsWith("--window-size")));
   assert.ok(!noHostArgs.includes("--ozone-platform=x11"));
 
-  // useRealGpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPU.
+  // useRealGpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPUService.
   win.useRealGpu();
   assert.equal(win.usesRealGpu, true);
   assert.equal("webgl" in win.config, false);
@@ -143,9 +145,10 @@ test("buildLaunchArgs pairs --shardx-real-screen with --window-size, adds --ozon
     useRealGpu: true,
     webrtcMode: "auto",
   });
+  assert.ok(!realGpuArgs.includes("--disable-features=WebGPUService"));
   assert.ok(!realGpuArgs.includes("--disable-features=WebGPU"));
 
-  // Without realGpu, a Windows profile lacking webgpu still gets --disable-features=WebGPU.
+  // Without realGpu, a Windows profile lacking webgpu gets --disable-features=WebGPUService.
   const noGpuWin = new Profile({
     navigator: { platform: "Windows", user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
   }, "p2");
@@ -158,7 +161,8 @@ test("buildLaunchArgs pairs --shardx-real-screen with --window-size, adds --ozon
     useRealGpu: false,
     webrtcMode: "auto",
   });
-  assert.ok(disabledWgpuArgs.includes("--disable-features=WebGPU"));
+  assert.ok(disabledWgpuArgs.includes("--disable-features=WebGPUService"));
+  assert.ok(!disabledWgpuArgs.includes("--disable-features=WebGPU"));
   assert.ok(!disabledWgpuArgs.includes("--remote-debugging-port=0"));
   assert.ok(!disabledWgpuArgs.includes("--shardx-automation"));
 
@@ -166,14 +170,31 @@ test("buildLaunchArgs pairs --shardx-real-screen with --window-size, adds --ozon
     profile: noGpuWin,
     fpFile: "/tmp/fp.json",
     udd: "/tmp/udd",
-    opts: { cdp: true },
+    opts: { cdp: true, camera: false },
     useRealScreen: false,
     useRealGpu: false,
     webrtcMode: "auto",
   });
   assert.ok(cdpArgs.includes("--remote-debugging-port=0"));
+  assert.ok(!cdpArgs.includes("--remote-allow-origins=*"));
   assert.ok(cdpArgs.includes("--shardx-automation"));
+  assert.ok(!cdpArgs.includes("--shardx-camera"));
   assert.ok(!cdpArgs.includes("--hide-crash-restore-bubble"));
+
+  // Operator extraArgs `--disable-features=...` merges WebGPUService instead of clobbering it.
+  const mergedArgs = buildLaunchArgs({
+    profile: noGpuWin,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { extraArgs: ["--disable-features=TranslateUI"] },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+  });
+  assert.deepEqual(
+    mergedArgs.filter((a) => a.startsWith("--disable-features=")),
+    ["--disable-features=TranslateUI,WebGPUService"],
+  );
 });
 
 test("adoptLibraryFields forces webauthn.uvpa = false on desktop Linux only", () => {

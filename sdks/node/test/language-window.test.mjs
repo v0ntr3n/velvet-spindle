@@ -42,7 +42,7 @@ const screen = () => ({ width: 1920, height: 1080, avail_width: 1920, avail_heig
 test("a window bigger than its screen is fitted, in the profile mode too", () => {
   const cfg = { screen: screen(), window: { outer_width: 2560, outer_height: 1391, inner_width: 2560, inner_height: 1304, keep_focus: true } };
   applyScreenStrategy(cfg, "profile");
-  assert.deepEqual(cfg.window, { outer_width: 1920, outer_height: 1031, inner_width: 1920, inner_height: 944, keep_focus: true });
+  assert.deepEqual(cfg.window, { outer_width: 1920, outer_height: 1030, inner_width: 1920, inner_height: 943, keep_focus: true });
   assert.equal(fitWindowToScreen(cfg), false, "a fitted window stays");
 });
 

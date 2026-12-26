@@ -107,6 +107,12 @@ pub fn default_cache_dir() -> PathBuf {
     }
 }
 
+/// Where ShardBrowser Launcher keeps its config and shared caches (`shardx-launcher`).
+/// Mirrors `store::config_root()` in `src-tauri/src/store.rs`.
+pub fn default_launcher_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("shardx-launcher"))
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Manifest {
     browser_etag: Option<String>,
@@ -223,7 +229,17 @@ impl Runtime {
         if mobile {
             return self.android_chromium_version();
         }
-        self.desktop_versions.lock().unwrap().as_ref().and_then(|m| m.get(platform)).filter(|v| !v.is_empty()).cloned()
+        let norm = crate::randomize::normalize_platform(platform);
+        self.desktop_versions
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|m| {
+                m.get(platform)
+                    .or_else(|| (!norm.is_empty()).then(|| m.get(norm)).flatten())
+            })
+            .filter(|v| !v.is_empty())
+            .cloned()
     }
 
     /// TLS overrides from the manifest (set on install()).
@@ -251,6 +267,16 @@ impl Runtime {
     /// The Widevine CDM fetched from Google, copied into each profile at launch.
     pub fn widevine_cache_dir(&self) -> PathBuf {
         self.root.join("widevine-cdm")
+    }
+
+    /// Shared GPU/Dawn shader cache dir (if harvested by probe/launcher).
+    pub fn gpu_shader_cache_dir(&self) -> PathBuf {
+        self.root.join("gpu-shader-cache")
+    }
+
+    /// Installed engine build stamp (empty string if absent).
+    pub fn engine_build(&self) -> String {
+        self.installed_engine_build(&self.load_manifest()).unwrap_or_default()
     }
 
     /// proxy_tls_sticky.json: the floor of the irreversible switch of the proxy TLS check.

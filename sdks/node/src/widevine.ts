@@ -17,6 +17,7 @@ import AdmZip from "adm-zip";
 
 import type { ParsedProxy } from "./proxy.js";
 import { secureProxySocket } from "./proxyTls.js";
+import { defaultLauncherConfigDir } from "./runtime.js";
 
 /** Widevine's component id: the SHA-256 of its signing key, a..p. */
 export const WIDEVINE_ID = "oimompecagnajdejgnnjijobebaeigek";
@@ -709,6 +710,38 @@ export function harvestWidevine(cache: string, udd: string): string | undefined 
   }
   console.log(`[shardx] Widevine CDM ${newest.v} cached from a profile`);
   return newest.v;
+}
+
+/**
+ * Fail-soft auto-staging of the Widevine CDM from ShardBrowser Launcher's
+ * shared `shardx-launcher/widevine-cdm` cache dir into `sdkCache` when present
+ * and newer. Mirrors `launch.rs::install_widevine` cache reuse without ever
+ * failing a launch if the launcher cache is absent or unreadable.
+ */
+export function seedWidevineFromLauncher(
+  sdkCache: string,
+  launcherCache: string = join(defaultLauncherConfigDir(), "widevine-cdm"),
+): string | undefined {
+  try {
+    if (!existsSync(launcherCache)) return undefined;
+    const launcherVer = cdmVersionOf(launcherCache);
+    if (launcherVer === undefined || !VERSION_RE.test(launcherVer)) return undefined;
+    const have = cdmVersionOf(sdkCache);
+    if (have !== undefined && compareCdmVersions(have, launcherVer) >= 0) return undefined;
+    mkdirSync(dirname(sdkCache), { recursive: true });
+    const staging = `${sdkCache}.launcher-${process.pid}`;
+    rmQuiet(staging);
+    try {
+      copyDir(launcherCache, staging);
+      rmSync(sdkCache, { recursive: true, force: true });
+      renameSync(staging, sdkCache);
+    } finally {
+      rmQuiet(staging);
+    }
+    return launcherVer;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Copies the cached CDM into `<udd>/WidevineCdm/<version>/`, the layout

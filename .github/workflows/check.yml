@@ -18,3 +18,7 @@ jobs:
       # tsc resolves the kit's types from its build output.
       - run: npm run build:ui-kit
       - run: npm run check
+      - name: Validate fingerprint library and schema tests
+        run: |
+          npm run validate:fingerprints
+          node --test scripts/validate-fingerprints.test.mjs

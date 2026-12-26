@@ -38,14 +38,14 @@ class ScreenDprTest(unittest.TestCase):
         cfg = {
             "navigator": {"platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
             "screen": {"width": 2048, "height": 1280, "avail_width": 2048, "avail_height": 1232, "device_pixel_ratio": 1.25},
-            "window": {"outer_width": 2048, "outer_height": 1231, "inner_width": 2048, "inner_height": 1144},
+            "window": {"outer_width": 2048, "outer_height": 1230, "inner_width": 2048, "inner_height": 1143},
         }
         screen.apply_screen_strategy_with_host(cfg, "use_host", (1920, 1080), 1.0)
         self.assertEqual(cfg["screen"]["width"], 1920)
         self.assertEqual(cfg["screen"]["height"], 1080)
         self.assertEqual(cfg["screen"]["avail_height"], 1032)
         self.assertEqual(cfg["screen"]["device_pixel_ratio"], 1.0)
-        self.assertEqual(cfg["window"]["outer_height"], 1031)
+        self.assertEqual(cfg["window"]["outer_height"], 1030)
 
     def test_use_host_defaults_windows_taskbar_to_40_when_absent(self):
         cfg = {
@@ -83,7 +83,7 @@ class ScreenDprTest(unittest.TestCase):
         cfg = {
             "navigator": {"platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
             "screen": {"width": 2048, "height": 1280, "avail_width": 2048, "avail_height": 1232, "device_pixel_ratio": 1.25},
-            "window": {"outer_width": 2048, "outer_height": 1231, "inner_width": 2048, "inner_height": 1144},
+            "window": {"outer_width": 2048, "outer_height": 1230, "inner_width": 2048, "inner_height": 1143},
         }
         before = copy.deepcopy(cfg)
         screen.apply_screen_strategy_with_host(cfg, "profile", (1920, 1080), 1.0)

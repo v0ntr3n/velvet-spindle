@@ -45,19 +45,24 @@ PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 PATCHRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm instal
 ### HTTP mode (optional, self-hosted)
 
 If you'd rather host it yourself and connect by URL, run it with
-`MCP_HTTP_PORT` set — it then serves at `http://127.0.0.1:<port>/mcp`:
+`MCP_HTTP_PORT` set — it then serves at `http://127.0.0.1:<port>/mcp`.
+HTTP mode requires `Authorization: Bearer <token>` (checked against
+`MCP_HTTP_TOKEN`, or `SHARDX_TOKEN` if `MCP_HTTP_TOKEN` is unset), validates
+that `Host` is `127.0.0.1` or `localhost` (blocking DNS rebinding), and
+rejects cross-origin browser `Origin` headers:
 
 ```bash
-MCP_HTTP_PORT=40326 SHARDX_API=http://127.0.0.1:40325 SHARDX_TOKEN=… node index.js
+MCP_HTTP_PORT=40326 MCP_HTTP_TOKEN=… SHARDX_API=http://127.0.0.1:40325 SHARDX_TOKEN=… node index.js
 ```
 
 ## Environment
 
-| Var             | Default                  | Notes                                               |
-| --------------- | ------------------------ | --------------------------------------------------- |
-| `SHARDX_API`    | `http://127.0.0.1:40325` | Launcher API base URL.                              |
-| `SHARDX_TOKEN`  | —                        | Bearer token (Settings). Required.                  |
-| `MCP_HTTP_PORT` | — (stdio)                | When set, serve HTTP at `127.0.0.1:<port>/mcp`.     |
+| Var              | Default                  | Notes                                                                 |
+| ---------------- | ------------------------ | --------------------------------------------------------------------- |
+| `SHARDX_API`     | `http://127.0.0.1:40325` | Launcher API base URL.                                                |
+| `SHARDX_TOKEN`   | —                        | Bearer token (Settings). Required.                                    |
+| `MCP_HTTP_PORT`  | — (stdio)                | When set, serve HTTP at `127.0.0.1:<port>/mcp`.                       |
+| `MCP_HTTP_TOKEN` | `SHARDX_TOKEN`           | Bearer token required by HTTP mode; server refuses to start if unset. |
 
 ## Tools
 
@@ -158,7 +163,7 @@ headless) if it isn't running; actions target the profile's *active* tab:
   `browser_capture_start` / `browser_capture_stop` (request log),
   `browser_mock(url_pattern, status?, body?, content_type?)` / `browser_unmock(url_pattern?)`,
   `browser_intercept(url_pattern, headers?, post_data?, abort?)` (modify in flight),
-  `browser_set_network_conditions(offline?, latency_ms?, download_kbps?, upload_kbps?)`
+  `browser_set_network_conditions(offline?, latency_ms?, download_kbps?, upload_kbps?)` (applies CDP emulation without leaving `Network.enable` active)
 - Keyboard: `browser_press_on(selector, key)`
 - Downloads: `browser_wait_for_download(dir, timeout_ms?)`
 

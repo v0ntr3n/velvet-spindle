@@ -4,7 +4,10 @@
   "description": "MCP server for the ShardBrowser Launcher — drives the local automation API and a profile's browser over CDP.",
   "type": "module",
   "bin": { "shardx-mcp": "index.js" },
-  "scripts": { "start": "node index.js" },
+  "scripts": {
+    "start": "node index.js",
+    "test": "node --test index.test.mjs"
+  },
   "engines": { "node": ">=18" },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.4.0",

@@ -15,6 +15,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { chromium } from "patchright";
+import {
+  SUPPORTED_PLATFORMS,
+  applyNetworkConditions,
+  cleanupProfileState,
+  createSecuredMcpHttpServer,
+  resolveHttpToken,
+} from "./security.js";
 
 const API = (process.env.SHARDX_API || "http://127.0.0.1:40325").replace(/\/+$/, "");
 const TOKEN = process.env.SHARDX_TOKEN || "";
@@ -270,7 +277,7 @@ server.tool(
   "new_fingerprint",
   "Generate a fresh uniquified fingerprint (random platform_version, host-aware CPU/RAM, this computer's screen on Windows/Linux, the template's on macOS/Android). Set real_gpu: true to pass through the host's real GPU (strips webgl/webgpu and sets _meta.real_gpu = true). Not persisted.",
   {
-    platform: z.enum(["Windows", "macOS", "Linux"]).optional(),
+    platform: z.enum(SUPPORTED_PLATFORMS).optional(),
     real_gpu: z.boolean().optional(),
   },
   async ({ platform, real_gpu }) => {
@@ -289,7 +296,7 @@ server.tool(
     folder: z.string().optional(),
     proxy: z.string().optional(),
     proxy_id: z.string().optional(),
-    platform: z.enum(["Windows", "macOS", "Linux"]).optional(),
+    platform: z.enum(SUPPORTED_PLATFORMS).optional(),
     // Icon and omnibox-pill accent. Omit to derive it from the name.
     color: z.string().optional(),
     // Extension-library ids; see list_extensions.
@@ -322,7 +329,7 @@ server.tool(
   "Create a TEMPORARY profile (hidden from the list, auto-deleted on close). Random/specified fingerprint, optional inline proxy string, noise, and real_gpu passthrough.",
   {
     fingerprint_id: z.string().optional(),
-    platform: z.enum(["Windows", "macOS", "Linux"]).optional(),
+    platform: z.enum(SUPPORTED_PLATFORMS).optional(),
     proxy: z.string().optional(),
     name: z.string().optional(),
     folder: z.string().optional(),
@@ -405,9 +412,15 @@ server.tool(
   "Stop a profile's browser (graceful).",
   { id: z.string() },
   async ({ id }) => {
-    const b = browsers.get(id);
-    if (b) { try { await b.close(); } catch {} browsers.delete(id); }
-    motion.delete(id);
+    await cleanupProfileState(id, {
+      browsers,
+      activePage,
+      motion,
+      touchClaim,
+      dialogHandlers,
+      captures,
+      mocks,
+    });
     return text(await api(`/profiles/${id}/stop`, { method: "POST" }));
   },
 );
@@ -1609,7 +1622,7 @@ server.tool(
 
 server.tool(
   "browser_set_network_conditions",
-  "Emulate network via CDP: offline, latency, and throughput (kbps). Omit/false/0 to reset to unlimited.",
+  "Emulate network via CDP: offline, latency, and throughput (kbps) without leaving Network.enable active. Omit/false/0 to reset to unlimited.",
   {
     profile_id: z.string(),
     offline: z.boolean().optional(),
@@ -1620,14 +1633,12 @@ server.tool(
   async ({ profile_id, offline, latency_ms, download_kbps, upload_kbps }) => {
     const page = await pageFor(profile_id);
     const client = await page.context().newCDPSession(page);
-    await client.send("Network.enable");
-    await client.send("Network.emulateNetworkConditions", {
+    await applyNetworkConditions(client, {
       offline: !!offline,
       latency: latency_ms ?? 0,
       downloadThroughput: download_kbps ? Math.round((download_kbps * 1024) / 8) : -1,
       uploadThroughput: upload_kbps ? Math.round((upload_kbps * 1024) / 8) : -1,
     });
-    await client.detach().catch(() => {});
     return text({ offline: !!offline, latency_ms: latency_ms ?? 0, download_kbps: download_kbps ?? 0, upload_kbps: upload_kbps ?? 0 });
   },
 );
@@ -2015,45 +2026,38 @@ server.tool(
 //     the ShardX app can host it as a managed child and clients connect by
 //     URL.  Used by the launcher's "embed MCP" option.
 
-const httpPort = process.env.MCP_HTTP_PORT ? Number(process.env.MCP_HTTP_PORT) : 0;
+const rawHttpPort = (process.env.MCP_HTTP_PORT || "").trim();
 
-if (httpPort) {
+if (rawHttpPort) {
+  const httpPort = Number(rawHttpPort);
+  if (!Number.isInteger(httpPort) || httpPort < 1 || httpPort > 65535) {
+    console.error(`[shardx-mcp] invalid MCP_HTTP_PORT: ${process.env.MCP_HTTP_PORT}`);
+    process.exit(1);
+  }
+  let httpToken;
+  try {
+    httpToken = resolveHttpToken(process.env);
+  } catch (e) {
+    console.error(`[shardx-mcp] ${e.message}`);
+    process.exit(1);
+  }
+
   const { StreamableHTTPServerTransport } = await import(
     "@modelcontextprotocol/sdk/server/streamableHttp.js"
   );
   const { randomUUID } = await import("node:crypto");
-  const http = await import("node:http");
 
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: () => randomUUID(),
   });
   await server.connect(transport);
 
-  http
-    .createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", async () => {
-        let parsed;
-        try {
-          const raw = Buffer.concat(chunks).toString("utf8");
-          parsed = raw ? JSON.parse(raw) : undefined;
-        } catch {
-          parsed = undefined;
-        }
-        try {
-          await transport.handleRequest(req, res, parsed);
-        } catch (e) {
-          if (!res.headersSent) {
-            res.writeHead(500, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ error: String(e) }));
-          }
-        }
-      });
-    })
-    .listen(httpPort, "127.0.0.1", () => {
-      console.error(`[shardx-mcp] HTTP transport on http://127.0.0.1:${httpPort}/mcp`);
-    });
+  createSecuredMcpHttpServer({
+    token: httpToken,
+    handleRequest: (req, res, parsed) => transport.handleRequest(req, res, parsed),
+  }).listen(httpPort, "127.0.0.1", () => {
+    console.error(`[shardx-mcp] HTTP transport on http://127.0.0.1:${httpPort}/mcp (Bearer auth required)`);
+  });
 } else {
   await server.connect(new StdioServerTransport());
 }

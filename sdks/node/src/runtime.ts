@@ -12,6 +12,7 @@ import { Readable } from "node:stream";
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import AdmZip from "adm-zip";
+import { normalizePlatform } from "./randomize.js";
 
 export const PUB_BASE = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
 export const CHROMIUM_VERSION = "159.0.8154.58";
@@ -27,6 +28,14 @@ export function defaultCacheDir(): string {
   if (plat === "darwin") return join(homedir(), "Library", "Application Support", "shardx-sdk");
   if (plat === "win32")  return join(process.env.LOCALAPPDATA ?? homedir(), "shardx-sdk");
   return join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "shardx-sdk");
+}
+
+/** Where ShardBrowser Launcher keeps its config and shared caches (`shardx-launcher`). */
+export function defaultLauncherConfigDir(): string {
+  const plat = osPlatform();
+  if (plat === "darwin") return join(homedir(), "Library", "Application Support", "shardx-launcher");
+  if (plat === "win32")  return join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "shardx-launcher");
+  return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "shardx-launcher");
 }
 
 export interface Archive { key: string; label: string; }
@@ -133,6 +142,10 @@ export class Runtime {
   get binaryPath(): string    { return join(this.root, ...this.spec.binarySubpath); }
   /** The Widevine CDM fetched from Google, copied into each profile at launch. */
   get widevineCacheDir(): string { return join(this.root, "widevine-cdm"); }
+  /** Shared GPU/Dawn shader cache dir (if harvested by probe/launcher). */
+  get gpuShaderCacheDir(): string { return join(this.root, "gpu-shader-cache"); }
+  /** Installed engine build stamp (empty string if absent). */
+  get engineBuild(): string { return this.installedEngineBuild(this.loadManifest()) ?? ""; }
   /** proxy_tls_sticky.json: the floor of the irreversible switch of the proxy TLS check. */
   get proxyTlsStickyPath(): string { return join(this.root, "proxy_tls_sticky.json"); }
   get fingerprintsDir(): string {
@@ -162,7 +175,8 @@ export class Runtime {
   /** The build a profile of this platform reports instead of `chromiumVersion`, if any. */
   claimedChromiumVersion(platform: string, mobile: boolean): string | undefined {
     if (mobile) return this._androidVersion;
-    const v = this._desktopVersions?.[platform];
+    const norm = normalizePlatform(platform);
+    const v = this._desktopVersions?.[platform] ?? (norm ? this._desktopVersions?.[norm] : undefined);
     return typeof v === "string" && v ? v : undefined;
   }
   /** TLS overrides from the manifest; set on install(). */

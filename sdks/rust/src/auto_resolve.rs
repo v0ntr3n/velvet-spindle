@@ -106,10 +106,250 @@ pub fn has_auto_fields(cfg: &Value) -> bool {
     false
 }
 
+/// Map a Windows `TimeZoneKeyName` (e.g. `"SE Asia Standard Time"`) to its
+/// Unicode CLDR IANA timezone (e.g. `"Asia/Bangkok"` or `"Asia/Ho_Chi_Minh"`).
+pub fn windows_tz_to_iana(win_tz: &str, country: Option<&str>) -> Option<&'static str> {
+    let key = win_tz.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(cc) = country.map(|c| c.trim().to_ascii_uppercase()) {
+        if let Some(hit) = match (key, cc.as_str()) {
+            ("SE Asia Standard Time", "VN") => Some("Asia/Ho_Chi_Minh"),
+            ("SE Asia Standard Time", "ID") => Some("Asia/Jakarta"),
+            ("SE Asia Standard Time", "KH") => Some("Asia/Phnom_Penh"),
+            ("SE Asia Standard Time", "LA") => Some("Asia/Vientiane"),
+            ("China Standard Time", "HK") => Some("Asia/Hong_Kong"),
+            ("China Standard Time", "MO") => Some("Asia/Macau"),
+            ("Singapore Standard Time", "MY") => Some("Asia/Kuala_Lumpur"),
+            ("Singapore Standard Time", "PH") => Some("Asia/Manila"),
+            ("Eastern Standard Time", "CA") => Some("America/Toronto"),
+            ("Pacific Standard Time", "CA") => Some("America/Vancouver"),
+            ("Central Standard Time", "CA") => Some("America/Winnipeg"),
+            ("Mountain Standard Time", "CA") => Some("America/Edmonton"),
+            ("W. Europe Standard Time", "NL") => Some("Europe/Amsterdam"),
+            ("W. Europe Standard Time", "AT") => Some("Europe/Vienna"),
+            ("W. Europe Standard Time", "CH") => Some("Europe/Zurich"),
+            ("W. Europe Standard Time", "IT") => Some("Europe/Rome"),
+            ("W. Europe Standard Time", "SE") => Some("Europe/Stockholm"),
+            ("W. Europe Standard Time", "NO") => Some("Europe/Oslo"),
+            ("Romance Standard Time", "ES") => Some("Europe/Madrid"),
+            ("Romance Standard Time", "BE") => Some("Europe/Brussels"),
+            ("Romance Standard Time", "DK") => Some("Europe/Copenhagen"),
+            ("Central Europe Standard Time", "CZ") => Some("Europe/Prague"),
+            ("Central Europe Standard Time", "SK") => Some("Europe/Bratislava"),
+            ("Central Europe Standard Time", "RS") => Some("Europe/Belgrade"),
+            ("Central Europe Standard Time", "SI") => Some("Europe/Ljubljana"),
+            ("Central Europe Standard Time", "HR") => Some("Europe/Zagreb"),
+            ("FLE Standard Time", "FI") => Some("Europe/Helsinki"),
+            ("FLE Standard Time", "BG") => Some("Europe/Sofia"),
+            ("FLE Standard Time", "EE") => Some("Europe/Tallinn"),
+            ("FLE Standard Time", "LV") => Some("Europe/Riga"),
+            ("FLE Standard Time", "LT") => Some("Europe/Vilnius"),
+            ("GTB Standard Time", "GR") => Some("Europe/Athens"),
+            ("GMT Standard Time", "PT") => Some("Europe/Lisbon"),
+            ("GMT Standard Time", "IE") => Some("Europe/Dublin"),
+            _ => None,
+        } {
+            return Some(hit);
+        }
+    }
+    Some(match key {
+        "AUS Central Standard Time" => "Australia/Darwin",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "Afghanistan Standard Time" => "Asia/Kabul",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "Aleutian Standard Time" => "America/Adak",
+        "Altai Standard Time" => "Asia/Barnaul",
+        "Arab Standard Time" => "Asia/Riyadh",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Arabic Standard Time" => "Asia/Baghdad",
+        "Argentina Standard Time" => "America/Argentina/Buenos_Aires",
+        "Astrakhan Standard Time" => "Europe/Astrakhan",
+        "Atlantic Standard Time" => "America/Halifax",
+        "Aus Central W. Standard Time" => "Australia/Eucla",
+        "Azerbaijan Standard Time" => "Asia/Baku",
+        "Azores Standard Time" => "Atlantic/Azores",
+        "Bahia Standard Time" => "America/Bahia",
+        "Bangladesh Standard Time" => "Asia/Dhaka",
+        "Belarus Standard Time" => "Europe/Minsk",
+        "Bougainville Standard Time" => "Pacific/Bougainville",
+        "Canada Central Standard Time" => "America/Regina",
+        "Cape Verde Standard Time" => "Atlantic/Cape_Verde",
+        "Caucasus Standard Time" => "Asia/Yerevan",
+        "Cen. Australia Standard Time" => "Australia/Adelaide",
+        "Central America Standard Time" => "America/Guatemala",
+        "Central Asia Standard Time" => "Asia/Bishkek",
+        "Central Brazilian Standard Time" => "America/Cuiaba",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "Central Pacific Standard Time" => "Pacific/Guadalcanal",
+        "Central Standard Time" => "America/Chicago",
+        "Central Standard Time (Mexico)" => "America/Mexico_City",
+        "Chatham Islands Standard Time" => "Pacific/Chatham",
+        "China Standard Time" => "Asia/Shanghai",
+        "Cuba Standard Time" => "America/Havana",
+        "Dateline Standard Time" => "Etc/GMT+12",
+        "E. Africa Standard Time" => "Africa/Nairobi",
+        "E. Australia Standard Time" => "Australia/Brisbane",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "Easter Island Standard Time" => "Pacific/Easter",
+        "Eastern Standard Time" => "America/New_York",
+        "Eastern Standard Time (Mexico)" => "America/Cancun",
+        "Egypt Standard Time" => "Africa/Cairo",
+        "Ekaterinburg Standard Time" => "Asia/Yekaterinburg",
+        "FLE Standard Time" => "Europe/Kyiv",
+        "Fiji Standard Time" => "Pacific/Fiji",
+        "GMT Standard Time" => "Europe/London",
+        "GTB Standard Time" => "Europe/Bucharest",
+        "Georgian Standard Time" => "Asia/Tbilisi",
+        "Greenland Standard Time" => "America/Nuuk",
+        "Greenwich Standard Time" => "Atlantic/Reykjavik",
+        "Haiti Standard Time" => "America/Port-au-Prince",
+        "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "India Standard Time" => "Asia/Kolkata",
+        "Iran Standard Time" => "Asia/Tehran",
+        "Israel Standard Time" => "Asia/Jerusalem",
+        "Jordan Standard Time" => "Asia/Amman",
+        "Kaliningrad Standard Time" => "Europe/Kaliningrad",
+        "Korea Standard Time" => "Asia/Seoul",
+        "Libya Standard Time" => "Africa/Tripoli",
+        "Line Islands Standard Time" => "Pacific/Kiritimati",
+        "Lord Howe Standard Time" => "Australia/Lord_Howe",
+        "Magadan Standard Time" => "Asia/Magadan",
+        "Magallanes Standard Time" => "America/Punta_Arenas",
+        "Marquesas Standard Time" => "Pacific/Marquesas",
+        "Mauritius Standard Time" => "Indian/Mauritius",
+        "Middle East Standard Time" => "Asia/Beirut",
+        "Montevideo Standard Time" => "America/Montevideo",
+        "Morocco Standard Time" => "Africa/Casablanca",
+        "Mountain Standard Time" => "America/Denver",
+        "Mountain Standard Time (Mexico)" => "America/Mazatlan",
+        "Myanmar Standard Time" => "Asia/Yangon",
+        "N. Central Asia Standard Time" => "Asia/Novosibirsk",
+        "Namibia Standard Time" => "Africa/Windhoek",
+        "Nepal Standard Time" => "Asia/Kathmandu",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        "Newfoundland Standard Time" => "America/St_Johns",
+        "Norfolk Standard Time" => "Pacific/Norfolk",
+        "North Asia East Standard Time" => "Asia/Irkutsk",
+        "North Asia Standard Time" => "Asia/Krasnoyarsk",
+        "North Korea Standard Time" => "Asia/Pyongyang",
+        "Omsk Standard Time" => "Asia/Omsk",
+        "Pacific SA Standard Time" => "America/Santiago",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "Pacific Standard Time (Mexico)" => "America/Tijuana",
+        "Pakistan Standard Time" => "Asia/Karachi",
+        "Paraguay Standard Time" => "America/Asuncion",
+        "Qyzylorda Standard Time" => "Asia/Qyzylorda",
+        "Romance Standard Time" => "Europe/Paris",
+        "Russia Time Zone 10" => "Asia/Srednekolymsk",
+        "Russia Time Zone 11" => "Asia/Kamchatka",
+        "Russia Time Zone 3" => "Europe/Samara",
+        "Russian Standard Time" => "Europe/Moscow",
+        "SA Eastern Standard Time" => "America/Cayenne",
+        "SA Pacific Standard Time" => "America/Bogota",
+        "SA Western Standard Time" => "America/La_Paz",
+        "SE Asia Standard Time" => "Asia/Bangkok",
+        "Saint Pierre Standard Time" => "America/Miquelon",
+        "Sakhalin Standard Time" => "Asia/Sakhalin",
+        "Samoa Standard Time" => "Pacific/Apia",
+        "Sao Tome Standard Time" => "Africa/Sao_Tome",
+        "Saratov Standard Time" => "Europe/Saratov",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "South Africa Standard Time" => "Africa/Johannesburg",
+        "South Sudan Standard Time" => "Africa/Juba",
+        "Sri Lanka Standard Time" => "Asia/Colombo",
+        "Sudan Standard Time" => "Africa/Khartoum",
+        "Syria Standard Time" => "Asia/Damascus",
+        "Taipei Standard Time" => "Asia/Taipei",
+        "Tasmania Standard Time" => "Australia/Hobart",
+        "Tocantins Standard Time" => "America/Araguaina",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "Tomsk Standard Time" => "Asia/Tomsk",
+        "Tonga Standard Time" => "Pacific/Tongatapu",
+        "Transbaikal Standard Time" => "Asia/Chita",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Turks And Caicos Standard Time" => "America/Grand_Turk",
+        "US Eastern Standard Time" => "America/Indiana/Indianapolis",
+        "US Mountain Standard Time" => "America/Phoenix",
+        "UTC" => "UTC",
+        "UTC+12" => "Etc/GMT-12",
+        "UTC+13" => "Etc/GMT-13",
+        "UTC-02" => "Etc/GMT+2",
+        "UTC-08" => "Etc/GMT+8",
+        "UTC-09" => "Etc/GMT+9",
+        "UTC-11" => "Etc/GMT+11",
+        "Ulaanbaatar Standard Time" => "Asia/Ulaanbaatar",
+        "Venezuela Standard Time" => "America/Caracas",
+        "Vladivostok Standard Time" => "Asia/Vladivostok",
+        "Volgograd Standard Time" => "Europe/Volgograd",
+        "W. Australia Standard Time" => "Australia/Perth",
+        "W. Central Africa Standard Time" => "Africa/Lagos",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "W. Mongolia Standard Time" => "Asia/Hovd",
+        "West Asia Standard Time" => "Asia/Tashkent",
+        "West Bank Standard Time" => "Asia/Hebron",
+        "West Pacific Standard Time" => "Pacific/Port_Moresby",
+        "Yakutsk Standard Time" => "Asia/Yakutsk",
+        "Yukon Standard Time" => "America/Whitehorse",
+        _ => return None,
+    })
+}
+
+#[cfg(windows)]
+fn windows_host_timezone() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+    };
+    let read_sz = |root: HKEY, subkey: &str, value: &str| -> Option<String> {
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let k = wide(subkey);
+        let v = wide(value);
+        let mut buf = [0u16; 128];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: NUL-terminated UTF-16 key/value names and a writable buffer whose byte size is passed.
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                k.as_ptr(),
+                v.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let n = (size as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    let tz_key = read_sz(
+        HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation",
+        "TimeZoneKeyName",
+    )?;
+    let country = read_sz(
+        HKEY_CURRENT_USER,
+        "Control Panel\\International\\Geo",
+        "Name",
+    );
+    windows_tz_to_iana(&tz_key, country.as_deref()).map(String::from)
+}
+
+#[cfg(not(windows))]
+fn windows_host_timezone() -> Option<String> {
+    None
+}
+
 fn host_timezone() -> Option<String> {
     if let Ok(tz) = std::env::var("TZ") {
         let tz = tz.trim().to_string();
-        if tz.contains('/') {
+        if crate::browser::valid_iana_timezone(&tz) {
             return Some(tz);
         }
     }
@@ -117,7 +357,32 @@ fn host_timezone() -> Option<String> {
         let target = target.to_string_lossy();
         for prefix in ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"] {
             if let Some(i) = target.find(prefix) {
-                return Some(target[i + prefix.len()..].to_string());
+                let candidate = target[i + prefix.len()..].trim();
+                if crate::browser::valid_iana_timezone(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(etc_tz) = std::fs::read_to_string("/etc/timezone") {
+        let candidate = etc_tz.trim();
+        if crate::browser::valid_iana_timezone(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    windows_host_timezone().filter(|tz| crate::browser::valid_iana_timezone(tz))
+}
+
+/// Extract BCP-47 locale using POSIX precedence (`LC_ALL` > `LC_MESSAGES` > `LANG`),
+/// stripping `.charset` and `@modifier` (e.g. `"sr_RS@latin"` -> `"sr-RS"`).
+pub fn host_locale_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Some(v) = get(key) {
+            let before_dot = v.split('.').next().unwrap_or("");
+            let before_at = before_dot.split('@').next().unwrap_or("");
+            let stripped = before_at.trim().replace('_', "-");
+            if stripped.contains('-') {
+                return Some(stripped);
             }
         }
     }
@@ -125,15 +390,252 @@ fn host_timezone() -> Option<String> {
 }
 
 fn host_locale() -> String {
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(v) = std::env::var(key) {
-            let stripped = v.split('.').next().unwrap_or("").replace('_', "-");
-            if stripped.contains('-') {
-                return stripped;
+    host_locale_from(|k| std::env::var(k).ok()).unwrap_or_else(|| "en-US".to_string())
+}
+
+fn norm_bcp47(tag: &str) -> String {
+    let base = tag
+        .trim()
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['_', '-']);
+    let normalized = base.replace('_', "-").to_ascii_lowercase();
+    let mut parts = normalized.split('-').filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mapped = match first {
+        "iw" => "he",
+        "in" => "id",
+        "tl" => "fil",
+        other => other,
+    };
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        mapped.to_string()
+    } else {
+        format!("{mapped}-{}", rest.join("-"))
+    }
+}
+
+fn primary_language(tag: &str) -> String {
+    norm_bcp47(tag).split('-').next().unwrap_or("").to_string()
+}
+
+/// Full 60-entry Android Google TTS voice catalog matching `ANDROID_TTS_VOICES`
+/// in `src-tauri/src/launch.rs` (prevents ShardX's engine from synthesizing its
+/// alphabetical fallback table starting with `as_IN`). `en-US` leads `en-*` so
+/// primary-language and fallback matches pick `en-US`.
+pub const ANDROID_TTS_VOICES: &[(&str, &str)] = &[
+    ("English United States", "en-US"),
+    ("English United Kingdom", "en-GB"),
+    ("English Australia", "en-AU"),
+    ("English India", "en-IN"),
+    ("English Nigeria", "en-NG"),
+    ("Arabic", "ar"),
+    ("Belarusian Belarus", "be-BY"),
+    ("Bulgarian Bulgaria", "bg-BG"),
+    ("Bengali Bangladesh", "bn-BD"),
+    ("Bengali India", "bn-IN"),
+    ("Catalan Spain", "ca-ES"),
+    ("Czech Czechia", "cs-CZ"),
+    ("Welsh United Kingdom", "cy-GB"),
+    ("Danish Denmark", "da-DK"),
+    ("German Germany", "de-DE"),
+    ("Greek Greece", "el-GR"),
+    ("Spanish United States", "es-US"),
+    ("Spanish Spain", "es-ES"),
+    ("Estonian Estonia", "et-EE"),
+    ("Persian Iran", "fa-IR"),
+    ("Finnish Finland", "fi-FI"),
+    ("Filipino Philippines", "fil-PH"),
+    ("French France", "fr-FR"),
+    ("French Canada", "fr-CA"),
+    ("Hebrew Israel", "he-IL"),
+    ("Hindi India", "hi-IN"),
+    ("Croatian Croatia", "hr-HR"),
+    ("Hungarian Hungary", "hu-HU"),
+    ("Indonesian Indonesia", "id-ID"),
+    ("Icelandic Iceland", "is-IS"),
+    ("Italian Italy", "it-IT"),
+    ("Japanese Japan", "ja-JP"),
+    ("Korean South Korea", "ko-KR"),
+    ("Lithuanian Lithuania", "lt-LT"),
+    ("Latvian Latvia", "lv-LV"),
+    ("Malay Malaysia", "ms-MY"),
+    ("Norwegian Bokmål Norway", "nb-NO"),
+    ("Dutch Netherlands", "nl-NL"),
+    ("Dutch Belgium", "nl-BE"),
+    ("Polish Poland", "pl-PL"),
+    ("Portuguese Brazil", "pt-BR"),
+    ("Portuguese Portugal", "pt-PT"),
+    ("Romanian Romania", "ro-RO"),
+    ("Russian Russia", "ru-RU"),
+    ("Slovak Slovakia", "sk-SK"),
+    ("Slovenian Slovenia", "sl-SI"),
+    ("Albanian Albania", "sq-AL"),
+    ("Serbian Serbia", "sr-RS"),
+    ("Swedish Sweden", "sv-SE"),
+    ("Swahili Kenya", "sw-KE"),
+    ("Tamil India", "ta-IN"),
+    ("Telugu India", "te-IN"),
+    ("Thai Thailand", "th-TH"),
+    ("Turkish Turkey", "tr-TR"),
+    ("Ukrainian Ukraine", "uk-UA"),
+    ("Urdu Pakistan", "ur-PK"),
+    ("Vietnamese Vietnam", "vi-VN"),
+    ("Chinese China", "zh-CN"),
+    ("Chinese Hong Kong", "zh-HK"),
+    ("Chinese Taiwan", "zh-TW"),
+];
+
+fn seed_android_voices() -> Vec<Value> {
+    ANDROID_TTS_VOICES
+        .iter()
+        .map(|&(name, lang)| {
+            json!({
+                "name": name,
+                "lang": lang,
+                "local_service": true,
+                "is_default": false,
+            })
+        })
+        .collect()
+}
+
+fn claims_android_or_mobile(cfg: &Value) -> bool {
+    if crate::profile::config_claims_mobile(cfg) {
+        return true;
+    }
+    cfg.pointer("/navigator/platform")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| crate::randomize::normalize_platform(p) == "Android")
+}
+
+/// Align `speech.voices` with `navigator.language`:
+/// - Reorders the matched voice to **index `0`** (ShardX `chrome.dll` ignores
+///   JSON `is_default` and unconditionally sets `default = (index == 0)`) and
+///   updates `is_default` (`true` at index 0, `false` on others).
+/// - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
+///   `en-US` -> any `en-*`.
+/// - On Android / mobile profiles where `speech.voices` is absent or empty,
+///   seeds the full 60-entry [`ANDROID_TTS_VOICES`] catalog and reorders the
+///   matched locale to index `0` so the engine never falls back to `as_IN`.
+pub fn align_speech_default_voice(cfg: &mut Value) -> bool {
+    let Some(locale) = cfg
+        .pointer("/navigator/language")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    let target_norm = norm_bcp47(&locale);
+    let target_primary = primary_language(&locale);
+    if target_primary.is_empty() {
+        return false;
+    }
+
+    let mut populated = false;
+    let has_voices = cfg
+        .pointer("/speech/voices")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+
+    if !has_voices {
+        if !claims_android_or_mobile(cfg) {
+            return false;
+        }
+        if !cfg.get("speech").is_some_and(|v| v.is_object()) {
+            cfg["speech"] = json!({});
+        }
+        if let Some(speech) = cfg.get_mut("speech").and_then(|v| v.as_object_mut()) {
+            speech.insert("voices".into(), Value::Array(seed_android_voices()));
+            populated = true;
+        } else {
+            return false;
+        }
+    }
+
+    let Some(voices) = cfg.pointer_mut("/speech/voices").and_then(|v| v.as_array_mut()) else {
+        return populated;
+    };
+    if voices.is_empty() {
+        return populated;
+    }
+    fn voice_lang(v: &Value) -> &str {
+        v.get("lang").and_then(|l| l.as_str()).unwrap_or("")
+    }
+    fn is_local(v: &Value) -> Option<bool> {
+        v.get("local_service").and_then(|b| b.as_bool())
+    }
+    let find_match = |voices: &[Value], pred: &dyn Fn(&Value) -> bool| -> Option<usize> {
+        voices
+            .iter()
+            .position(|v| pred(v) && norm_bcp47(voice_lang(v)) == target_norm)
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| pred(v) && primary_language(voice_lang(v)) == target_primary)
+            })
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| pred(v) && norm_bcp47(voice_lang(v)) == "en-us")
+            })
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| pred(v) && primary_language(voice_lang(v)) == "en")
+            })
+    };
+
+    let Some(target_idx) = find_match(voices, &|_| true) else {
+        return populated;
+    };
+
+    let mut changed = populated;
+    let defaults_ok = voices[0].get("is_default").and_then(|d| d.as_bool()) == Some(true)
+        && voices[1..]
+            .iter()
+            .all(|v| v.get("is_default").and_then(|d| d.as_bool()) != Some(true));
+
+    if target_idx != 0 {
+        let picked = voices.remove(target_idx);
+        voices.insert(0, picked);
+        changed = true;
+    }
+
+    // On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
+    // voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
+    // Promote the locale-matching remote voice to the first `local_service: false` slot so
+    // `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
+    if is_local(&voices[0]) == Some(true) {
+        if let Some(first_remote_idx) = voices.iter().position(|v| is_local(v) == Some(false)) {
+            if first_remote_idx > 0 {
+                if let Some(remote_match_idx) = find_match(voices, &|v| is_local(v) == Some(false)) {
+                    if remote_match_idx > first_remote_idx {
+                        let picked_remote = voices.remove(remote_match_idx);
+                        voices.insert(first_remote_idx, picked_remote);
+                        changed = true;
+                    }
+                }
             }
         }
     }
-    "en-US".to_string()
+
+    if !changed && defaults_ok {
+        return false;
+    }
+
+    for (i, v) in voices.iter_mut().enumerate() {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("is_default".into(), Value::Bool(i == 0));
+        }
+    }
+    true
 }
 
 /// Apply the launcher's "auto" resolution. Returns the `GeoInfo` that fed it,
@@ -168,6 +670,7 @@ where
         .and_then(|v| v.as_str())
         == Some("auto");
     if !want_tz && !want_lang && !want_geo {
+        align_speech_default_voice(cfg);
         return None;
     }
 
@@ -221,6 +724,8 @@ where
         nav.insert("languages".into(), json!(languages));
         cfg["icu_locale"] = json!(resolved_locale);
     }
+
+    align_speech_default_voice(cfg);
 
     if want_geo {
         match (lat, lng) {
@@ -319,5 +824,13 @@ mod tests {
         })
         .await;
         assert_eq!(eq["geolocation"], json!({ "mode": "manual", "latitude": 51.5, "longitude": 0.0, "accuracy": 50.0 }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_timezone_returns_valid_iana_zone() {
+        let tz = host_timezone().expect("Windows host_timezone must resolve a valid IANA zone");
+        assert!(crate::browser::valid_iana_timezone(&tz), "invalid IANA tz: {tz}");
+        assert!(!tz.contains("Standard Time"), "must not leak raw Windows tz name: {tz}");
     }
 }

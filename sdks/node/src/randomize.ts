@@ -92,9 +92,23 @@ function pickRandom<T>(pool: readonly T[]): T {
   return pool[Math.floor(Math.random() * pool.length)];
 }
 
+/**
+ * Normalize `navigator.platform` aliases (e.g. `"Win32"`, `"MacIntel"`,
+ * `"Linux x86_64"`, `"Linux armv81"`) to canonical OS names (`"Windows"`,
+ * `"macOS"`, `"Linux"`, `"Android"`, or `""`). Mirrors `os_of` in the launcher.
+ */
+export function normalizePlatform(platform: string): string {
+  const p = (platform ?? "").trim().toLowerCase();
+  if (p.startsWith("android") || p.startsWith("linux arm")) return "Android";
+  if (p.startsWith("linux") || p.startsWith("x11")) return "Linux";
+  if (p.startsWith("win")) return "Windows";
+  if (p.startsWith("mac") || p === "darwin" || p === "osx") return "macOS";
+  return "";
+}
+
 function platformOf(cfg: Record<string, unknown>): string {
   const nav = cfg["navigator"] as Record<string, unknown> | undefined;
-  return (nav?.["platform"] as string | undefined) ?? "";
+  return normalizePlatform(typeof nav?.["platform"] === "string" ? nav["platform"] : "");
 }
 
 /** The first macOS major the claimed Apple chip shipped with: M4 came with 15, M5 with 26. */
@@ -266,7 +280,7 @@ export function settlePlatformVersionForHost(
   // The engine reads client_hints over navigator.
   const current = [ch?.["platform_version"], nav?.["platform_version"]]
     .find((v): v is string => typeof v === "string" && v !== "") ?? "";
-  const plat = nav?.["platform"];
+  const plat = platformOf(cfg);
   const win10Host = plat === "Windows" && isWindows10HostBuild(hostWinBuild);
   let want: string;
   if (plat === "Windows") {
@@ -285,7 +299,9 @@ export function settlePlatformVersionForHost(
       changed = true;
     }
   }
-  if (win10Host && dropWindows11WebGpuFeatures(cfg)) {
+  // Always strip Windows 11-only WebGPU features on any Windows 10 profile
+  // (guards on claimsWindows10), regardless of the host OS.
+  if (dropWindows11WebGpuFeatures(cfg)) {
     changed = true;
   }
   return changed;

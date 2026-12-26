@@ -4,7 +4,7 @@
 //
 // All probes are best-effort: a thrown error returns `null` (or the
 // documented fallback) instead of propagating.
-import { cpus, platform as osPlatform } from "node:os";
+import { cpus, platform as osPlatform, totalmem } from "node:os";
 import { execFileSync, execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
@@ -20,6 +20,12 @@ export function hostLogicalCores(): number {
 
 /** Physical RAM in GiB, best-effort per OS. `null` on failure. */
 export function hostRamGb(): number | null {
+  try {
+    const bytes = totalmem();
+    if (Number.isFinite(bytes) && bytes > 0) {
+      return Math.floor(bytes / (1024 ** 3));
+    }
+  } catch { /* fall back to OS probe */ }
   const plat = osPlatform();
   try {
     if (plat === "darwin") {

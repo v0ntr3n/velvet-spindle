@@ -3,6 +3,7 @@ import { Button, Checkbox, Modal } from "@proxyshard/shardx-ui-kit";
 import { useGpuCompat } from "../../../shared/model/gpuCompat";
 import { useT } from "../../../shared/i18n";
 import type { GpuCompat } from "../../../entities/fingerprint/model/types";
+import { classifyCompatIssues } from "../model/reasons";
 
 /// The one text that explains an incompatible fingerprint, used by both the
 /// badge and the warning dialog — so the operator reads the same reason
@@ -10,15 +11,30 @@ import type { GpuCompat } from "../../../entities/fingerprint/model/types";
 export function IncompatibleExplainer({ compat }: { compat: GpuCompat }) {
   const t = useT();
   const caps = useGpuCompat((s) => s.caps);
-  const missing = [...compat.missing_webgl1, ...compat.missing_webgl2];
-  const unique = Array.from(new Set(missing));
-  const gpuMissing = Array.from(new Set(compat.missing_webgpu ?? []));
+  const {
+    intro,
+    uniqueWebgl: unique,
+    uniqueWebgpu: gpuMissing,
+    showSoftwareHost,
+    showSubgroupMismatch,
+    showVendorMismatch,
+  } = classifyCompatIssues(compat);
+  const introText =
+    intro === "both"
+      ? t("incompatibleNotice.claimsBoth")
+      : intro === "webgl"
+        ? t("incompatibleNotice.claimsWebgl")
+        : intro === "webgpu"
+          ? t("incompatibleNotice.claimsWebgpu")
+          : intro === "software_host"
+            ? t("incompatibleNotice.claimsSoftwareHost")
+            : intro === "subgroup_mismatch"
+              ? t("incompatibleNotice.claimsSubgroup")
+              : t("incompatibleNotice.claimsVendor");
   return (
     <div className="flex flex-col gap-3 text-body text-text-sub-600">
       <p className="m-0">
-        {missing.length > 0 && gpuMissing.length > 0
-          ? t("incompatibleNotice.claimsBoth")
-          : gpuMissing.length > 0 ? t("incompatibleNotice.claimsWebgpu") : t("incompatibleNotice.claimsWebgl")}
+        {introText}
       </p>
       <div className="rounded-control bg-bg-weak-50 p-3 text-secondary">
         <div>
@@ -30,6 +46,36 @@ export function IncompatibleExplainer({ compat }: { compat: GpuCompat }) {
           <span className="text-text-strong-950">{caps?.renderer || t("incompatibleNotice.unknownRenderer")}</span>
         </div>
       </div>
+      {showSoftwareHost && (
+        <div className="rounded-control bg-bg-weak-50 p-3 text-secondary">
+          <div className="mb-1 font-medium text-text-strong-950">
+            {t("incompatibleNotice.softwareHostTitle")}
+          </div>
+          <p className="m-0 text-text-sub-600">
+            {t("incompatibleNotice.softwareHostNote")}
+          </p>
+        </div>
+      )}
+      {showSubgroupMismatch && (
+        <div className="rounded-control bg-bg-weak-50 p-3 text-secondary">
+          <div className="mb-1 font-medium text-text-strong-950">
+            {t("incompatibleNotice.subgroupMismatchTitle")}
+          </div>
+          <p className="m-0 text-text-sub-600">
+            {t("incompatibleNotice.subgroupMismatchNote")}
+          </p>
+        </div>
+      )}
+      {showVendorMismatch && (
+        <div className="rounded-control bg-bg-weak-50 p-3 text-secondary">
+          <div className="mb-1 font-medium text-text-strong-950">
+            {t("incompatibleNotice.vendorMismatchTitle")}
+          </div>
+          <p className="m-0 text-text-sub-600">
+            {t("incompatibleNotice.vendorMismatchNote")}
+          </p>
+        </div>
+      )}
       {/* Only for a real missing extension: a placeholder here showed a contradiction that wasn't there (#174). */}
       {unique.length > 0 && (
         <>

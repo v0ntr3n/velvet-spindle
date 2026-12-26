@@ -743,6 +743,35 @@ pub fn harvest_widevine(cache: &Path, udd: &Path) -> Result<Option<String>> {
     Ok(Some(version))
 }
 
+/// Fail-soft auto-staging of the Widevine CDM from ShardBrowser Launcher's
+/// shared `shardx-launcher/widevine-cdm` cache dir into `sdk_cache` when
+/// present and newer. Returns the seeded version if staged, or `None` on
+/// missing/older/unreadable caches (never errors).
+pub fn seed_widevine_from_launcher(sdk_cache: &Path, launcher_cache: Option<&Path>) -> Option<String> {
+    let default_src = crate::runtime::default_launcher_config_dir().map(|d| d.join("widevine-cdm"));
+    let src = launcher_cache.or(default_src.as_deref())?;
+    if !src.exists() {
+        return None;
+    }
+    let launcher_ver = cdm_version_of(src).filter(|v| plain_version(v))?;
+    if cdm_version_of(sdk_cache)
+        .is_some_and(|have| cdm_version(&have) >= cdm_version(&launcher_ver))
+    {
+        return None;
+    }
+    if let Some(parent) = sdk_cache.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let staging = sibling(sdk_cache, &format!(".launcher-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let ok = copy_dir_recursive(src, &staging).and_then(|()| {
+        let _ = std::fs::remove_dir_all(sdk_cache);
+        Ok(std::fs::rename(&staging, sdk_cache)?)
+    });
+    let _ = std::fs::remove_dir_all(&staging);
+    ok.ok().map(|()| launcher_ver)
+}
+
 /// Copies the cached CDM into `<udd>/WidevineCdm/<version>/`, the layout
 /// Chromium's component installer reads, and writes the Linux hint. Returns
 /// the version folder, or None while nothing is cached.

@@ -11,6 +11,8 @@
 // and in every mode a window bigger than its screen is fitted (fitWindowToScreen).
 import { hostScreenScale, hostScreenSize } from "./host.js";
 import { configClaimsMobile } from "./profile.js";
+import { normalizePlatform } from "./randomize.js";
+import { DESKTOP_OUTER_HEIGHT_MARGIN, windowsMinTaskbarHeight } from "./sanitize.js";
 
 export type ScreenStrategy = "profile" | "cap_to_host" | "use_host";
 
@@ -72,7 +74,7 @@ export function fillWindowFromScreen(cfg: Record<string, unknown>): boolean {
   const rawAh = asInt(scr["avail_height"]);
   const availW = Math.max(1, Math.min(rawAw > 0 ? rawAw : w, w));
   const availH = Math.max(1, Math.min(rawAh > 0 ? rawAh : h, h));
-  const outerH = Math.max(availH - 1, 1);
+  const outerH = Math.max(availH - DESKTOP_OUTER_HEIGHT_MARGIN, 1);
   const win: Record<string, unknown> = existing && typeof existing === "object" && !Array.isArray(existing)
     ? existing
     : (cfg["window"] = {}) as Record<string, unknown>;
@@ -104,7 +106,7 @@ export function realScreenWindowSize(cfg: Record<string, unknown>): readonly [nu
     const rawAh = asInt(scr["avail_height"]);
     const aw = rawAw > 0 ? (w > 0 ? Math.min(rawAw, w) : rawAw) : w;
     const ah = rawAh > 0 ? (h > 0 ? Math.min(rawAh, h) : rawAh) : h;
-    if (aw > 0 && ah > 0) return [aw, Math.max(ah - 1, 1)];
+    if (aw > 0 && ah > 0) return [aw, Math.max(ah - DESKTOP_OUTER_HEIGHT_MARGIN, 1)];
   }
   return null;
 }
@@ -125,9 +127,11 @@ export function fitWindowToScreen(cfg: Record<string, unknown>): boolean {
   const ah = Math.min(asInt(scr["avail_height"]) > 0 ? asInt(scr["avail_height"]) : h, h);
   const iw = asInt(win["inner_width"]);
   const ih = asInt(win["inner_height"]);
-  // A side that does not fit takes the size the launcher derives for it.
+  // A side that does not fit takes the size the launcher derives for it (avail_height - 2
+  // avoids Windows 1.25x DPR +2 DIP round-trip overflow when avail_height % 4 == 0).
+  const maxOh = Math.max(ah - DESKTOP_OUTER_HEIGHT_MARGIN, 1);
   const fitOw = Math.min(ow, aw);
-  const fitOh = oh > ah ? Math.max(ah - 1, 1) : oh;
+  const fitOh = oh > maxOh ? maxOh : oh;
   const inner = (i: number, outer: number, fitted: number) => {
     if (i <= 0) return i;
     const shrunk = fitted < outer ? fitted - Math.max(outer - i, 0) : i;
@@ -184,7 +188,7 @@ function useHost(cfg: Record<string, unknown>, hw: number, hh: number): void {
   const claimsWindows = String((cfg["navigator"] as Record<string, unknown> | undefined)?.["platform"] ?? "")
     .toLowerCase()
     .startsWith("win");
-  if (insetH === 0 && claimsWindows) insetH = 40;
+  if (insetH === 0 && claimsWindows) insetH = windowsMinTaskbarHeight(cfg);
   const availW = Math.max(1, hw - insetW);
   const availH = Math.max(1, hh - insetH);
 
@@ -194,17 +198,19 @@ function useHost(cfg: Record<string, unknown>, hw: number, hh: number): void {
   scr["avail_height"] = availH;
 
   const win = (cfg["window"] ??= {}) as Record<string, unknown>;
+  const outerH = Math.max(1, availH - DESKTOP_OUTER_HEIGHT_MARGIN);
   win["outer_width"]  = availW;
-  win["outer_height"] = Math.max(1, availH - 1);
+  win["outer_height"] = outerH;
   win["inner_width"]  = availW;
-  win["inner_height"] = Math.max(1, availH - 88);
+  win["inner_height"] = Math.max(1, outerH - 87);
 }
 
 /** Map `navigator.platform` → the launcher's default screen mode. A phone is "profile"
  *  whatever its platform says: an imported one can say plain "Linux". */
 export function defaultScreenModeFor(platform: string, mobile = false): ScreenStrategy {
   if (mobile) return "profile";
-  if (platform === "macOS") return "cap_to_host";
-  if (platform === "Windows" || platform === "Linux") return "use_host";
+  const os = normalizePlatform(platform);
+  if (os === "macOS") return "cap_to_host";
+  if (os === "Windows" || os === "Linux") return "use_host";
   return "profile";
 }

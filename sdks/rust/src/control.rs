@@ -5,6 +5,8 @@
 //! Python/Node SDKs. [`ShardX::session`](crate::ShardX::session) returns a
 //! [`Session`] that owns both the driven browser and the engine process.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -87,21 +89,47 @@ struct StealthState {
     next_id: u64,
 }
 
-/// Minimal stealth CDP client that enables ONLY `Page` and `DOM` — never
+/// Minimal stealth CDP client that enables ONLY `Page` persistently — never
 /// `Runtime.enable`, `Network.enable`, `Performance.enable`, `Log.enable`, or
 /// `Target.setAutoAttach(waitForDebuggerOnStart: true)`.
 ///
-/// Unlike `chromiumoxide::Browser::connect`, this avoids the CDP Runtime
-/// serialization and Network timing side-channels probed by anti-bot scripts
-/// while still allowing navigation, DOM inspection, and `Motion.*` commands.
+/// `DOM.enable` (`InspectorDOMAgent`) is NEVER held open persistently across
+/// idle browsing because leaving it active slows DOM mutations 2.5x–5x (flagged
+/// by `anti.bot` `st-aut = 90`). Single `DOM.*` calls via [`StealthCdp::send`]
+/// and multi-step blocks via [`StealthCdp::with_dom`] enable `DOM` only for the
+/// duration of the query and immediately call `DOM.disable` on completion or
+/// error, restoring the ~0.5 ms baseline.
 pub struct StealthCdp {
     state: Mutex<StealthState>,
     session_id: Option<String>,
+    dom_depth: AtomicUsize,
+    manual_dom_enabled: AtomicBool,
+    needs_dom_disable: AtomicBool,
+}
+
+/// Decrements `dom_depth` on drop; if a `with_dom` future is cancelled or
+/// panics before `exit_dom` runs, marks `needs_dom_disable` so the next CDP
+/// call immediately disables `InspectorDOMAgent`.
+struct DomDepthGuard<'a> {
+    cdp: &'a StealthCdp,
+    active: bool,
+}
+
+impl Drop for DomDepthGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let prev = self.cdp.dom_depth.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 && !self.cdp.manual_dom_enabled.load(Ordering::Acquire) {
+                self.cdp.needs_dom_disable.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl StealthCdp {
     /// Connect to a browser-level (`/devtools/browser/...`) or page-level
-    /// (`/devtools/page/...`) CDP WebSocket URL and enable only `Page` and `DOM`.
+    /// (`/devtools/page/...`) CDP WebSocket URL and enable only `Page`
+    /// persistently (`DOM` is enabled strictly on demand and disabled right after).
     pub async fn connect(cdp_url: &str) -> Result<Self> {
         let (ws, _) = connect_async(cdp_url)
             .await
@@ -155,13 +183,16 @@ impl StealthCdp {
             None
         };
 
-        // Enable ONLY Page and DOM — never Runtime.enable or Network.enable.
+        // Enable ONLY Page persistently — never Runtime.enable, Network.enable,
+        // or persistent DOM.enable (which adds 2.5x–5x DOM mutation overhead).
         raw_send(&mut state, session_id.as_deref(), "Page.enable", json!({}), STEALTH_CDP_TIMEOUT).await?;
-        raw_send(&mut state, session_id.as_deref(), "DOM.enable", json!({}), STEALTH_CDP_TIMEOUT).await?;
 
         Ok(Self {
             state: Mutex::new(state),
             session_id,
+            dom_depth: AtomicUsize::new(0),
+            manual_dom_enabled: AtomicBool::new(false),
+            needs_dom_disable: AtomicBool::new(false),
         })
     }
 
@@ -175,9 +206,59 @@ impl StealthCdp {
         self.send("Page.navigate", json!({ "url": url })).await
     }
 
+    /// Run `op` inside a scoped `DOM.enable` -> `op` -> `DOM.disable` block so
+    /// multi-step DOM queries (`DOM.getDocument` -> `DOM.querySelector` ->
+    /// `DOM.getBoxModel`) share valid `nodeId`s while always disabling `DOM`
+    /// afterwards (even if `op` returns an error or is cancelled).
+    pub async fn with_dom<T, Fut>(&self, op: Fut) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        let prev = self.dom_depth.fetch_add(1, Ordering::AcqRel);
+        let mut guard = DomDepthGuard { cdp: self, active: true };
+        if prev == 0 && !self.manual_dom_enabled.load(Ordering::Acquire) {
+            let mut state = self.state.lock().await;
+            self.needs_dom_disable.store(false, Ordering::Release);
+            if let Err(e) = raw_send(
+                &mut state,
+                self.session_id.as_deref(),
+                "DOM.enable",
+                json!({}),
+                STEALTH_CDP_TIMEOUT,
+            )
+            .await
+            {
+                // DOM.enable itself failed; decrement cleanly without flagging needs_dom_disable.
+                guard.active = false;
+                self.dom_depth.fetch_sub(1, Ordering::AcqRel);
+                return Err(e);
+            }
+        }
+        let res = op.await;
+        guard.active = false;
+        let remaining = self.dom_depth.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 && !self.manual_dom_enabled.load(Ordering::Acquire) {
+            let mut state = self.state.lock().await;
+            self.needs_dom_disable.store(false, Ordering::Release);
+            let _ = raw_send(
+                &mut state,
+                self.session_id.as_deref(),
+                "DOM.disable",
+                json!({}),
+                STEALTH_CDP_TIMEOUT,
+            )
+            .await;
+        }
+        res
+    }
+
     /// Send an arbitrary CDP command and await its `result` payload.
     /// Browser-level `Browser.*` and `Target.*` commands omit `sessionId`;
     /// page-level commands (including `Page.*`, `DOM.*`, `Motion.*`) include it.
+    ///
+    /// Single `DOM.*` commands outside [`StealthCdp::with_dom`] are
+    /// automatically wrapped in `DOM.enable` -> command -> `DOM.disable` so
+    /// `InspectorDOMAgent` is never left active.
     pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
         let sid = if method.starts_with("Browser.") || method.starts_with("Target.") {
             None
@@ -185,6 +266,37 @@ impl StealthCdp {
             self.session_id.as_deref()
         };
         let mut state = self.state.lock().await;
+        if self.needs_dom_disable.swap(false, Ordering::AcqRel)
+            && self.dom_depth.load(Ordering::Acquire) == 0
+            && !self.manual_dom_enabled.load(Ordering::Acquire)
+        {
+            let _ = raw_send(
+                &mut state,
+                self.session_id.as_deref(),
+                "DOM.disable",
+                json!({}),
+                STEALTH_CDP_TIMEOUT,
+            )
+            .await;
+        }
+        if method == "DOM.enable" {
+            let res = raw_send(&mut state, sid, method, params, STEALTH_CDP_TIMEOUT).await?;
+            self.manual_dom_enabled.store(true, Ordering::Release);
+            return Ok(res);
+        }
+        if method == "DOM.disable" {
+            self.manual_dom_enabled.store(false, Ordering::Release);
+            return raw_send(&mut state, sid, method, params, STEALTH_CDP_TIMEOUT).await;
+        }
+        if method.starts_with("DOM.")
+            && self.dom_depth.load(Ordering::Acquire) == 0
+            && !self.manual_dom_enabled.load(Ordering::Acquire)
+        {
+            raw_send(&mut state, sid, "DOM.enable", json!({}), STEALTH_CDP_TIMEOUT).await?;
+            let res = raw_send(&mut state, sid, method, params, STEALTH_CDP_TIMEOUT).await;
+            let _ = raw_send(&mut state, sid, "DOM.disable", json!({}), STEALTH_CDP_TIMEOUT).await;
+            return res;
+        }
         raw_send(&mut state, sid, method, params, STEALTH_CDP_TIMEOUT).await
     }
 
@@ -318,7 +430,7 @@ mod stealth_cdp_tests {
     }
 
     #[tokio::test]
-    async fn browser_endpoint_enables_only_page_and_dom_never_runtime_or_network() {
+    async fn browser_endpoint_enables_only_page_persistently_and_scopes_dom() {
         let (url, srv) = mock_cdp_server(true).await;
         let cdp = StealthCdp::connect(&url).await.unwrap();
         assert_eq!(cdp.session_id(), Some("S1"));
@@ -336,9 +448,10 @@ mod stealth_cdp_tests {
                 "Target.getTargets",
                 "Target.attachToTarget",
                 "Page.enable",
-                "DOM.enable",
                 "Page.navigate",
+                "DOM.enable",
                 "DOM.getDocument",
+                "DOM.disable",
                 "Browser.close",
             ]
         );
@@ -349,20 +462,74 @@ mod stealth_cdp_tests {
         assert_eq!(seen[2].1.as_deref(), Some("S1"));
         assert_eq!(seen[3].1.as_deref(), Some("S1"));
         assert_eq!(seen[4].1.as_deref(), Some("S1"));
-        assert_eq!(seen[6].1, None, "Browser.close goes without sessionId");
+        assert_eq!(seen[5].1.as_deref(), Some("S1"));
+        assert_eq!(seen[6].1.as_deref(), Some("S1"));
+        assert_eq!(seen[7].1, None, "Browser.close goes without sessionId");
     }
 
     #[tokio::test]
-    async fn page_endpoint_enables_only_page_and_dom_directly() {
-        let (url, srv) = mock_cdp_server(false).await;
+    async fn page_endpoint_enables_only_page_on_connect_and_disables_dom_on_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}/devtools/page/test");
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut seen = Vec::new();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let sid = req.get("sessionId").and_then(|v| v.as_str()).map(String::from);
+                seen.push((method.clone(), sid));
+                let resp = match method.as_str() {
+                    "DOM.querySelector" => json!({ "id": id, "error": { "code": -32000, "message": "boom" } }),
+                    "DOM.getDocument" => json!({ "id": id, "result": { "root": { "nodeId": 1 } } }),
+                    "Browser.close" => {
+                        let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string())).await;
+                        break;
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string())).await;
+            }
+            seen
+        });
+
         let cdp = StealthCdp::connect(&url).await.unwrap();
         assert_eq!(cdp.session_id(), None);
         cdp.navigate("https://example.com").await.unwrap();
+        assert!(cdp.send("DOM.querySelector", json!({ "nodeId": 1, "selector": "#x" })).await.is_err());
+
+        // with_dom batches multiple DOM calls and still calls DOM.disable when the second call errors.
+        let err = cdp
+            .with_dom(async {
+                let doc = cdp.send("DOM.getDocument", json!({})).await?;
+                assert_eq!(doc["root"]["nodeId"], 1);
+                cdp.send("DOM.querySelector", json!({ "nodeId": 1, "selector": "#x" })).await
+            })
+            .await;
+        assert!(err.is_err());
         cdp.close().await.unwrap();
 
         let seen = srv.await.unwrap();
         let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(methods, vec!["Page.enable", "DOM.enable", "Page.navigate", "Browser.close"]);
+        assert_eq!(
+            methods,
+            vec![
+                "Page.enable",
+                "Page.navigate",
+                "DOM.enable",
+                "DOM.querySelector",
+                "DOM.disable",
+                "DOM.enable",
+                "DOM.getDocument",
+                "DOM.querySelector",
+                "DOM.disable",
+                "Browser.close",
+            ]
+        );
         assert!(seen.iter().all(|(_, sid)| sid.is_none()));
     }
 }

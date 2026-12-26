@@ -75,8 +75,8 @@ class WindowTest(unittest.TestCase):
         cfg = {"screen": dict(SCREEN), "window": {"outer_width": 2560, "outer_height": 1391, "inner_width": 2560,
                                                    "inner_height": 1304, "keep_focus": True}}
         screen.apply_screen_strategy(cfg, "profile")
-        self.assertEqual(cfg["window"], {"outer_width": 1920, "outer_height": 1031, "inner_width": 1920,
-                                         "inner_height": 944, "keep_focus": True})
+        self.assertEqual(cfg["window"], {"outer_width": 1920, "outer_height": 1030, "inner_width": 1920,
+                                         "inner_height": 943, "keep_focus": True})
         self.assertFalse(screen.fit_window_to_screen(cfg), "a fitted window stays")
 
     def test_a_window_that_fits_and_a_phone_are_left_alone(self):

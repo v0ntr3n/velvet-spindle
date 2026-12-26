@@ -196,6 +196,7 @@ export class ShardX {
     if (opts.randomize) {
       randomizeHardware(profile.config, profile.id);
       randomizePlatformVersion(profile.config);
+      randomizeDeviceClaims(profile.config);
     }
     const { randomize: _r, ...launchOpts } = opts;
     return this.browser.launch(profile, launchOpts);
@@ -277,12 +278,18 @@ export class ShardX {
   }
 }
 
-export { Runtime, defaultCacheDir, PUB_BASE, CHROMIUM_VERSION, hostSpec } from "./runtime.js";
+export { Runtime, defaultCacheDir, defaultLauncherConfigDir, PUB_BASE, CHROMIUM_VERSION, hostSpec } from "./runtime.js";
 export type { ProgressCb, HostSpec, Archive } from "./runtime.js";
 export { Profile, FingerprintLibrary, userDataDir, applyEngineVersion, applyRealGpu, configUsesRealGpu } from "./profile.js";
-export { Browser, BrowserSession, validIanaTimezone, buildBrowserEnv, buildLaunchArgs } from "./browser.js";
+export {
+  Browser, BrowserSession, validIanaTimezone, buildBrowserEnv, buildLaunchArgs, engineConfig,
+  prewarmGpuShaderCache, prewarmGpuShaderCacheFrom, SHADER_CACHE_SUBDIRS, SHADER_CACHE_META_FILE,
+} from "./browser.js";
 export type { LaunchOptions, BuildLaunchArgsInput, WebRtcMode, ScreenMode } from "./browser.js";
-export { parseProxy, probeProxy, probeTls, probeUdp, probeUdpReach, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach } from "./proxy.js";
+export {
+  parseProxy, probeProxy, probeTls, probeUdp, probeUdpReach, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach,
+  isReachableRelayIp, resolveSocks5BindHost,
+} from "./proxy.js";
 export type { ParsedProxy, TlsReach, UdpReach } from "./proxy.js";
 export { checksProxyRoots, PROXY_TLS_MARKER } from "./engineCaps.js";
 export {
@@ -291,7 +298,7 @@ export {
 export type { ProxyTlsOptions, ProxyTlsSticky, ProxyTlsTrust } from "./proxyTls.js";
 export {
   randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, randomizePlatformVersionForHost,
-  settlePlatformVersion, settlePlatformVersionForHost, x86CoresFor,
+  settlePlatformVersion, settlePlatformVersionForHost, x86CoresFor, normalizePlatform,
   claimsWindows10, dropWindows11WebGpuFeatures, hostWindowsBuild, isWindows10HostBuild, parseWindowsReleaseBuild,
   MAC_HW_CONFIGS, X86_CORES,
   MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS,
@@ -303,10 +310,21 @@ export {
 export type { Size } from "./host.js";
 export { applyScreenStrategy, applyScreenStrategyWithHost, defaultScreenModeFor, fillWindowFromScreen, fitWindowToScreen, realScreenWindowSize } from "./screen.js";
 export type { ScreenStrategy } from "./screen.js";
-export { geoCheckVia } from "./geo.js";
-export type { GeoInfo, GeoProvider } from "./geo.js";
-export { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
+export { geoCheckVia, providerChain } from "./geo.js";
+export type { GeoInfo, GeoProvider, GeoJsonFetcher } from "./geo.js";
+export { hasAutoFields, resolveAutoFields, alignSpeechDefaultVoice, hostLocaleFrom, ANDROID_TTS_VOICES } from "./autoResolve.js";
 export type { GeoLookup } from "./autoResolve.js";
+export {
+  sanitizeFingerprintConfig,
+  windowsMinTaskbarHeight,
+  DESKTOP_OUTER_HEIGHT_MARGIN,
+  ADRENO_DESKTOP_WEBGPU_PREFIX,
+  ADRENO_DESKTOP_WEBGL_EXTENSIONS,
+  ANDROID_GREASE_BRAND,
+  ANDROID_GREASE_VERSION,
+  ANDROID_GREASE_FULL_VERSION,
+} from "./sanitize.js";
+export { seedWidevineFromLauncher } from "./widevine.js";
 export { Motion } from "./motion.js";
 export type { MouseButton, ScreenAngle, OrientationResult } from "./motion.js";
 export { StealthCdp } from "./stealthCdp.js";

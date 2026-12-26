@@ -38,10 +38,28 @@ from contextlib import asynccontextmanager
 
 from patchright.async_api import Browser as PatchrightBrowser, async_playwright
 
-from .auto_resolve import has_auto_fields, resolve_auto_fields
-from .browser import Browser, BrowserSession, build_browser_env, build_launch_args, valid_iana_timezone
+from .auto_resolve import (
+    ANDROID_TTS_VOICES,
+    align_speech_default_voice,
+    has_auto_fields,
+    host_locale_from,
+    resolve_auto_fields,
+    windows_tz_to_iana,
+)
+from .browser import (
+    SHADER_CACHE_META_FILE,
+    SHADER_CACHE_SUBDIRS,
+    Browser,
+    BrowserSession,
+    build_browser_env,
+    build_launch_args,
+    engine_config,
+    prewarm_gpu_shader_cache,
+    prewarm_gpu_shader_cache_from,
+    valid_iana_timezone,
+)
 from .engine_caps import checks_proxy_roots
-from .geo import GeoInfo, geo_check_via
+from .geo import GeoInfo, geo_check_via, provider_chain
 from .motion import Motion
 from .stealth_cdp import StealthCdp
 from .host import (
@@ -52,8 +70,18 @@ from .host import (
     host_screen_size,
 )
 from .profile import FingerprintLibrary, Profile, apply_real_gpu, config_uses_real_gpu
-from .proxy import (ParsedProxy, TlsReach, UdpReach, parse_proxy, probe_proxy, probe_tls, probe_udp,
-                    probe_udp_reach)
+from .proxy import (
+    ParsedProxy,
+    TlsReach,
+    UdpReach,
+    is_reachable_relay_ip,
+    parse_proxy,
+    probe_proxy,
+    probe_tls,
+    probe_udp,
+    probe_udp_reach,
+    resolve_socks5_bind_host,
+)
 from .randomize import (
     WINDOWS_11_FIRST_BUILD,
     WINDOWS11_WEBGPU_FEATURES,
@@ -61,6 +89,7 @@ from .randomize import (
     drop_windows11_webgpu_features,
     host_windows_build,
     is_windows_10_host_build,
+    normalize_platform,
     parse_windows_version_build,
     randomize_device_claims,
     randomize_hardware,
@@ -70,7 +99,18 @@ from .randomize import (
     settle_platform_version_for_host,
     x86_cores_for,
 )
-from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, remove_profile_dir
+from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, default_launcher_config_dir, remove_profile_dir
+from .sanitize import (
+    ADRENO_DESKTOP_WEBGL_EXTENSIONS,
+    ADRENO_DESKTOP_WEBGPU_PREFIX,
+    ANDROID_GREASE_BRAND,
+    ANDROID_GREASE_FULL_VERSION,
+    ANDROID_GREASE_VERSION,
+    DESKTOP_OUTER_HEIGHT_MARGIN,
+    sanitize_fingerprint_config,
+    windows_min_taskbar_height,
+)
+from .widevine import seed_widevine_from_launcher
 from .screen import (
     apply_screen_strategy,
     apply_screen_strategy_with_host,
@@ -251,6 +291,7 @@ class ShardX:
         if randomize:
             randomize_hardware(profile.config, profile_id=profile.id)
             randomize_platform_version(profile.config)
+            randomize_device_claims(profile.config)
         return self._browser.launch(profile, **kwargs)
 
     @asynccontextmanager
@@ -344,22 +385,29 @@ class ShardX:
 
 __all__ = [
     "ShardX",
-    "Runtime", "RUNTIME_DIR", "apply_engine_version",
+    "Runtime", "RUNTIME_DIR", "apply_engine_version", "default_launcher_config_dir",
     "Profile", "FingerprintLibrary", "apply_real_gpu", "config_uses_real_gpu",
     "Browser", "BrowserSession", "valid_iana_timezone", "build_browser_env", "build_launch_args",
+    "engine_config", "prewarm_gpu_shader_cache", "prewarm_gpu_shader_cache_from",
+    "SHADER_CACHE_SUBDIRS", "SHADER_CACHE_META_FILE",
     "WINDOWS_11_FIRST_BUILD", "WINDOWS11_WEBGPU_FEATURES",
-    "claims_windows10", "drop_windows11_webgpu_features",
+    "claims_windows10", "drop_windows11_webgpu_features", "normalize_platform",
     "host_windows_build", "is_windows_10_host_build", "parse_windows_version_build",
     "randomize_device_claims", "randomize_hardware",
     "randomize_platform_version", "randomize_platform_version_for_host",
     "settle_platform_version", "settle_platform_version_for_host", "x86_cores_for",
     "ParsedProxy", "UdpReach", "TlsReach", "parse_proxy", "probe_udp", "probe_udp_reach", "probe_tls",
-    "probe_proxy",
+    "probe_proxy", "is_reachable_relay_ip", "resolve_socks5_bind_host",
     "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size", "host_screen_scale",
     "apply_screen_strategy", "apply_screen_strategy_with_host", "default_mode_for",
     "fill_window_from_screen", "fit_window_to_screen", "real_screen_window_size",
-    "GeoInfo", "geo_check_via",
-    "has_auto_fields", "resolve_auto_fields",
+    "GeoInfo", "geo_check_via", "provider_chain",
+    "has_auto_fields", "resolve_auto_fields", "align_speech_default_voice", "host_locale_from", "windows_tz_to_iana",
+    "ANDROID_TTS_VOICES",
+    "sanitize_fingerprint_config", "windows_min_taskbar_height",
+    "DESKTOP_OUTER_HEIGHT_MARGIN", "ADRENO_DESKTOP_WEBGPU_PREFIX", "ADRENO_DESKTOP_WEBGL_EXTENSIONS",
+    "ANDROID_GREASE_BRAND", "ANDROID_GREASE_VERSION", "ANDROID_GREASE_FULL_VERSION",
+    "seed_widevine_from_launcher",
     "Motion",
     "StealthCdp",
     "checks_proxy_roots",

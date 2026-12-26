@@ -44,7 +44,7 @@ def _load(name):
 
 for _m in (
     "host", "languages", "proxy_tls", "engine_caps", "proxy", "geo",
-    "auto_resolve", "randomize", "runtime", "profile", "screen", "widevine",
+    "auto_resolve", "randomize", "runtime", "profile", "sanitize", "screen", "widevine",
     "motion", "stealth_cdp", "browser",
 ):
     _load(_m)
@@ -97,15 +97,15 @@ class AntiBotParityTest(unittest.TestCase):
         self.assertEqual(cfg["window"], {
             "keep_focus": True,
             "outer_width": 1920,
-            "outer_height": 1079,
+            "outer_height": 1078,
             "inner_width": 1920,
-            "inner_height": 992,
+            "inner_height": 991,
         })
         self.assertFalse(screen_mod.fill_window_from_screen(cfg))
-        self.assertEqual(screen_mod.real_screen_window_size(cfg), (1920, 1079))
+        self.assertEqual(screen_mod.real_screen_window_size(cfg), (1920, 1078))
         self.assertEqual(
             screen_mod.real_screen_window_size({"screen": {"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040}}),
-            (1920, 1039),
+            (1920, 1038),
         )
         self.assertTrue(screen_mod.apply_screen_strategy_with_host(copy.deepcopy(cfg), "use_host", (1920, 1080), 1.0))
         self.assertFalse(screen_mod.apply_screen_strategy_with_host(copy.deepcopy(cfg), "use_host", None, None))
@@ -134,7 +134,9 @@ class AntiBotParityTest(unittest.TestCase):
         self.assertIn("--ozone-platform=x11", argv)
         self.assertIn("--hide-crash-restore-bubble", argv)
         self.assertNotIn("--restore-last-session", argv)
+        self.assertNotIn("--disable-features=WebGPUService", argv)
         self.assertNotIn("--disable-features=WebGPU", argv)
+        self.assertIn("--shardx-camera", argv)
 
         # Extra args override avoids duplicate --window-size / --ozone-platform.
         custom = browser_mod.build_launch_args(
@@ -164,7 +166,7 @@ class AntiBotParityTest(unittest.TestCase):
         self.assertFalse(any(a.startswith("--window-size") for a in no_host))
         self.assertNotIn("--ozone-platform=x11", no_host)
 
-        # use_real_gpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPU.
+        # use_real_gpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPUService.
         win.use_real_gpu()
         self.assertTrue(win.uses_real_gpu)
         self.assertNotIn("webgl", win.config)
@@ -178,9 +180,10 @@ class AntiBotParityTest(unittest.TestCase):
             use_real_screen=False,
             use_real_gpu=True,
         )
+        self.assertNotIn("--disable-features=WebGPUService", rg_argv)
         self.assertNotIn("--disable-features=WebGPU", rg_argv)
 
-        # Without real_gpu, a Windows profile lacking webgpu still gets --disable-features=WebGPU.
+        # Without real_gpu, a Windows profile lacking webgpu gets --disable-features=WebGPUService.
         no_gpu_win = profile_mod.Profile({"navigator": {"platform": "Windows"}}, id="p2")
         disabled_wgpu = browser_mod.build_launch_args(
             binary_path="/bin/chrome",
@@ -191,7 +194,8 @@ class AntiBotParityTest(unittest.TestCase):
             use_real_gpu=False,
             cdp=False,
         )
-        self.assertIn("--disable-features=WebGPU", disabled_wgpu)
+        self.assertIn("--disable-features=WebGPUService", disabled_wgpu)
+        self.assertNotIn("--disable-features=WebGPU", disabled_wgpu)
         self.assertNotIn("--remote-debugging-port=0", disabled_wgpu)
         self.assertNotIn("--shardx-automation", disabled_wgpu)
 
@@ -203,9 +207,27 @@ class AntiBotParityTest(unittest.TestCase):
             use_real_screen=False,
             use_real_gpu=False,
             cdp=True,
+            camera=False,
         )
         self.assertIn("--remote-debugging-port=0", cdp_argv)
+        self.assertNotIn("--remote-allow-origins=*", cdp_argv)
         self.assertIn("--shardx-automation", cdp_argv)
+        self.assertNotIn("--shardx-camera", cdp_argv)
+
+        # Operator extra_args `--disable-features=...` merges WebGPUService instead of clobbering it.
+        merged_argv = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=no_gpu_win,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            extra_args=["--disable-features=TranslateUI"],
+        )
+        self.assertEqual(
+            [a for a in merged_argv if a.startswith("--disable-features=")],
+            ["--disable-features=TranslateUI,WebGPUService"],
+        )
         self.assertNotIn("--hide-crash-restore-bubble", cdp_argv)
 
     def test_adopt_library_fields_forces_linux_webauthn_uvpa_false(self):

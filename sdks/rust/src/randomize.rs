@@ -55,12 +55,31 @@ pub fn mac_hw_configs(profile_id: &str) -> Option<&'static [(u64, u64)]> {
     })
 }
 
-fn platform_of(cfg: &Value) -> String {
-    cfg.get("navigator")
+/// Normalize `navigator.platform` aliases (e.g. `"Win32"`, `"MacIntel"`,
+/// `"Linux x86_64"`, `"Linux armv81"`) to canonical OS names (`"Windows"`,
+/// `"macOS"`, `"Linux"`, `"Android"`, or `""`). Mirrors `os_of` in the launcher.
+pub fn normalize_platform(platform: &str) -> &'static str {
+    let p = platform.trim().to_ascii_lowercase();
+    if p.starts_with("android") || p.starts_with("linux arm") {
+        "Android"
+    } else if p.starts_with("linux") || p.starts_with("x11") {
+        "Linux"
+    } else if p.starts_with("win") {
+        "Windows"
+    } else if p.starts_with("mac") || p == "darwin" || p == "osx" {
+        "macOS"
+    } else {
+        ""
+    }
+}
+
+fn platform_of(cfg: &Value) -> &'static str {
+    let raw = cfg
+        .get("navigator")
         .and_then(|n| n.get("platform"))
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    normalize_platform(raw)
 }
 
 fn ensure_obj<'a>(cfg: &'a mut Value, key: &str) -> &'a mut serde_json::Map<String, Value> {
@@ -197,7 +216,7 @@ pub fn randomize_platform_version_for_host(cfg: &mut Value, host_win_build: Opti
     let v: String = if plat == "Windows" && is_windows_10_host_build(host_win_build) {
         "10.0.0".to_string()
     } else {
-        let pool: Vec<&str> = match plat.as_str() {
+        let pool: Vec<&str> = match plat {
             "macOS" => {
                 let first = mac_first_major(cfg);
                 MACOS_PLATFORM_VERSIONS
@@ -262,7 +281,7 @@ pub fn settle_platform_version_for_host(cfg: &mut Value, host_win_build: Option<
     let current = current_version(cfg);
     let plat = platform_of(cfg);
     let win10_host = plat == "Windows" && is_windows_10_host_build(host_win_build);
-    let want = match plat.as_str() {
+    let want = match plat {
         "Windows" => {
             let s = settled_windows(&current);
             if win10_host && major_of(s).map_or(true, |m| m >= 13) {
@@ -282,7 +301,9 @@ pub fn settle_platform_version_for_host(cfg: &mut Value, host_win_build: Option<
             changed = true;
         }
     }
-    if win10_host && drop_windows11_webgpu_features(cfg) {
+    // Always strip Windows 11-only WebGPU features on any Windows 10 profile
+    // (guards on claims_windows10), regardless of the host OS.
+    if drop_windows11_webgpu_features(cfg) {
         changed = true;
     }
     changed
@@ -370,7 +391,7 @@ pub fn randomize_device_claims(cfg: &mut Value) {
         .to_string();
     // Rate of the default output device; uvpa = Windows Hello / Touch ID or
     // iCloud Keychain, none on Linux.
-    let (rate, uvpa): (&[(u64, u32)], &[(bool, u32)]) = match plat.as_str() {
+    let (rate, uvpa): (&[(u64, u32)], &[(bool, u32)]) = match plat {
         "Windows" => (&[(48000, 76), (44100, 24)], &[(true, 90), (false, 10)]),
         "macOS" if renderer.contains("Apple") => (&[(48000, 60), (44100, 40)], &[(true, 98), (false, 2)]),
         "macOS" => (&[(44100, 75), (48000, 25)], &[(true, 98), (false, 2)]),

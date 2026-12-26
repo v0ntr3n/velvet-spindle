@@ -253,6 +253,100 @@ struct NewFingerprintQuery {
     real_gpu: Option<bool>,
 }
 
+/// Extract the safe, non-sensitive `_meta` fields from a fingerprint JSON map
+/// (`gpu_preset_id`, `screen_custom`, `android_media`, `real_gpu`) so API calls
+/// preserve template provenance and GPU/display preferences without accepting
+/// internal fields (`id`, `rev`, `lock`, `temporary`, etc.).
+fn safe_meta_fields(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let Some(meta) = cfg.get("_meta").and_then(Value::as_object) else {
+        return out;
+    };
+    if let Some(id) = meta
+        .get("gpu_preset_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("gpu_preset_id".into(), json!(id));
+    }
+    for flag in ["screen_custom", "android_media", "real_gpu"] {
+        if meta.get(flag).and_then(Value::as_bool) == Some(true) {
+            out.insert(flag.into(), json!(true));
+        }
+    }
+    out
+}
+
+/// Restore missing `webgl` / `webgpu` blocks when transitioning `real_gpu` off
+/// (`true -> false`), pulling from `gpu_preset_id`'s library template first and
+/// falling back to a host-compatible template for the profile's OS if absent.
+fn restore_gpu_blocks(
+    cfg: &mut serde_json::Map<String, Value>,
+    gpu_preset_id: &mut Option<String>,
+) {
+    let from_preset = gpu_preset_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| crate::runtime::retired_successor(id).unwrap_or(id))
+        .and_then(|id| crate::fingerprints::get(id).ok().flatten());
+
+    let (entry, used_fallback) = match from_preset {
+        Some(e) => (e, false),
+        None => {
+            let Ok(all) = crate::fingerprints::list_all() else {
+                return;
+            };
+            if all.is_empty() {
+                return;
+            }
+            let target_os = if space::profile::claims_mobile(cfg) {
+                Some("Android".to_string())
+            } else {
+                cfg.get("navigator")
+                    .and_then(|n| n.get("platform"))
+                    .and_then(Value::as_str)
+                    .map(space::templates::os_of)
+                    .filter(|s| !s.is_empty())
+            };
+            let host_os = crate::host_platform();
+            let host_caps = crate::gpu_caps::cached_host_caps();
+            if host_caps.is_none() {
+                crate::gpu_caps::spawn_background_probe();
+            }
+            let pool = filter_fingerprint_candidates(
+                &all,
+                target_os.as_deref(),
+                &host_os,
+                host_caps.as_ref(),
+            );
+            let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
+            (pool[idx].clone(), true)
+        }
+    };
+
+    let mut restored = false;
+    if !cfg.contains_key("webgl") {
+        if let Some(webgl) = entry.payload.get("webgl") {
+            cfg.insert("webgl".into(), webgl.clone());
+            restored = true;
+        }
+    }
+    if !cfg.contains_key("webgpu") {
+        if let Some(webgpu) = entry.payload.get("webgpu") {
+            cfg.insert("webgpu".into(), webgpu.clone());
+            restored = true;
+        }
+    }
+    if restored {
+        crate::platform_version::drop_windows11_webgpu_features(cfg);
+        if used_fallback {
+            *gpu_preset_id = Some(entry.id);
+        }
+    }
+}
+
 /// Apply canonical real-GPU passthrough to a fingerprint config map: strips
 /// spoofed `webgl`/`webgpu` blocks so the browser answers with the host GPU
 /// natively, and records `_meta.real_gpu = true` (matching `form.ts` and
@@ -286,7 +380,11 @@ async fn new_fingerprint_impl(platform: Option<String>, real_gpu: Option<bool>) 
     let fid = random_fingerprint_for(platform.as_deref())?;
     let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let safe = safe_meta_fields(&cfg);
     cfg.remove("_meta");
+    if !safe.is_empty() {
+        cfg.insert("_meta".into(), Value::Object(safe));
+    }
     if real_gpu == Some(true) {
         apply_real_gpu(&mut cfg);
     }
@@ -322,11 +420,8 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
         .as_object()
         .cloned()
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`fingerprint` must be an object"))?;
-    let fp_real_gpu = cfg
-        .get("_meta")
-        .and_then(|m| m.get("real_gpu"))
-        .and_then(Value::as_bool)
-        == Some(true);
+    let mut safe = safe_meta_fields(&cfg);
+    let fp_real_gpu = safe.remove("real_gpu").and_then(|v| v.as_bool()) == Some(true);
     let use_real_gpu = body.real_gpu.unwrap_or(fp_real_gpu);
     cfg.remove("_meta");
     if let Some(n) = body.name.as_ref() {
@@ -345,6 +440,11 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
     };
     space::profile::check_create(door, t, &folder, &made).map_err(fail(StatusCode::FORBIDDEN))?;
     let mut meta = json!({ "id": "", "folder": folder });
+    if let Some(obj) = meta.as_object_mut() {
+        for (k, v) in safe {
+            obj.insert(k, v);
+        }
+    }
     if let Some(c) = body.color.as_ref().filter(|c| !c.is_empty()) {
         meta["color"] = json!(c);
     }
@@ -375,6 +475,15 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
         meta["real_gpu"] = json!(true);
         cfg.remove("webgl");
         cfg.remove("webgpu");
+    } else if fp_real_gpu && (!cfg.contains_key("webgl") || !cfg.contains_key("webgpu")) {
+        let mut preset_id = meta
+            .get("gpu_preset_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        restore_gpu_blocks(&mut cfg, &mut preset_id);
+        if let Some(id) = preset_id {
+            meta["gpu_preset_id"] = json!(id);
+        }
     }
     cfg.insert("_meta".into(), meta);
 
@@ -429,6 +538,8 @@ async fn create_temporary(Extension(t): Extension<Ticket>, Json(body): Json<Temp
     };
     let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let mut safe = safe_meta_fields(&cfg);
+    safe.remove("real_gpu");
     cfg.remove("_meta");
     if let Some(n) = body.name.as_ref() {
         cfg.insert("name".into(), json!(n));
@@ -442,6 +553,11 @@ async fn create_temporary(Extension(t): Extension<Ticket>, Json(body): Json<Temp
         apply_refresh_rate(&mut cfg, hz).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     }
     let mut meta = json!({ "id": "", "folder": body.folder.unwrap_or_default(), "temporary": true });
+    if let Some(obj) = meta.as_object_mut() {
+        for (k, v) in safe {
+            obj.insert(k, v);
+        }
+    }
     if body.real_gpu == Some(true) {
         meta["real_gpu"] = json!(true);
         cfg.remove("webgl");
@@ -603,6 +719,8 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
         _ => space::profile::fetch_for_edit(&t, &id).await.map_err(fail(StatusCode::NOT_FOUND))?,
     };
     let mut inline_proxy = false;
+    let was_real_gpu = stored.meta.real_gpu;
+    let has_fingerprint_override = body.fingerprint.is_some();
 
     let mut fp_real_gpu = None;
     if let Some(fp) = body.fingerprint {
@@ -610,13 +728,24 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
             .as_object()
             .cloned()
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`fingerprint` must be an object"))?;
-        if cfg
-            .get("_meta")
-            .and_then(|m| m.get("real_gpu"))
-            .and_then(Value::as_bool)
-            == Some(true)
-        {
-            fp_real_gpu = Some(true);
+        if let Some(meta) = cfg.get("_meta").and_then(Value::as_object) {
+            if let Some(gid) = meta
+                .get("gpu_preset_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                stored.meta.gpu_preset_id = Some(gid.to_string());
+            }
+            if let Some(sc) = meta.get("screen_custom").and_then(Value::as_bool) {
+                stored.meta.screen_custom = sc;
+            }
+            if let Some(am) = meta.get("android_media").and_then(Value::as_bool) {
+                stored.meta.android_media = am;
+            }
+            if let Some(rg) = meta.get("real_gpu").and_then(Value::as_bool) {
+                fp_real_gpu = Some(rg);
+            }
         }
         cfg.remove("_meta");
         crate::icu_locale_follows_language(&stored.config, &mut cfg);
@@ -665,6 +794,11 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
         if real_gpu {
             stored.config.remove("webgl");
             stored.config.remove("webgpu");
+        } else if (was_real_gpu || fp_real_gpu == Some(true) || !stored.config.contains_key("webgl"))
+            && (!stored.config.contains_key("webgl")
+                || (!stored.config.contains_key("webgpu") && !has_fingerprint_override))
+        {
+            restore_gpu_blocks(&mut stored.config, &mut stored.meta.gpu_preset_id);
         }
     }
     // Checked before anything is saved: an unknown tag changes nothing.
@@ -1509,11 +1643,12 @@ async fn list_folders() -> ApiResult {
 
 /// Normalize platform string to library tag vocabulary.
 fn normalize_platform(p: &str) -> String {
+    let os = space::templates::os_of(p);
+    if !os.is_empty() {
+        return os;
+    }
     match p.trim().to_lowercase().as_str() {
-        "windows" | "win" => "Windows".into(),
-        "linux" => "Linux".into(),
-        "mac" | "macos" | "osx" | "darwin" => "macOS".into(),
-        "android" | "phone" | "mobile" => "Android".into(),
+        "phone" | "mobile" => "Android".into(),
         other => other.to_string(),
     }
 }
@@ -1524,7 +1659,7 @@ fn normalize_platform(p: &str) -> String {
 /// - Tier 2: `compatible && !subgroup_mismatch`
 /// - Tier 3: `compatible`
 /// - Tier 4: all candidates (never empty when `items` is non-empty)
-fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
+pub(crate) fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
     let t1: Vec<&T> = items
         .iter()
         .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch)
@@ -1555,7 +1690,7 @@ fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&
 /// Filter library templates for `platform` (defaulting to `host_os`), preferring
 /// host-GPU-compatible templates via `select_compat_tier` whenever cached
 /// `HostGlCaps` are available AND the target platform matches `host_os`.
-fn filter_fingerprint_candidates<'a>(
+pub(crate) fn filter_fingerprint_candidates<'a>(
     all: &'a [crate::fingerprints::LibraryEntry],
     platform: Option<&str>,
     host_os: &str,
@@ -1563,17 +1698,17 @@ fn filter_fingerprint_candidates<'a>(
 ) -> Vec<&'a crate::fingerprints::LibraryEntry> {
     let want = platform
         .map(normalize_platform)
-        .unwrap_or_else(|| host_os.to_string());
+        .unwrap_or_else(|| normalize_platform(host_os));
     let matching: Vec<&crate::fingerprints::LibraryEntry> = all
         .iter()
-        .filter(|e| e.platform.eq_ignore_ascii_case(&want))
+        .filter(|e| normalize_platform(&e.platform).eq_ignore_ascii_case(&want))
         .collect();
     let pool: Vec<&crate::fingerprints::LibraryEntry> = if matching.is_empty() {
         all.iter().collect()
     } else {
         matching
     };
-    let Some(caps) = host_caps.filter(|_| want.eq_ignore_ascii_case(host_os)) else {
+    let Some(caps) = host_caps.filter(|_| want.eq_ignore_ascii_case(&normalize_platform(host_os))) else {
         return pool;
     };
     let evaluated: Vec<(&crate::fingerprints::LibraryEntry, crate::gpu_caps::Compat)> = pool
@@ -1584,7 +1719,8 @@ fn filter_fingerprint_candidates<'a>(
 }
 
 /// Random fingerprint id for platform (host OS when None); prefers host-GPU-compatible
-/// templates when cached caps exist for the host OS, and falls back to all.
+/// templates when cached caps exist for the host OS, and triggers a non-blocking
+/// background probe when cached caps are not populated yet.
 fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     let all = crate::fingerprints::list_all()
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -1593,6 +1729,9 @@ fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     }
     let host_os = crate::host_platform();
     let host_caps = crate::gpu_caps::cached_host_caps();
+    if host_caps.is_none() {
+        crate::gpu_caps::spawn_background_probe();
+    }
     let pool = filter_fingerprint_candidates(&all, platform, &host_os, host_caps.as_ref());
     let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
     Ok(pool[idx].id.clone())
@@ -2837,42 +2976,56 @@ mod tests {
         )
         .unwrap();
 
-        // 1. GET /fingerprint/new/windows (default & real_gpu=false) keeps webgl/webgpu and omits _meta.
+        // 1. GET /fingerprint/new/windows (default & real_gpu=false) keeps webgl/webgpu and preserves safe _meta.gpu_preset_id.
         let (status, _, normal) = authed("GET", "/fingerprint/new/windows", None).await;
         assert_eq!(status, StatusCode::OK, "{normal}");
         assert!(normal["fingerprint"].get("webgl").is_some(), "{normal}");
         assert!(normal["fingerprint"].get("webgpu").is_some(), "{normal}");
-        assert!(normal["fingerprint"].get("_meta").is_none(), "{normal}");
+        assert_eq!(normal["fingerprint"]["_meta"], json!({ "gpu_preset_id": "win-test-gpu" }), "{normal}");
 
         let (status, _, false_q) = authed("GET", "/fingerprint/new/windows?real_gpu=false", None).await;
         assert_eq!(status, StatusCode::OK, "{false_q}");
         assert!(false_q["fingerprint"].get("webgl").is_some(), "{false_q}");
-        assert!(false_q["fingerprint"].get("_meta").is_none(), "{false_q}");
+        assert_eq!(false_q["fingerprint"]["_meta"], json!({ "gpu_preset_id": "win-test-gpu" }), "{false_q}");
 
-        // 2. GET /fingerprint/new/windows?real_gpu=true & /fingerprint/new?real_gpu=true strip webgl/webgpu and set _meta.real_gpu = true.
+        // 2. GET /fingerprint/new/windows?real_gpu=true & /fingerprint/new?real_gpu=true strip webgl/webgpu and set _meta.real_gpu = true + keep gpu_preset_id.
         for path in ["/fingerprint/new/windows?real_gpu=true", "/fingerprint/new?real_gpu=true"] {
             let (status, _, got) = authed("GET", path, None).await;
             assert_eq!(status, StatusCode::OK, "{path}: {got}");
             assert!(got["fingerprint"].get("webgl").is_none(), "{path}: webgl must be stripped");
             assert!(got["fingerprint"].get("webgpu").is_none(), "{path}: webgpu must be stripped");
             assert_eq!(got["fingerprint"]["_meta"]["real_gpu"], json!(true), "{path}: {got}");
+            assert_eq!(got["fingerprint"]["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{path}: {got}");
         }
 
-        // 3. POST /profiles with real_gpu: true strips webgl/webgpu and persists _meta.real_gpu = true.
+        // 3. POST /profiles with real_gpu: true strips webgl/webgpu and persists _meta.real_gpu = true + safe _meta fields.
+        let mut custom_fp = normal["fingerprint"].clone();
+        custom_fp["_meta"] = json!({
+            "gpu_preset_id": "win-test-gpu",
+            "screen_custom": true,
+            "android_media": true,
+            "id": "smuggled-id",
+            "temporary": true,
+        });
         let (status, _, made) = authed(
             "POST",
             "/profiles",
-            Some(json!({ "name": "DirectRealGpu", "real_gpu": true, "fingerprint": normal["fingerprint"] })),
+            Some(json!({ "name": "DirectRealGpu", "real_gpu": true, "fingerprint": custom_fp })),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{made}");
         let id1 = made["id"].as_str().unwrap();
+        assert_ne!(id1, "smuggled-id");
         let (_, _, stored1) = authed("GET", &format!("/profiles/{id1}"), None).await;
         assert_eq!(stored1["_meta"]["real_gpu"], json!(true), "{stored1}");
+        assert_eq!(stored1["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{stored1}");
+        assert_eq!(stored1["_meta"]["screen_custom"], json!(true), "{stored1}");
+        assert_eq!(stored1["_meta"]["android_media"], json!(true), "{stored1}");
+        assert!(stored1["_meta"].get("temporary").is_none(), "{stored1}");
         assert!(stored1.get("webgl").is_none(), "{stored1}");
         assert!(stored1.get("webgpu").is_none(), "{stored1}");
 
-        // 4. POST /profiles inherits _meta.real_gpu from a fingerprint returned by GET /fingerprint/new?real_gpu=true.
+        // 4. POST /profiles inherits _meta.real_gpu + gpu_preset_id from GET /fingerprint/new?real_gpu=true.
         let (_, _, rg_fp) = authed("GET", "/fingerprint/new/windows?real_gpu=true", None).await;
         let (status, _, made2) = authed(
             "POST",
@@ -2884,9 +3037,10 @@ mod tests {
         let id2 = made2["id"].as_str().unwrap();
         let (_, _, stored2) = authed("GET", &format!("/profiles/{id2}"), None).await;
         assert_eq!(stored2["_meta"]["real_gpu"], json!(true), "{stored2}");
+        assert_eq!(stored2["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{stored2}");
         assert!(stored2.get("webgl").is_none(), "{stored2}");
 
-        // Explicit real_gpu: false overrides fingerprint._meta.real_gpu: true.
+        // Explicit real_gpu: false overrides fingerprint._meta.real_gpu: true AND restores webgl/webgpu.
         let (status, _, made3) = authed(
             "POST",
             "/profiles",
@@ -2897,8 +3051,11 @@ mod tests {
         let id3 = made3["id"].as_str().unwrap();
         let (_, _, stored3) = authed("GET", &format!("/profiles/{id3}"), None).await;
         assert!(stored3["_meta"].get("real_gpu").is_none(), "{stored3}");
+        assert_eq!(stored3["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{stored3}");
+        assert_eq!(stored3["webgl"]["renderer"], json!("ANGLE (AMD, Radeon 0x1638)"), "{stored3}");
+        assert_eq!(stored3["webgpu"]["architecture"], json!("gcn-5"), "{stored3}");
 
-        // 5. POST /profiles/temporary with real_gpu: true strips webgl/webgpu and persists _meta.real_gpu = true.
+        // 5. POST /profiles/temporary preserves gpu_preset_id alongside real_gpu.
         let (status, _, temp_rg) = authed(
             "POST",
             "/profiles/temporary",
@@ -2909,6 +3066,7 @@ mod tests {
         let temp_rg_id = temp_rg["id"].as_str().unwrap();
         let temp_rg_stored = space::profile::load_raw(temp_rg_id).unwrap();
         assert!(temp_rg_stored.meta.real_gpu);
+        assert_eq!(temp_rg_stored.meta.gpu_preset_id.as_deref(), Some("win-test-gpu"));
         assert!(temp_rg_stored.config.get("webgl").is_none());
         assert!(temp_rg_stored.config.get("webgpu").is_none());
 
@@ -2921,10 +3079,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{temp_norm}");
         let temp_norm_stored = space::profile::load_raw(temp_norm["id"].as_str().unwrap()).unwrap();
         assert!(!temp_norm_stored.meta.real_gpu);
+        assert_eq!(temp_norm_stored.meta.gpu_preset_id.as_deref(), Some("win-test-gpu"));
         assert!(temp_norm_stored.config.get("webgl").is_some());
         assert!(temp_norm_stored.config.get("webgpu").is_some());
 
-        // 6. PATCH /profiles/:id with real_gpu: true strips webgl/webgpu and sets _meta.real_gpu = true.
+        // 6. PATCH /profiles/:id with real_gpu: true -> false restores webgl/webgpu from gpu_preset_id.
         let (status, _, made_edit) = authed(
             "POST",
             "/profiles",
@@ -2941,8 +3100,68 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{edited}");
         assert_eq!(edited["_meta"]["real_gpu"], json!(true), "{edited}");
+        assert_eq!(edited["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{edited}");
         assert!(edited.get("webgl").is_none(), "{edited}");
         assert!(edited.get("webgpu").is_none(), "{edited}");
+
+        let (status, _, restored) = authed(
+            "PATCH",
+            &format!("/profiles/{edit_id}"),
+            Some(json!({ "real_gpu": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{restored}");
+        assert!(restored["_meta"].get("real_gpu").is_none(), "{restored}");
+        assert_eq!(restored["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{restored}");
+        assert_eq!(restored["webgl"]["renderer"], json!("ANGLE (AMD, Radeon 0x1638)"), "{restored}");
+        assert_eq!(restored["webgpu"]["architecture"], json!("gcn-5"), "{restored}");
+
+        // 7. PATCH real_gpu: true -> false when gpu_preset_id is absent falls back to a compatible template
+        //    and preserves safe _meta fields on fingerprint patches.
+        let (status, _, no_preset) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({
+                "name": "NoPresetRealGpu",
+                "real_gpu": true,
+                "fingerprint": {
+                    "navigator": { "platform": "Win32", "platform_version": "10.0.0" },
+                    "client_hints": { "platform_version": "10.0.0" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{no_preset}");
+        let np_id = no_preset["id"].as_str().unwrap();
+        let (status, _, np_restored) = authed(
+            "PATCH",
+            &format!("/profiles/{np_id}"),
+            Some(json!({ "real_gpu": false })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{np_restored}");
+        assert!(np_restored["_meta"].get("real_gpu").is_none(), "{np_restored}");
+        assert_eq!(np_restored["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{np_restored}");
+        assert_eq!(np_restored["webgl"]["renderer"], json!("ANGLE (AMD, Radeon 0x1638)"), "{np_restored}");
+        assert_eq!(np_restored["webgpu"]["architecture"], json!("gcn-5"), "{np_restored}");
+
+        // PATCH with a fingerprint carrying safe _meta fields updates those fields cleanly.
+        let (status, _, patched_meta) = authed(
+            "PATCH",
+            &format!("/profiles/{np_id}"),
+            Some(json!({
+                "fingerprint": {
+                    "_meta": { "gpu_preset_id": "win-test-gpu", "screen_custom": true, "android_media": true },
+                    "navigator": { "platform": "Win32", "language": "en-US" },
+                    "webgl": { "renderer": "ANGLE (AMD, Radeon 0x1638)" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched_meta}");
+        assert_eq!(patched_meta["_meta"]["gpu_preset_id"], json!("win-test-gpu"), "{patched_meta}");
+        assert_eq!(patched_meta["_meta"]["screen_custom"], json!(true), "{patched_meta}");
+        assert_eq!(patched_meta["_meta"]["android_media"], json!(true), "{patched_meta}");
     }
 
     #[test]

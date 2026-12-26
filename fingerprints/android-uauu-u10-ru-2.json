@@ -1,0 +1,747 @@
+{
+  "name": "android-uauu-u10-ru-2",
+  "notes": "ANGLE (ARM, Mali-G52, OpenGL ES 3.2)",
+  "timezone": "America/Denver",
+  "icu_locale": "en-US",
+  "navigator": {
+    "language": "en-US",
+    "accept_language": "en-US,en;q=0.9",
+    "languages": [
+      "en-US",
+      "en"
+    ],
+    "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+    "platform": "Android",
+    "platform_value": "Linux armv81",
+    "platform_version": "16.0.0",
+    "hardware_concurrency": 8,
+    "device_memory": 4,
+    "vendor": "Google Inc.",
+    "max_touch_points": 5
+  },
+  "client_hints": {
+    "brand": "Google Chrome",
+    "brand_version": "159",
+    "brand_full_version": "159.0.8154.58",
+    "platform_version": "16.0.0",
+    "model": "U10",
+    "architecture": "",
+    "bitness": "",
+    "mobile": false,
+    "grease_brand": "Not/A)Brand",
+    "grease_version": "8",
+    "grease_full_version": "8.0.0.0",
+    "chrome_build": 8154,
+    "chrome_patch": 58
+  },
+  "screen": {
+    "width": 686,
+    "height": 1097,
+    "avail_width": 686,
+    "avail_height": 1097,
+    "avail_top": 0,
+    "avail_left": 0,
+    "color_depth": 24,
+    "pixel_depth": 24,
+    "device_pixel_ratio": 1.75,
+    "color_gamut": "srgb"
+  },
+  "audio": {
+    "sample_rate": 48000,
+    "channel_count": 2
+  },
+  "speech": {
+    "voices": [
+      {
+        "name": "English United States",
+        "lang": "en-US",
+        "local_service": true,
+        "is_default": true
+      },
+      {
+        "name": "English United Kingdom",
+        "lang": "en-GB",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "English Australia",
+        "lang": "en-AU",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "English India",
+        "lang": "en-IN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "English Nigeria",
+        "lang": "en-NG",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Arabic",
+        "lang": "ar",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Belarusian Belarus",
+        "lang": "be-BY",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Bulgarian Bulgaria",
+        "lang": "bg-BG",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Bengali Bangladesh",
+        "lang": "bn-BD",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Bengali India",
+        "lang": "bn-IN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Catalan Spain",
+        "lang": "ca-ES",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Czech Czechia",
+        "lang": "cs-CZ",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Welsh United Kingdom",
+        "lang": "cy-GB",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Danish Denmark",
+        "lang": "da-DK",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "German Germany",
+        "lang": "de-DE",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Greek Greece",
+        "lang": "el-GR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Spanish United States",
+        "lang": "es-US",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Spanish Spain",
+        "lang": "es-ES",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Estonian Estonia",
+        "lang": "et-EE",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Persian Iran",
+        "lang": "fa-IR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Finnish Finland",
+        "lang": "fi-FI",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Filipino Philippines",
+        "lang": "fil-PH",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "French France",
+        "lang": "fr-FR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "French Canada",
+        "lang": "fr-CA",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Hebrew Israel",
+        "lang": "he-IL",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Hindi India",
+        "lang": "hi-IN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Croatian Croatia",
+        "lang": "hr-HR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Hungarian Hungary",
+        "lang": "hu-HU",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Indonesian Indonesia",
+        "lang": "id-ID",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Icelandic Iceland",
+        "lang": "is-IS",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Italian Italy",
+        "lang": "it-IT",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Japanese Japan",
+        "lang": "ja-JP",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Korean South Korea",
+        "lang": "ko-KR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Lithuanian Lithuania",
+        "lang": "lt-LT",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Latvian Latvia",
+        "lang": "lv-LV",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Malay Malaysia",
+        "lang": "ms-MY",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Norwegian Bokmål Norway",
+        "lang": "nb-NO",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Dutch Netherlands",
+        "lang": "nl-NL",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Dutch Belgium",
+        "lang": "nl-BE",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Polish Poland",
+        "lang": "pl-PL",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Portuguese Brazil",
+        "lang": "pt-BR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Portuguese Portugal",
+        "lang": "pt-PT",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Romanian Romania",
+        "lang": "ro-RO",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Russian Russia",
+        "lang": "ru-RU",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Slovak Slovakia",
+        "lang": "sk-SK",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Slovenian Slovenia",
+        "lang": "sl-SI",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Albanian Albania",
+        "lang": "sq-AL",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Serbian Serbia",
+        "lang": "sr-RS",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Swedish Sweden",
+        "lang": "sv-SE",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Swahili Kenya",
+        "lang": "sw-KE",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Tamil India",
+        "lang": "ta-IN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Telugu India",
+        "lang": "te-IN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Thai Thailand",
+        "lang": "th-TH",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Turkish Turkey",
+        "lang": "tr-TR",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Ukrainian Ukraine",
+        "lang": "uk-UA",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Urdu Pakistan",
+        "lang": "ur-PK",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Vietnamese Vietnam",
+        "lang": "vi-VN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Chinese China",
+        "lang": "zh-CN",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Chinese Hong Kong",
+        "lang": "zh-HK",
+        "local_service": true,
+        "is_default": false
+      },
+      {
+        "name": "Chinese Taiwan",
+        "lang": "zh-TW",
+        "local_service": true,
+        "is_default": false
+      }
+    ]
+  },
+  "connection": {
+    "type": "cellular4g",
+    "rtt_msec": 250,
+    "downlink_mbps": 1.4,
+    "downlink_max_mbps": -1
+  },
+  "battery": {
+    "charging": true,
+    "level": 0.74,
+    "charging_time": 1380,
+    "discharging_time": null
+  },
+  "motion": {
+    "enabled": true,
+    "carry": "hand"
+  },
+  "memory": {
+    "heap_size_limit": 2147483648
+  },
+  "webauthn": {
+    "uvpa": true
+  },
+  "media_devices": {
+    "audio_input_count": 1,
+    "audio_output_count": 1,
+    "video_input_count": 1
+  },
+  "noise": {
+    "canvas": {
+      "enabled": false,
+      "seed": 0
+    },
+    "webgl": {
+      "enabled": false,
+      "seed": 0,
+      "intensity": 0
+    },
+    "audio": {
+      "enabled": false,
+      "seed": 0
+    },
+    "client_rects": {
+      "enabled": false,
+      "seed": 0,
+      "max_offset": 0
+    },
+    "sensors": {
+      "enabled": false,
+      "seed": 0
+    },
+    "fonts": {
+      "enabled": false,
+      "seed": 0
+    }
+  },
+  "tls": {
+    "cipher_suites": [
+      4865,
+      4866,
+      4867,
+      49195,
+      49199,
+      49196,
+      49200,
+      52393,
+      52392,
+      49171,
+      49172,
+      156,
+      157,
+      47,
+      53
+    ],
+    "signature_algorithms": [
+      2308,
+      2309,
+      2310,
+      1027,
+      2052,
+      1025,
+      1283,
+      2053,
+      1281,
+      2054,
+      1537
+    ],
+    "shuffle_extensions": true
+  },
+  "window": {
+    "outer_width": 686,
+    "outer_height": 1097,
+    "inner_width": 686,
+    "inner_height": 926
+  },
+  "storage_estimate": {
+    "quota_gb": 67.507
+  },
+  "webgl": {
+    "vendor_masked": "WebKit",
+    "renderer_masked": "WebKit WebGL",
+    "vendor": "Google Inc. (ARM)",
+    "renderer": "ANGLE (ARM, Mali-G52, OpenGL ES 3.2)",
+    "extensions": [
+      "ANGLE_instanced_arrays",
+      "EXT_blend_minmax",
+      "EXT_float_blend",
+      "EXT_sRGB",
+      "EXT_texture_filter_anisotropic",
+      "OES_element_index_uint",
+      "OES_fbo_render_mipmap",
+      "OES_standard_derivatives",
+      "OES_vertex_array_object",
+      "WEBGL_compressed_texture_astc",
+      "WEBGL_compressed_texture_etc",
+      "WEBGL_compressed_texture_etc1",
+      "WEBGL_debug_renderer_info",
+      "WEBGL_debug_shaders",
+      "WEBGL_depth_texture",
+      "WEBGL_lose_context",
+      "WEBGL_multi_draw"
+    ],
+    "extensions_v2": [
+      "EXT_color_buffer_float",
+      "EXT_float_blend",
+      "EXT_texture_filter_anisotropic",
+      "WEBGL_compressed_texture_astc",
+      "WEBGL_compressed_texture_etc",
+      "WEBGL_compressed_texture_etc1",
+      "WEBGL_debug_renderer_info",
+      "WEBGL_debug_shaders",
+      "WEBGL_lose_context",
+      "WEBGL_multi_draw"
+    ],
+    "parameters": {
+      "0x0D33": 4096,
+      "0x0D3A": [
+        16383,
+        16383
+      ],
+      "0x846D": [
+        1.0,
+        1024.0
+      ],
+      "0x846E": [
+        1.0,
+        4095.9375
+      ],
+      "0x851C": 4096,
+      "0x8073": 4096,
+      "0x80E8": 16777216,
+      "0x80E9": 16777216,
+      "0x84FD": 256,
+      "0x84E8": 16383,
+      "0x8824": 4,
+      "0x8CDF": 4,
+      "0x8D57": 4,
+      "0x8869": 16,
+      "0x8872": 16,
+      "0x8B4C": 16,
+      "0x8B4D": 96,
+      "0x8B49": 16384,
+      "0x8B4A": 16384,
+      "0x8B4B": 124,
+      "0x8DFB": 4096,
+      "0x8DFC": 31,
+      "0x8DFD": 4096,
+      "0x88FF": 256,
+      "0x8904": -8,
+      "0x8905": 7,
+      "0x8C80": 4,
+      "0x8C8A": 64,
+      "0x8A2B": 36,
+      "0x8A2D": 36,
+      "0x8A2E": 216,
+      "0x8A2F": 216,
+      "0x8A30": 65536,
+      "0x8A31": 606208,
+      "0x8A33": 606208,
+      "0x8A34": 16,
+      "0x9122": 128,
+      "0x9125": 124,
+      "0x8D6B": 2147483647.0,
+      "0x9111": 0
+    },
+    "max_texture_size": 4096,
+    "max_vertex_attribs": 16
+  },
+  "webgpu": {
+    "vendor": "arm",
+    "architecture": "bifrost",
+    "limits": {
+      "maxTextureDimension1D": 8192,
+      "maxTextureDimension2D": 8192,
+      "maxTextureDimension3D": 2048,
+      "maxTextureArrayLayers": 256,
+      "maxBindGroups": 4,
+      "maxBindGroupsPlusVertexBuffers": 24,
+      "maxBindingsPerBindGroup": 1000,
+      "maxDynamicUniformBuffersPerPipelineLayout": 10,
+      "maxDynamicStorageBuffersPerPipelineLayout": 8,
+      "maxSampledTexturesPerShaderStage": 16,
+      "maxSamplersPerShaderStage": 16,
+      "maxStorageBuffersPerShaderStage": 10,
+      "maxStorageTexturesPerShaderStage": 8,
+      "maxUniformBuffersPerShaderStage": 12,
+      "maxUniformBufferBindingSize": 65536,
+      "maxStorageBufferBindingSize": 134217728,
+      "minUniformBufferOffsetAlignment": 256,
+      "minStorageBufferOffsetAlignment": 256,
+      "maxVertexBuffers": 8,
+      "maxBufferSize": 2147483648.0,
+      "maxVertexAttributes": 30,
+      "maxVertexBufferArrayStride": 2048,
+      "maxInterStageShaderVariables": 28,
+      "maxColorAttachments": 8,
+      "maxColorAttachmentBytesPerSample": 32,
+      "maxComputeWorkgroupStorageSize": 32768,
+      "maxComputeInvocationsPerWorkgroup": 256,
+      "maxComputeWorkgroupSizeX": 256,
+      "maxComputeWorkgroupSizeY": 256,
+      "maxComputeWorkgroupSizeZ": 64,
+      "maxComputeWorkgroupsPerDimension": 65535
+    },
+    "subgroupMinSize": 8,
+    "subgroupMaxSize": 8,
+    "features": [
+      "depth32float-stencil8",
+      "rg11b10ufloat-renderable",
+      "bgra8unorm-storage",
+      "texture-compression-astc",
+      "texture-compression-etc2",
+      "shader-f16",
+      "core-features-and-limits",
+      "float32-filterable",
+      "indirect-first-instance",
+      "texture-compression-astc-sliced-3d",
+      "texture-compression-unaligned",
+      "texture-component-swizzle",
+      "primitive-index"
+    ]
+  },
+  "fonts": [
+    [
+      "sans-serif",
+      "arial",
+      "helvetica",
+      "tahoma",
+      "verdana"
+    ],
+    [
+      "sans-serif-thin"
+    ],
+    [
+      "sans-serif-light"
+    ],
+    [
+      "sans-serif-medium"
+    ],
+    [
+      "sans-serif-black"
+    ],
+    [
+      "sans-serif-condensed"
+    ],
+    [
+      "sans-serif-condensed-light"
+    ],
+    [
+      "sans-serif-condensed-medium"
+    ],
+    [
+      "serif",
+      "times",
+      "times new roman",
+      "palatino",
+      "georgia",
+      "baskerville",
+      "goudy",
+      "fantasy",
+      "ITC Stone Serif"
+    ],
+    [
+      "serif-bold"
+    ],
+    [
+      "monospace",
+      "sans-serif-monospace",
+      "monaco"
+    ],
+    [
+      "serif-monospace",
+      "courier",
+      "courier new"
+    ],
+    [
+      "casual"
+    ],
+    [
+      "cursive"
+    ],
+    [
+      "sans-serif-smallcaps"
+    ],
+    [
+      "source-sans-pro"
+    ],
+    [
+      "source-sans-pro-semi-bold"
+    ],
+    [
+      "roboto-flex"
+    ]
+  ],
+  "fonts_local": [
+    [
+      "Roboto"
+    ],
+    [
+      "Droid Sans Mono"
+    ],
+    [
+      "Noto Color Emoji"
+    ],
+    [
+      "Noto Sans Gunjala Gondi Regular"
+    ],
+    [
+      "Noto Sans Masaram Gondi Regular"
+    ]
+  ]
+}

@@ -700,7 +700,7 @@ pub mod proxy {
     use anyhow::Result;
 
     pub use local::{
-        can_send_udp_directly, country_to_locale, country_to_timezone, geo_check, geo_check_via,
+        country_to_locale, country_to_timezone, geo_check, geo_check_via,
         parse_bulk, parse_single, probe, probe_udp, probe_udp_reach, rotation_get, rotation_ids, rotation_set,
         ChangeIp, GeoInfo, ProxyEntry, ProxyKind, TestSnapshot, UdpReach,
     };

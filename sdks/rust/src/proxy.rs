@@ -116,7 +116,7 @@ fn percent_decode(s: &str) -> String {
 /// reads the string back, so a password with a space arrived at the proxy
 /// wrong. The engine's `--proxy-server` is also a list of rules where ",",
 /// ";" and "=" are punctuation, and providers put all three in usernames.
-fn encode(s: &str) -> String {
+pub(crate) fn percent_encode_userinfo(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.as_bytes() {
         let c = *b as char;
@@ -144,7 +144,11 @@ pub fn proxy_to_arg_tls(p: &ParsedProxy, tls: bool) -> String {
     if p.username.is_empty() && p.password.is_empty() {
         format!("{scheme}://{host_port}")
     } else {
-        format!("{scheme}://{}:{}@{host_port}", encode(&p.username), encode(&p.password))
+        format!(
+            "{scheme}://{}:{}@{host_port}",
+            percent_encode_userinfo(&p.username),
+            percent_encode_userinfo(&p.password)
+        )
     }
 }
 
@@ -156,56 +160,61 @@ pub fn proxy_tls_args(sticky_path: &Path) -> Result<Vec<String>> {
     Ok(args)
 }
 
-/// stun.l.google.com over IPv6, for a resolver that withholds AAAA on a machine without IPv6 (#179).
-const STUN_V6_FALLBACK: &str = "[2001:4860:4864:5:8000::1]:19302";
-/// stun.l.google.com over IPv4, for a resolver that has not answered in time (#226).
-const STUN_V4_FALLBACK: &str = "74.125.250.129:19302";
-/// A STUN name not resolved in this long gets its family's literal: a resolver
-/// sitting on the AAAA query held every probe up (#226).
+/// IP literals for STUN probes so probing never leaks host OS DNS queries.
+const STUN_V4_LITERAL: &str = "74.125.250.129:19302";
+const STUN_V6_LITERAL: &str = "[2001:4860:4864:5:8000::1]:19302";
+/// Cap for resolving an `ATYP=0x03` domain name in a SOCKS5 `UDP_ASSOCIATE` reply
+/// (and for awaiting an injected test future in `probe_udp_lazy`).
 const STUN_LOOKUP_CAP: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The STUN addresses, resolved once per family.
-static STUN_V4: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-static STUN_V6: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-
-/// A public STUN server of one family: what the relay is asked to reach.
-async fn resolve_stun(v6: bool) -> SocketAddr {
-    const HOSTS: &[&str] = &[
-        "stun.l.google.com:19302",
-        "stun1.l.google.com:19302",
-        "stun.cloudflare.com:3478",
-    ];
-    let cache = if v6 { &STUN_V6 } else { &STUN_V4 };
-    if let Some(hit) = cache.get() {
-        return *hit;
-    }
-    // A v4-mapped answer is the resolver standing in for an AAAA it did not ask for.
-    let of_family = |a: &SocketAddr| match a.ip() {
-        std::net::IpAddr::V4(_) => !v6,
-        std::net::IpAddr::V6(ip) => v6 && ip.to_ipv4_mapped().is_none(),
-    };
-    let found = tokio::time::timeout(STUN_LOOKUP_CAP, async {
-        for h in HOSTS {
-            if let Ok(mut addrs) = tokio::net::lookup_host(*h).await {
-                if let Some(hit) = addrs.find(|a| of_family(a)) {
-                    return Some(hit);
-                }
-            }
-        }
-        None
-    })
-    .await
-    .ok()
-    .flatten();
-    let hit = found.unwrap_or_else(|| (if v6 { STUN_V6_FALLBACK } else { STUN_V4_FALLBACK }).parse().expect("a literal address"));
-    let _ = cache.set(hit);
-    hit
+/// A public STUN server literal of one family (zero host OS DNS queries).
+fn stun_literal(v6: bool) -> SocketAddr {
+    (if v6 { STUN_V6_LITERAL } else { STUN_V4_LITERAL })
+        .parse()
+        .expect("valid STUN literal")
 }
 
-/// Both STUN servers, IPv6's looked up only when it is asked.
-async fn stun_pair(both: bool) -> (Option<SocketAddr>, Option<SocketAddr>) {
-    let (v4, v6) = tokio::join!(resolve_stun(false), async { if both { Some(resolve_stun(true).await) } else { None } });
-    (Some(v4), v6)
+/// Both STUN server literals, IPv6 only when `both` is true (zero host OS DNS).
+fn stun_pair(both: bool) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    (Some(stun_literal(false)), both.then(|| stun_literal(true)))
+}
+
+/// Unwrap IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4` -> `1.2.3.4`).
+fn unwrap_mapped_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// True when `ip` is a publicly routable relay address (not unspecified,
+/// loopback, RFC1918 private, link-local, or IPv6 unique-local).
+/// Mirrors `reachable` in `src-tauri/src/space/local/proxy.rs`.
+pub fn is_reachable_relay_ip(ip: std::net::IpAddr) -> bool {
+    match unwrap_mapped_ip(ip) {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || a == 0
+                || a == 10
+                || a == 127
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 169 && b == 254))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(v6.is_unspecified() || v6.is_loopback() || unique_local || link_local)
+        }
+    }
 }
 
 /// What the proxy's relay carried, by destination family (#179): the round trip
@@ -264,10 +273,9 @@ pub async fn probe_udp(entry: &ParsedProxy, timeout_ms: u64) -> Result<u128> {
 /// false` stops at IPv4, which alone decides the launch; through SOCKS5, IPv6
 /// is still asked when IPv4 stayed silent, and never before IPv4 is decided (#226).
 pub async fn probe_udp_reach(entry: &ParsedProxy, timeout_ms: u64, both: bool) -> Result<UdpReach> {
-    // IPv6's lookup runs beside IPv4's probe; it is awaited only when IPv6 is asked (#226).
-    let v6 = tokio::spawn(resolve_stun(true));
-    let v4 = resolve_stun(false).await;
-    probe_udp_lazy(entry, timeout_ms, Some(v4), async move { v6.await.ok() }, both).await
+    let v4 = stun_literal(false);
+    let v6 = stun_literal(true);
+    probe_udp_lazy(entry, timeout_ms, Some(v4), async move { Some(v6) }, both).await
 }
 
 async fn probe_udp_via(
@@ -313,51 +321,112 @@ async fn probe_udp_lazy(
     .await
     .context("connect timeout")??;
 
-    let auth_method: u8 = if entry.username.is_empty() { 0x00 } else { 0x02 };
-    tcp.write_all(&[0x05, 0x01, auth_method]).await?;
+    // Offer both no-auth (0x00) and username/password (0x02), matching RFC 1928 and Node/Python/launcher.
+    tcp.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
     let mut greet = [0u8; 2];
-    tcp.read_exact(&mut greet).await?;
-    if greet[1] == 0xFF {
-        return Err(anyhow!("no acceptable auth method"));
+    timeout(dur, tcp.read_exact(&mut greet))
+        .await
+        .context("SOCKS5 greeting timeout")??;
+    if greet[0] != 0x05 {
+        return Err(anyhow!("invalid SOCKS5 greeting version ({:#x})", greet[0]));
     }
-    if auth_method == 0x02 {
-        let mut buf = vec![0x01u8];
-        buf.push(entry.username.len() as u8);
-        buf.extend_from_slice(entry.username.as_bytes());
-        buf.push(entry.password.len() as u8);
-        buf.extend_from_slice(entry.password.as_bytes());
-        tcp.write_all(&buf).await?;
-        let mut ar = [0u8; 2];
-        tcp.read_exact(&mut ar).await?;
-        if ar[1] != 0x00 {
-            return Err(anyhow!("auth failed"));
+    match greet[1] {
+        0x00 => {}
+        0x02 => {
+            if entry.username.is_empty() && entry.password.is_empty() {
+                return Err(anyhow!("proxy requires username/password auth"));
+            }
+            if entry.username.len() > 255 || entry.password.len() > 255 {
+                return Err(anyhow!("SOCKS5 credentials exceed 255 bytes"));
+            }
+            let mut buf = Vec::with_capacity(3 + entry.username.len() + entry.password.len());
+            buf.push(0x01u8);
+            buf.push(entry.username.len() as u8);
+            buf.extend_from_slice(entry.username.as_bytes());
+            buf.push(entry.password.len() as u8);
+            buf.extend_from_slice(entry.password.as_bytes());
+            tcp.write_all(&buf).await?;
+            let mut ar = [0u8; 2];
+            timeout(dur, tcp.read_exact(&mut ar))
+                .await
+                .context("SOCKS5 auth reply timeout")??;
+            if ar[1] != 0x00 {
+                return Err(anyhow!("auth failed"));
+            }
         }
+        _ => return Err(anyhow!("no acceptable auth method")),
     }
     // UDP_ASSOCIATE: cmd=0x03, ATYP=IPv4, addr=0.0.0.0, port=0
     tcp.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
     let mut hdr = [0u8; 4];
-    tcp.read_exact(&mut hdr).await?;
+    timeout(dur, tcp.read_exact(&mut hdr))
+        .await
+        .context("UDP_ASSOCIATE reply timeout")??;
     if hdr[1] != 0x00 {
         return Err(anyhow!("UDP_ASSOCIATE refused (rep={:#x})", hdr[1]));
     }
-    let ip: std::net::IpAddr = match hdr[3] {
+    let peer_ip = unwrap_mapped_ip(tcp.peer_addr()?.ip());
+    let bind_addr: SocketAddr = match hdr[3] {
         0x01 => {
-            let mut ip = [0u8; 4];
-            tcp.read_exact(&mut ip).await?;
-            std::net::Ipv4Addr::from(ip).into()
+            let mut raw = [0u8; 4];
+            timeout(dur, tcp.read_exact(&mut raw))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let mut p = [0u8; 2];
+            timeout(dur, tcp.read_exact(&mut p))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::from(raw));
+            let ip = if is_reachable_relay_ip(v4) { v4 } else { peer_ip };
+            SocketAddr::new(ip, u16::from_be_bytes(p))
         }
         0x04 => {
-            let mut ip = [0u8; 16];
-            tcp.read_exact(&mut ip).await?;
-            std::net::Ipv6Addr::from(ip).into()
+            let mut raw = [0u8; 16];
+            timeout(dur, tcp.read_exact(&mut raw))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let mut p = [0u8; 2];
+            timeout(dur, tcp.read_exact(&mut p))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let v6 = unwrap_mapped_ip(std::net::IpAddr::V6(std::net::Ipv6Addr::from(raw)));
+            let ip = if is_reachable_relay_ip(v6) { v6 } else { peer_ip };
+            SocketAddr::new(ip, u16::from_be_bytes(p))
         }
-        _ => return Err(anyhow!("unsupported ATYP in UDP reply")),
+        0x03 => {
+            let mut len = [0u8; 1];
+            timeout(dur, tcp.read_exact(&mut len))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let mut name = vec![0u8; len[0] as usize];
+            timeout(dur, tcp.read_exact(&mut name))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let mut p = [0u8; 2];
+            timeout(dur, tcp.read_exact(&mut p))
+                .await
+                .context("UDP_ASSOCIATE reply truncated")??;
+            let port = u16::from_be_bytes(p);
+            let host = String::from_utf8_lossy(&name).trim().to_string();
+            let resolved_ip = if let Ok(lit) = host.parse::<std::net::IpAddr>() {
+                let norm = unwrap_mapped_ip(lit);
+                is_reachable_relay_ip(norm).then_some(norm)
+            } else if !host.is_empty() {
+                timeout(STUN_LOOKUP_CAP.min(dur), tokio::net::lookup_host((host.as_str(), port)))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|it| {
+                        it.map(|a| unwrap_mapped_ip(a.ip()))
+                            .find(|ip| is_reachable_relay_ip(*ip))
+                    })
+            } else {
+                None
+            };
+            SocketAddr::new(resolved_ip.unwrap_or(peer_ip), port)
+        }
+        other => return Err(anyhow!("unsupported ATYP in UDP reply ({other:#x})")),
     };
-    let mut p = [0u8; 2];
-    tcp.read_exact(&mut p).await?;
-    // An unspecified BND.ADDR means "where you reached me".
-    let ip = if ip.is_unspecified() { tcp.peer_addr()?.ip() } else { ip };
-    let bind_addr = SocketAddr::new(ip, u16::from_be_bytes(p));
 
     let udp = UdpSocket::bind(if bind_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).await?;
     let mut relay = RelayStun { udp, relay: bind_addr, setup: started.elapsed(), asks: Vec::new(), stray: false };
@@ -503,7 +572,7 @@ pub struct TlsReach {
 /// a wrong login). A ShardX chain raises the floor in `sticky_path` (default: the SDK's data
 /// folder, proxy_tls_sticky.json).
 pub async fn probe_tls(entry: &ParsedProxy, timeout_ms: u64, both: bool, sticky_path: Option<&Path>) -> Result<TlsReach> {
-    let (v4, v6) = stun_pair(both).await;
+    let (v4, v6) = stun_pair(both);
     let default = crate::proxy_tls::default_sticky_path();
     let sticky = sticky_path.unwrap_or(&default);
     probe_tls_via(entry, timeout_ms, v4, v6, both, sticky, &TlsSetup::default()).await
@@ -581,7 +650,7 @@ pub async fn probe_proxy(
             Err(e) => ProxyProbe { udp_error: Some(format!("{e:#}")), ..ProxyProbe::default() },
         };
     }
-    let (v4, v6) = stun_pair(both).await;
+    let (v4, v6) = stun_pair(both);
     let default = crate::proxy_tls::default_sticky_path();
     let sticky = sticky_path.unwrap_or(&default);
     probe_proxy_via(entry, proxy_tls, timeout_ms, v4, v6, both, sticky, &TlsSetup::default(), engine_tls).await
@@ -685,8 +754,12 @@ mod udp_tests {
         let port = tcp.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (mut ctl, _) = tcp.accept().await.unwrap();
-            let mut greet = [0u8; 3];
-            ctl.read_exact(&mut greet).await.unwrap();
+            let mut greet_hdr = [0u8; 2];
+            ctl.read_exact(&mut greet_hdr).await.unwrap();
+            assert_eq!(greet_hdr, [0x05, 0x02], "client must offer [0x00, 0x02]");
+            let mut methods = vec![0u8; greet_hdr[1] as usize];
+            ctl.read_exact(&mut methods).await.unwrap();
+            assert_eq!(methods, [0x00, 0x02]);
             ctl.write_all(&[0x05, 0x00]).await.unwrap();
             let mut ask = [0u8; 10];
             ctl.read_exact(&mut ask).await.unwrap();
@@ -745,6 +818,63 @@ mod udp_tests {
         let r = probe_fake(true, false).await.unwrap();
         assert_eq!(r.families(), ["ipv4"]);
         assert!(r.quic() && r.webrtc());
+    }
+
+    #[tokio::test]
+    async fn socks5_replaces_rfc1918_and_atyp03_and_supports_userpass_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (reply_head, with_auth) in [
+            (vec![0x05, 0x00, 0x00, 0x01, 10, 0, 0, 99], false),
+            ([&[0x05, 0x00, 0x00, 0x03, 9][..], b"10.0.0.99"].concat(), true),
+        ] {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            let relay_port = relay.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut ctl, _) = tcp.accept().await.unwrap();
+                let mut g = [0u8; 4];
+                ctl.read_exact(&mut g).await.unwrap();
+                assert_eq!(g, [0x05, 0x02, 0x00, 0x02]);
+                if with_auth {
+                    ctl.write_all(&[0x05, 0x02]).await.unwrap();
+                    let mut ah = [0u8; 2];
+                    ctl.read_exact(&mut ah).await.unwrap();
+                    let mut u = vec![0u8; ah[1] as usize];
+                    ctl.read_exact(&mut u).await.unwrap();
+                    let mut plen = [0u8; 1];
+                    ctl.read_exact(&mut plen).await.unwrap();
+                    let mut pw = vec![0u8; plen[0] as usize];
+                    ctl.read_exact(&mut pw).await.unwrap();
+                    assert_eq!((u.as_slice(), pw.as_slice()), (&b"alice"[..], &b"s3cr3t"[..]));
+                    ctl.write_all(&[0x01, 0x00]).await.unwrap();
+                } else {
+                    ctl.write_all(&[0x05, 0x00]).await.unwrap();
+                }
+                let mut ask = [0u8; 10];
+                ctl.read_exact(&mut ask).await.unwrap();
+                let mut rep = reply_head;
+                rep.extend_from_slice(&relay_port.to_be_bytes());
+                ctl.write_all(&rep).await.unwrap();
+
+                let mut buf = [0u8; 1500];
+                let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+                let d = &buf[..n];
+                let mut ans = d[..10].to_vec();
+                ans.extend_from_slice(&[0x01, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42]);
+                ans.extend_from_slice(&d[18..30]);
+                let _ = relay.send_to(&ans, from).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            });
+            let url = if with_auth {
+                format!("socks5://alice:s3cr3t@127.0.0.1:{port}")
+            } else {
+                format!("socks5://127.0.0.1:{port}")
+            };
+            let p = parse_proxy(&url).unwrap();
+            let r = probe_udp_reach(&p, 3000, false).await.unwrap();
+            assert!(r.webrtc() && r.quic());
+        }
     }
 
     #[tokio::test]

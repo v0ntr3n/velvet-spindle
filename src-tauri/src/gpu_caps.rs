@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -358,6 +358,9 @@ async fn evaluate_in_core(port: u16) -> Result<String> {
 struct Memo {
     engine: String,
     answer: Option<Result<HostGlCaps, String>>,
+    /// True once `ask()` actually ran in this process for `engine`, so a driver
+    /// that writes zero shader cache files does not cause repeated probes.
+    probed: bool,
 }
 
 /// One probe at a time: the lock is held through it.
@@ -365,6 +368,7 @@ struct Memo {
 struct Flight(tokio::sync::Mutex<Memo>);
 
 impl Flight {
+    #[cfg(test)]
     async fn answer<A, Fut>(
         &self,
         force: bool,
@@ -376,31 +380,87 @@ impl Flight {
         A: FnOnce() -> Fut,
         Fut: Future<Output = Result<HostGlCaps>>,
     {
+        self.answer_with_cache(force, engine, disk, || true, ask).await
+    }
+
+    async fn answer_with_cache<A, Fut>(
+        &self,
+        force: bool,
+        engine: &str,
+        disk: impl FnOnce() -> Option<HostGlCaps>,
+        cache_ready: impl FnOnce() -> bool,
+        ask: A,
+    ) -> Result<HostGlCaps>
+    where
+        A: FnOnce() -> Fut,
+        Fut: Future<Output = Result<HostGlCaps>>,
+    {
         // A second caller waits here and reads the first one's answer.
         let mut memo = self.0.lock().await;
         let ours = memo.engine == engine;
+        let shader_ok = cache_ready();
         if !force && ours {
             match &memo.answer {
-                Some(Ok(caps)) => return Ok(caps.clone()),
+                Some(Ok(caps)) if shader_ok || memo.probed => return Ok(caps.clone()),
+                // Cached from disk earlier in this run, but shader cache is
+                // missing/empty: run the engine once to harvest shader caches.
+                Some(Ok(_)) => {}
                 Some(Err(why)) => return Err(anyhow!("the GPU check failed earlier in this run: {why}")),
                 None => {}
             }
         }
+        let mut fallback_hit: Option<HostGlCaps> = None;
         if !force {
             if let Some(hit) = disk() {
-                *memo = Memo { engine: engine.to_string(), answer: Some(Ok(hit.clone())) };
-                return Ok(hit);
+                if shader_ok {
+                    *memo = Memo {
+                        engine: engine.to_string(),
+                        answer: Some(Ok(hit.clone())),
+                        probed: false,
+                    };
+                    return Ok(hit);
+                }
+                fallback_hit = Some(hit);
             }
         }
         let got = ask().await;
         let had_good = ours && matches!(memo.answer, Some(Ok(_)));
-        match &got {
-            Ok(caps) => *memo = Memo { engine: engine.to_string(), answer: Some(Ok(caps.clone())) },
+        match got {
+            Ok(caps) => {
+                *memo = Memo {
+                    engine: engine.to_string(),
+                    answer: Some(Ok(caps.clone())),
+                    probed: true,
+                };
+                Ok(caps)
+            }
             // A failed re-check keeps the good answer it was meant to refresh.
-            Err(_) if had_good => {}
-            Err(e) => *memo = Memo { engine: engine.to_string(), answer: Some(Err(format!("{e:#}"))) },
+            Err(e) if had_good => {
+                memo.probed = true;
+                if !force {
+                    if let Some(Ok(caps)) = &memo.answer {
+                        return Ok(caps.clone());
+                    }
+                }
+                Err(e)
+            }
+            Err(e) => {
+                if let Some(hit) = fallback_hit {
+                    *memo = Memo {
+                        engine: engine.to_string(),
+                        answer: Some(Ok(hit.clone())),
+                        probed: true,
+                    };
+                    return Ok(hit);
+                }
+                *memo = Memo {
+                    engine: engine.to_string(),
+                    answer: Some(Err(format!("{e:#}"))),
+                    probed: true,
+                };
+                Err(e)
+            }
         }
-        got
     }
 }
 
@@ -411,6 +471,8 @@ fn flight() -> &'static Flight {
 
 /// Ask the engine what this machine supports. Cached; a failure is remembered
 /// for the run (an Err at once, so the UI stops waiting); `force` re-asks.
+/// Re-probes once when `host-gl-caps.json` matches the installed engine build
+/// but `gpu-shader-cache/` is missing, empty, or stale.
 pub async fn probe(force: bool) -> Result<HostGlCaps> {
     let engine = runtime::engine_version().unwrap_or_default();
     let build = runtime::engine_build().unwrap_or_default();
@@ -427,8 +489,58 @@ pub async fn probe(force: bool) -> Result<HostGlCaps> {
     };
     let key = format!("{engine}+{build}");
     flight()
-        .answer(force, &key, || cached_for(&engine, &build), || ask_engine(&binary, &engine, &build))
+        .answer_with_cache(
+            force,
+            &key,
+            || cached_for(&engine, &build),
+            || shader_cache_ready(&engine, &build),
+            || ask_engine(&binary, &engine, &build),
+        )
         .await
+}
+
+/// Spawn a non-blocking background `probe(false)` if the engine binary exists
+/// and no background probe is already running (nor already settled for this
+/// engine build with a ready shader cache). Safe to call from sync or async code.
+pub fn spawn_background_probe() -> bool {
+    if !runtime::binary_path().is_ok_and(|p| p.exists()) {
+        return false;
+    }
+    let engine = runtime::engine_version().unwrap_or_default();
+    let build = runtime::engine_build().unwrap_or_default();
+    let key = format!("{engine}+{build}");
+    if let Ok(memo) = flight().0.try_lock() {
+        if memo.engine == key && memo.answer.is_some() {
+            let needs_reharvest = matches!(memo.answer, Some(Ok(_)))
+                && !memo.probed
+                && !shader_cache_ready(&engine, &build);
+            if !needs_reharvest {
+                return false;
+            }
+        }
+    }
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let fut = async {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                IN_FLIGHT.store(false, Ordering::Release);
+            }
+        }
+        let _clear = Clear;
+        if let Err(e) = probe(false).await {
+            eprintln!("[gpu_caps] background probe skipped: {e}");
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+    true
 }
 
 /// Clean Chromium/Dawn GPU shader cache directories relative to a profile
@@ -452,6 +564,37 @@ pub struct ShaderCacheMeta {
 /// Join a slash-separated relative cache path onto `base` using native separators.
 pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
     rel.split('/').fold(base.to_path_buf(), |p, seg| p.join(seg))
+}
+
+/// True when `cache_dir` already holds a harvested shader cache matching
+/// `(engine_version, engine_build)` with at least one non-empty cache subdir.
+pub fn shader_cache_ready_in(
+    cache_dir: &Path,
+    engine_version: &str,
+    engine_build: &str,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(cache_dir.join(SHADER_CACHE_META_FILE)) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_str::<ShaderCacheMeta>(&text) else {
+        return false;
+    };
+    if meta.engine_version != engine_version || meta.engine_build != engine_build {
+        return false;
+    }
+    SHADER_CACHE_SUBDIRS
+        .iter()
+        .any(|rel| dir_has_files(&join_rel(cache_dir, rel)))
+}
+
+fn shader_cache_ready(engine_version: &str, engine_build: &str) -> bool {
+    #[cfg(test)]
+    if !store::test_config_set() {
+        return true;
+    }
+    store::gpu_shader_cache_dir()
+        .map(|dir| shader_cache_ready_in(&dir, engine_version, engine_build))
+        .unwrap_or(false)
 }
 
 fn dir_has_files(dir: &Path) -> bool {
@@ -708,10 +851,7 @@ async fn run_engine(binary: &Path, scratch: &Path, deadline: Duration) -> Result
     #[cfg(unix)]
     cmd.process_group(0); // its own group, so the kill below takes its helpers too
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn().context("start the engine for a GPU probe")?;
     let pid = child.id();
 
@@ -885,21 +1025,31 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
     // WebGPU compute `@builtin(subgroup_size)` runs on the real host silicon;
     // claiming a template whose `subgroupMinSize..=subgroupMaxSize` excludes it
     // (e.g. NVIDIA Wave32 `32..=32` on an AMD GCN Wave64 `64` host) is a hard
-    // self-contradiction (#5).
-    let tpl_subgroup_range = || -> Option<(u32, u32)> {
-        let mn = payload["webgpu"]["subgroupMinSize"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)?;
-        let mx = payload["webgpu"]["subgroupMaxSize"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v >= mn)?;
-        Some((mn, mx))
-    };
-    let subgroup_mismatch = match (host_subgroup_size(caps), tpl_subgroup_range()) {
-        (Some(host_sg), Some((tpl_min, tpl_max))) => host_sg < tpl_min || host_sg > tpl_max,
-        _ => false,
+    // self-contradiction (#5). Templates with `0/0` bounds also cause the engine
+    // to write literal `0` into GPUAdapterInfo while compute shaders report the
+    // real positive host subgroup size (or contradict claiming `"subgroups"`).
+    let raw_min = payload["webgpu"]["subgroupMinSize"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
+    let raw_max = payload["webgpu"]["subgroupMaxSize"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok());
+    let tpl_zero_subgroup = matches!((raw_min, raw_max), (Some(0), _) | (_, Some(0)));
+    let tpl_claims_subgroups = payload["webgpu"]["features"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("subgroups")));
+    let host_has_positive_subgroup = host_subgroup_size(caps).is_some()
+        || caps.webgpu_subgroup_min_size.is_some_and(|s| s > 0)
+        || caps.webgpu_subgroup_max_size.is_some_and(|s| s > 0);
+    let subgroup_mismatch = if tpl_zero_subgroup {
+        host_has_positive_subgroup || tpl_claims_subgroups
+    } else {
+        match (host_subgroup_size(caps), raw_min, raw_max) {
+            (Some(host_sg), Some(tpl_min), Some(tpl_max)) if tpl_min > 0 && tpl_max >= tpl_min => {
+                host_sg < tpl_min || host_sg > tpl_max
+            }
+            _ => false,
+        }
     };
     // Hardware vendor comparison: only asserted when the host reports a
     // non-empty, non-software `webgpu_vendor`. Kept as an advisory/ranking
@@ -1412,13 +1562,52 @@ mod tests {
         assert!(!cross.subgroup_mismatch);
         assert!(cross.vendor_mismatch);
 
-        // Templates with 0/0 subgroup bounds (old Intel gen-7/gen-8) or real_gpu ({}) do not trigger subgroup_mismatch.
+        // Templates with 0/0 subgroup bounds (old Intel gen-7/gen-8) contradict any host
+        // reporting positive subgroup sizes (or when claiming `"subgroups"` feature), while
+        // real_gpu ({}) and null subgroup bounds do not trigger subgroup_mismatch.
         let intel_old = json!({
             "webgl": { "vendor": "Google Inc. (Intel)", "extensions": ["EXT_float_blend"] },
             "webgpu": { "vendor": "intel", "architecture": "gen-7", "subgroupMinSize": 0, "subgroupMaxSize": 0 }
         });
         let ic = compat(&intel_old, &amd_host);
-        assert!(ic.compatible && !ic.subgroup_mismatch && ic.vendor_mismatch);
+        assert!(!ic.compatible && ic.subgroup_mismatch && ic.vendor_mismatch);
+
+        // `win-hd5300` / `win-hd6000` style: 0/0 bounds WITH `"subgroups"` feature is
+        // always a subgroup mismatch, even on a host without measured compute subgroup size.
+        let intel_zero_with_feature = json!({
+            "webgl": { "vendor": "Google Inc. (Intel)", "extensions": ["EXT_float_blend"] },
+            "webgpu": {
+                "vendor": "intel",
+                "architecture": "gen-8",
+                "features": ["subgroups"],
+                "subgroupMinSize": 0,
+                "subgroupMaxSize": 0
+            }
+        });
+        let no_sg_host = HostGlCaps {
+            renderer: "ANGLE (Intel, HD Graphics 4600, D3D11)".into(),
+            vendor: "Google Inc. (Intel)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["subgroups".into()]),
+            webgpu_vendor: Some("intel".into()),
+            engine_version: "159".into(),
+            ..Default::default()
+        };
+        let zf = compat(&intel_zero_with_feature, &no_sg_host);
+        assert!(!zf.compatible && zf.subgroup_mismatch);
+        // Without `"subgroups"` feature on a host that reports no subgroup size, 0/0 stays compatible.
+        let zn = compat(&intel_old, &no_sg_host);
+        assert!(zn.compatible && !zn.subgroup_mismatch);
+
+        // Null subgroup bounds (Android) and real_gpu ({}) stay compatible.
+        let android_null_sg = json!({
+            "webgl": { "vendor": "Google Inc. (ARM)", "extensions": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "arm", "architecture": "valhall", "subgroupMinSize": null, "subgroupMaxSize": null }
+        });
+        let an = compat(&android_null_sg, &amd_host);
+        assert!(an.compatible && !an.subgroup_mismatch && an.vendor_mismatch);
+
         let real_gpu = compat(&json!({}), &amd_host);
         assert!(real_gpu.compatible && !real_gpu.subgroup_mismatch && !real_gpu.vendor_mismatch);
 
@@ -1692,6 +1881,97 @@ mod tests {
         let meta_still: ShaderCacheMeta =
             serde_json::from_str(&std::fs::read_to_string(cache.join(SHADER_CACHE_META_FILE)).unwrap()).unwrap();
         assert_eq!(meta_still.engine_build, "build-7");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_hit_without_shader_cache_reprobes_once_and_preserves_fallback() {
+        let flight = Flight::default();
+        let asked = &AtomicUsize::new(0);
+        let probe_ok = move || async move {
+            asked.fetch_add(1, SeqCst);
+            Ok(caps())
+        };
+
+        // 1. Disk hit + missing shader cache -> probes once to re-harvest.
+        assert!(flight
+            .answer_with_cache(false, "159+1", || Some(caps()), || false, probe_ok)
+            .await
+            .is_ok());
+        assert_eq!(asked.load(SeqCst), 1);
+
+        // 2. Subsequent call in the same run does NOT loop even if driver wrote zero shader files.
+        assert!(flight
+            .answer_with_cache(false, "159+1", || Some(caps()), || false, probe_ok)
+            .await
+            .is_ok());
+        assert_eq!(asked.load(SeqCst), 1);
+
+        // 3. Disk hit + ready shader cache -> skips engine entirely.
+        let flight2 = Flight::default();
+        let asked2 = &AtomicUsize::new(0);
+        let probe_fail = move || async move {
+            asked2.fetch_add(1, SeqCst);
+            Err::<HostGlCaps, _>(anyhow!("boom"))
+        };
+        assert!(flight2
+            .answer_with_cache(false, "159+1", || Some(caps()), || true, probe_fail)
+            .await
+            .is_ok());
+        assert_eq!(asked2.load(SeqCst), 0);
+
+        // 4. Disk hit + missing shader cache + failing re-harvest probe -> falls back to valid disk caps.
+        let flight3 = Flight::default();
+        let asked3 = &AtomicUsize::new(0);
+        let probe_fail3 = move || async move {
+            asked3.fetch_add(1, SeqCst);
+            Err::<HostGlCaps, _>(anyhow!("re-harvest failed"))
+        };
+        let got = flight3
+            .answer_with_cache(false, "159+1", || Some(caps()), || false, probe_fail3)
+            .await
+            .unwrap();
+        assert_eq!(got.renderer, "Apple M3");
+        assert_eq!(asked3.load(SeqCst), 1);
+        // Does not loop after the failed re-harvest attempt.
+        let got2 = flight3
+            .answer_with_cache(false, "159+1", || Some(caps()), || false, probe_fail3)
+            .await
+            .unwrap();
+        assert_eq!(got2.renderer, "Apple M3");
+        assert_eq!(asked3.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn shader_cache_ready_in_validates_meta_and_nonempty_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "shardx-shader-ready-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cache = base.join("gpu-shader-cache");
+        assert!(!shader_cache_ready_in(&cache, "159.0.8154.58", "1"));
+
+        // Meta without any shader cache files is not ready.
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join(SHADER_CACHE_META_FILE),
+            serde_json::to_string(&ShaderCacheMeta {
+                engine_version: "159.0.8154.58".into(),
+                engine_build: "1".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!shader_cache_ready_in(&cache, "159.0.8154.58", "1"));
+
+        // Adding a shader file makes it ready for the matching build only.
+        let dawn = join_rel(&cache, "Default/DawnWebGPUCache");
+        std::fs::create_dir_all(&dawn).unwrap();
+        std::fs::write(dawn.join("data_0"), b"compiled").unwrap();
+        assert!(shader_cache_ready_in(&cache, "159.0.8154.58", "1"));
+        assert!(!shader_cache_ready_in(&cache, "159.0.8154.58", "2"));
+        assert!(!shader_cache_ready_in(&cache, "160.0.0.0", "1"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

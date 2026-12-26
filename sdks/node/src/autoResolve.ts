@@ -8,7 +8,9 @@ import { readlinkSync } from "node:fs";
 
 import { geoCheckVia, type GeoInfo } from "./geo.js";
 import { acceptLanguageHeader, chromeLanguages } from "./languages.js";
+import { configClaimsMobile } from "./profile.js";
 import type { ParsedProxy } from "./proxy.js";
+import { normalizePlatform } from "./randomize.js";
 
 
 /** ISO-3166 alpha-2 → the language a Chrome there shows.  Ported 1:1 from
@@ -98,30 +100,241 @@ export function hasAutoFields(cfg: Record<string, unknown>): boolean {
   return false;
 }
 
+const IANA_TZ_RE = /^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+)$/;
+
+function isValidIanaTz(tz: string): boolean {
+  const t = tz.trim();
+  return Boolean(t && t.length <= 64 && t.toLowerCase() !== "auto" && !t.includes("..") && IANA_TZ_RE.test(t));
+}
+
 function hostTimezone(): string | null {
   const tz = (process.env.TZ ?? "").trim();
-  if (tz && tz.includes("/")) return tz;
+  if (tz && isValidIanaTz(tz)) return tz;
   try {
     const target = readlinkSync("/etc/localtime");
     for (const prefix of ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"]) {
       const i = target.indexOf(prefix);
-      if (i >= 0) return target.slice(i + prefix.length);
+      if (i >= 0) {
+        const extracted = target.slice(i + prefix.length).trim();
+        if (isValidIanaTz(extracted)) return extracted;
+      }
     }
   } catch { /* not a symlink / not unix */ }
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-  } catch {
-    return null;
+    const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    if (isValidIanaTz(resolved)) return resolved;
+  } catch { /* ignore */ }
+  return null;
+}
+
+/** Extract BCP-47 locale using POSIX precedence ($LC_ALL > $LC_MESSAGES > $LANG),
+ *  stripping `.charset` and `@modifier` (e.g. `"sr_RS@latin"` -> `"sr-RS"`). */
+export function hostLocaleFrom(env: Record<string, string | undefined>): string | null {
+  for (const key of ["LC_ALL", "LC_MESSAGES", "LANG"]) {
+    const v = env[key];
+    if (!v) continue;
+    const stripped = v.split(".", 1)[0].split("@", 1)[0].trim().replace(/_/g, "-");
+    if (stripped.includes("-")) return stripped;
   }
+  return null;
 }
 
 function hostLocale(): string {
-  for (const v of [process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG]) {
-    if (!v) continue;
-    const stripped = v.split(".", 1)[0].replace(/_/g, "-");
-    if (stripped.includes("-")) return stripped;
+  return hostLocaleFrom(process.env) ?? "en-US";
+}
+
+function normBcp47(tag: string): string {
+  const base = tag.trim().split("#", 1)[0].replace(/[_-]+$/, "");
+  const normalized = base.replace(/_/g, "-").toLowerCase();
+  const parts = normalized.split("-").filter(Boolean);
+  if (parts.length === 0) return "";
+  const first = parts[0] === "iw" ? "he" : parts[0] === "in" ? "id" : parts[0] === "tl" ? "fil" : parts[0];
+  return parts.length === 1 ? first : `${first}-${parts.slice(1).join("-")}`;
+}
+
+function primaryLanguage(tag: string): string {
+  return normBcp47(tag).split("-")[0] ?? "";
+}
+
+/**
+ * Full 60-entry Android Google TTS voice catalog matching `ANDROID_TTS_VOICES`
+ * in `src-tauri/src/launch.rs` (prevents ShardX's engine from synthesizing its
+ * alphabetical fallback table starting with `as_IN`). `en-US` leads `en-*` so
+ * primary-language and fallback matches pick `en-US`.
+ */
+export const ANDROID_TTS_VOICES: ReadonlyArray<readonly [name: string, lang: string]> = [
+  ["English United States", "en-US"],
+  ["English United Kingdom", "en-GB"],
+  ["English Australia", "en-AU"],
+  ["English India", "en-IN"],
+  ["English Nigeria", "en-NG"],
+  ["Arabic", "ar"],
+  ["Belarusian Belarus", "be-BY"],
+  ["Bulgarian Bulgaria", "bg-BG"],
+  ["Bengali Bangladesh", "bn-BD"],
+  ["Bengali India", "bn-IN"],
+  ["Catalan Spain", "ca-ES"],
+  ["Czech Czechia", "cs-CZ"],
+  ["Welsh United Kingdom", "cy-GB"],
+  ["Danish Denmark", "da-DK"],
+  ["German Germany", "de-DE"],
+  ["Greek Greece", "el-GR"],
+  ["Spanish United States", "es-US"],
+  ["Spanish Spain", "es-ES"],
+  ["Estonian Estonia", "et-EE"],
+  ["Persian Iran", "fa-IR"],
+  ["Finnish Finland", "fi-FI"],
+  ["Filipino Philippines", "fil-PH"],
+  ["French France", "fr-FR"],
+  ["French Canada", "fr-CA"],
+  ["Hebrew Israel", "he-IL"],
+  ["Hindi India", "hi-IN"],
+  ["Croatian Croatia", "hr-HR"],
+  ["Hungarian Hungary", "hu-HU"],
+  ["Indonesian Indonesia", "id-ID"],
+  ["Icelandic Iceland", "is-IS"],
+  ["Italian Italy", "it-IT"],
+  ["Japanese Japan", "ja-JP"],
+  ["Korean South Korea", "ko-KR"],
+  ["Lithuanian Lithuania", "lt-LT"],
+  ["Latvian Latvia", "lv-LV"],
+  ["Malay Malaysia", "ms-MY"],
+  ["Norwegian Bokmål Norway", "nb-NO"],
+  ["Dutch Netherlands", "nl-NL"],
+  ["Dutch Belgium", "nl-BE"],
+  ["Polish Poland", "pl-PL"],
+  ["Portuguese Brazil", "pt-BR"],
+  ["Portuguese Portugal", "pt-PT"],
+  ["Romanian Romania", "ro-RO"],
+  ["Russian Russia", "ru-RU"],
+  ["Slovak Slovakia", "sk-SK"],
+  ["Slovenian Slovenia", "sl-SI"],
+  ["Albanian Albania", "sq-AL"],
+  ["Serbian Serbia", "sr-RS"],
+  ["Swedish Sweden", "sv-SE"],
+  ["Swahili Kenya", "sw-KE"],
+  ["Tamil India", "ta-IN"],
+  ["Telugu India", "te-IN"],
+  ["Thai Thailand", "th-TH"],
+  ["Turkish Turkey", "tr-TR"],
+  ["Ukrainian Ukraine", "uk-UA"],
+  ["Urdu Pakistan", "ur-PK"],
+  ["Vietnamese Vietnam", "vi-VN"],
+  ["Chinese China", "zh-CN"],
+  ["Chinese Hong Kong", "zh-HK"],
+  ["Chinese Taiwan", "zh-TW"],
+];
+
+function seedAndroidVoices(): Array<Record<string, unknown>> {
+  return ANDROID_TTS_VOICES.map(([name, lang]) => ({
+    name,
+    lang,
+    local_service: true,
+    is_default: false,
+  }));
+}
+
+function claimsAndroidOrMobile(cfg: Record<string, unknown>): boolean {
+  if (configClaimsMobile(cfg)) return true;
+  const nav = cfg["navigator"] as Record<string, unknown> | undefined;
+  return typeof nav?.["platform"] === "string" && normalizePlatform(nav["platform"]) === "Android";
+}
+
+/**
+ * Align `speech.voices` with `navigator.language`:
+ * - Reorders the matched voice to **index 0** (ShardX `chrome.dll` ignores
+ *   JSON `is_default` and unconditionally sets `default = (index == 0)`) and
+ *   updates `is_default` (`true` at index 0, `false` on others).
+ * - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
+ *   `en-US` -> any `en-*`. Never leaves a foreign default (`ru-RU` / `de-DE`)
+ *   for unsupported locales.
+ * - On Android / mobile profiles where `speech.voices` is absent or empty,
+ *   seeds the full 60-entry `ANDROID_TTS_VOICES` catalog and reorders the
+ *   matched locale to index 0 so the engine never falls back to `as_IN`.
+ */
+export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
+  const nav = cfg["navigator"] as Record<string, unknown> | undefined;
+  const rawLang = typeof nav?.["language"] === "string" ? nav["language"].trim() : "";
+  if (!rawLang || rawLang.toLowerCase() === "auto") return false;
+  const targetNorm = normBcp47(rawLang);
+  const targetPrimary = primaryLanguage(rawLang);
+  if (!targetPrimary) return false;
+
+  let populated = false;
+  let speech = cfg["speech"] as Record<string, unknown> | undefined;
+  let voices = speech && typeof speech === "object" && Array.isArray(speech["voices"])
+    ? (speech["voices"] as unknown[])
+    : null;
+
+  if (!voices || voices.length === 0) {
+    if (!claimsAndroidOrMobile(cfg)) return false;
+    if (!speech || typeof speech !== "object" || Array.isArray(speech)) {
+      speech = {};
+      cfg["speech"] = speech;
+    }
+    voices = seedAndroidVoices();
+    speech["voices"] = voices;
+    populated = true;
   }
-  return "en-US";
+
+  const voiceLang = (v: unknown): string => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return "";
+    const l = (v as Record<string, unknown>)["lang"];
+    return typeof l === "string" ? l : "";
+  };
+  const isLocal = (v: unknown): boolean | null => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const ls = (v as Record<string, unknown>)["local_service"];
+    return typeof ls === "boolean" ? ls : null;
+  };
+  const findMatch = (filter: (v: unknown) => boolean): number => {
+    let idx = voices!.findIndex((v) => filter(v) && normBcp47(voiceLang(v)) === targetNorm);
+    if (idx >= 0) return idx;
+    idx = voices!.findIndex((v) => filter(v) && primaryLanguage(voiceLang(v)) === targetPrimary);
+    if (idx >= 0) return idx;
+    idx = voices!.findIndex((v) => filter(v) && normBcp47(voiceLang(v)) === "en-us");
+    if (idx >= 0) return idx;
+    return voices!.findIndex((v) => filter(v) && primaryLanguage(voiceLang(v)) === "en");
+  };
+
+  const targetIdx = findMatch(() => true);
+  if (targetIdx < 0) return populated;
+
+  let changed = populated;
+  const defaultsOk = Boolean((voices[0] as Record<string, unknown> | undefined)?.["is_default"] === true)
+    && voices.slice(1).every((v) => (v as Record<string, unknown> | undefined)?.["is_default"] !== true);
+
+  if (targetIdx !== 0) {
+    const [picked] = voices.splice(targetIdx, 1);
+    voices.unshift(picked);
+    changed = true;
+  }
+
+  // On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
+  // voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
+  // Promote the locale-matching remote voice to the first `local_service: false` slot so
+  // `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
+  if (isLocal(voices[0]) === true) {
+    const firstRemoteIdx = voices.findIndex((v) => isLocal(v) === false);
+    if (firstRemoteIdx > 0) {
+      const remoteMatchIdx = findMatch((v) => isLocal(v) === false);
+      if (remoteMatchIdx > firstRemoteIdx) {
+        const [pickedRemote] = voices.splice(remoteMatchIdx, 1);
+        voices.splice(firstRemoteIdx, 0, pickedRemote);
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed && defaultsOk) return false;
+
+  for (let i = 0; i < voices.length; i++) {
+    const item = voices[i];
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      (item as Record<string, unknown>)["is_default"] = i === 0;
+    }
+  }
+  return true;
 }
 
 export type GeoLookup = (proxy: ParsedProxy | null) => Promise<GeoInfo>;
@@ -142,7 +355,10 @@ export async function resolveAutoFields(
   const wantLang = !!(nav && nav["language"] === "auto");
   const geoCfg = cfg["geolocation"] as Record<string, unknown> | undefined;
   const wantGeo = !!(geoCfg && typeof geoCfg === "object" && geoCfg["mode"] === "auto");
-  if (!wantTz && !wantLang && !wantGeo) return null;
+  if (!wantTz && !wantLang && !wantGeo) {
+    alignSpeechDefaultVoice(cfg);
+    return null;
+  }
 
   let geo: GeoInfo | null = null;
   if (proxy) {
@@ -190,6 +406,8 @@ export async function resolveAutoFields(
     // Always overwrite — matches launch.rs (even hardcoded values are replaced).
     cfg["icu_locale"] = resolvedLocale;
   }
+
+  alignSpeechDefaultVoice(cfg);
 
   if (wantGeo) {
     if (lat !== null && lng !== null) {
