@@ -290,6 +290,12 @@
         "is_default": false
       },
       {
+        "name": "Google português do Brasil",
+        "lang": "pt-BR",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -370,12 +376,6 @@
       {
         "name": "Google polski",
         "lang": "pl-PL",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google português do Brasil",
-        "lang": "pt-BR",
         "local_service": false,
         "is_default": false
       },

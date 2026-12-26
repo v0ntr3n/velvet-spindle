@@ -290,14 +290,14 @@
         "is_default": false
       },
       {
-        "name": "Google Deutsch",
-        "lang": "de-DE",
+        "name": "Google US English",
+        "lang": "en-US",
         "local_service": false,
         "is_default": false
       },
       {
-        "name": "Google US English",
-        "lang": "en-US",
+        "name": "Google Deutsch",
+        "lang": "de-DE",
         "local_service": false,
         "is_default": false
       },

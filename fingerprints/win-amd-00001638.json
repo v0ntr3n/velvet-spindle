@@ -298,6 +298,12 @@
         "is_default": false
       },
       {
+        "name": "Google 日本語",
+        "lang": "ja-JP",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -354,12 +360,6 @@
       {
         "name": "Google italiano",
         "lang": "it-IT",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google 日本語",
-        "lang": "ja-JP",
         "local_service": false,
         "is_default": false
       },

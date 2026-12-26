@@ -287,6 +287,12 @@
         "is_default": true
       },
       {
+        "name": "Google Nederlands",
+        "lang": "nl-NL",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -355,12 +361,6 @@
       {
         "name": "Google 한국의",
         "lang": "ko-KR",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google Nederlands",
-        "lang": "nl-NL",
         "local_service": false,
         "is_default": false
       },
