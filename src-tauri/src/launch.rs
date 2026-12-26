@@ -166,8 +166,9 @@ impl Drop for Starting {
 /// The engine turns `window.outer_*` into `--window-size`; with nothing to turn,
 /// Chromium sizes the window from the real monitor's work area and the result
 /// has no relation to the screen the profile claims. Shape follows the
-/// library's own desktop entries: the window fills the work area one pixel
-/// short, and the viewport is 87 px shorter again for the browser's chrome.
+/// library's desktop entries: the window fills the work area 4 px short in
+/// height (preventing Win32 1.25x DPR frame inflation from overflowing
+/// `screen.availHeight`), and the viewport is 87 px shorter again for chrome.
 /// Returns the block it derived, so the caller can also put it in the profile.
 fn fill_window_from_screen(
     raw: &mut serde_json::Map<String, serde_json::Value>,
@@ -187,7 +188,11 @@ fn fill_window_from_screen(
         return None;
     }
 
-    let outer_h = (avail_h - 1).max(1);
+    let outer_h = if profile::claims_mobile(raw) {
+        avail_h
+    } else {
+        crate::fingerprints::desktop_derived_outer_height(avail_h)
+    };
     // Start from the window block the profile already has, if any: it names no
     // size (that is why we are here), but it may carry settings of its own —
     // `keep_focus` among them — and replacing the block whole would drop them
@@ -521,6 +526,7 @@ pub async fn launch_profile_unlocked(
 
 /// As `launch_profile`, but joins the browser to a synchronisation group:
 /// every profile launched under the same `sync_group` mirrors input.
+#[cfg_attr(not(feature = "automation"), allow(dead_code))]
 pub async fn launch_profile_synced(
     profile_id: &str,
     enable_cdp: bool,
@@ -939,6 +945,9 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     // Retained for backward compatibility: Chromium 159's StaticStorageQuota
     // hard-caps quotas >= 10 GiB at 10 GiB in both normal and incognito modes.
     normalize_desktop_storage_estimate(&mut raw, &input.profile_id);
+    // Guarantee every profile (legacy, imported, or template-derived) is sanitized
+    // before window derivation and before reaching `chrome.exe`.
+    crate::fingerprints::sanitize_fingerprint_config(&mut raw);
     // The proxy probe and the geo lookup are the slow part: a cancel made
     // while they ran stops here, before anything is written.
     check_cancel(&input.profile_id)?;
@@ -986,6 +995,9 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
         // --shardx-real-screen overrides screen dimensions, not device_pixel_ratio.
         crate::sync_dpr_to_real_display(&w, &mut raw);
     }
+    // Re-run idempotent sanitizer after host-display clamping / DPR sync so
+    // window geometry margin and clean DPR hold right before writing `fingerprint.json`.
+    crate::fingerprints::sanitize_fingerprint_config(&mut raw);
     let json = serde_json::to_string(&raw).context("serialize profile")?;
 
     // Pass fingerprint by file path — inline JSON overflows Windows' 32767-char CreateProcess limit.
@@ -2214,7 +2226,12 @@ fn real_screen_window_size(raw: &serde_json::Map<String, serde_json::Value>) -> 
         .filter(|&v| v > 0)
         .unwrap_or(h);
     if avail_w > 0 && avail_h > 0 {
-        Some((avail_w, (avail_h - 1).max(1)))
+        let outer_h = if profile::claims_mobile(raw) {
+            avail_h
+        } else {
+            crate::fingerprints::desktop_derived_outer_height(avail_h)
+        };
+        Some((avail_w, outer_h))
     } else {
         None
     }
@@ -2311,9 +2328,9 @@ mod tests {
         fill_window_from_screen(&mut raw);
         let w = raw["window"].as_object().unwrap();
         assert_eq!(w["outer_width"], 1920);
-        assert_eq!(w["outer_height"], 1031);
+        assert_eq!(w["outer_height"], 1028);
         assert_eq!(w["inner_width"], 1920);
-        assert_eq!(w["inner_height"], 944);
+        assert_eq!(w["inner_height"], 941);
     }
 
     #[test]
@@ -2336,7 +2353,7 @@ mod tests {
         fill_window_from_screen(&mut raw);
         let w = raw["window"].as_object().unwrap();
         assert_eq!(w["outer_width"], 1366);
-        assert_eq!(w["outer_height"], 767);
+        assert_eq!(w["outer_height"], 764);
     }
 
     #[test]
@@ -2355,7 +2372,7 @@ mod tests {
         fill_window_from_screen(&mut raw);
         let w = raw["window"].as_object().unwrap();
         assert_eq!(w["outer_width"], 1600);
-        assert_eq!(w["outer_height"], 859);
+        assert_eq!(w["outer_height"], 856);
     }
 
     // ---- A new Windows/Linux profile takes this computer's screen ----
@@ -2394,8 +2411,8 @@ mod tests {
         assert_eq!(s["avail_height"], 1392, "the template's 48 px taskbar stays");
         assert_eq!(s["device_pixel_ratio"].as_f64(), Some(1.5), "the host's scale goes with its size");
         let w = raw["window"].as_object().unwrap();
-        assert_eq!((w["outer_width"].as_i64(), w["outer_height"].as_i64()), (Some(2560), Some(1391)));
-        assert_eq!(w["inner_height"], 1304);
+        assert_eq!((w["outer_width"].as_i64(), w["outer_height"].as_i64()), (Some(2560), Some(1388)));
+        assert_eq!(w["inner_height"], 1301);
         assert_eq!(w["keep_focus"], true, "the window's own settings stay");
         assert_window_fits(&raw);
         // The launch keeps that window: it already fits the screen.
@@ -3295,7 +3312,7 @@ mod tests {
         assert!(!off.iter().any(|a| a == "--shardx-real-screen"));
         assert!(!off.iter().any(|a| a.starts_with("--window-size=")));
 
-        // Without a window block, fall back to screen avail_width x (avail_height - 1).
+        // Without a window block, fall back to screen avail_width x (avail_height - 4).
         let scr_only = input(
             json!({
                 "_meta": { "id": "p-rs2", "rev": 1 },
@@ -3307,7 +3324,7 @@ mod tests {
         let mut raw2 = scr_only.stored.config.clone();
         raw2.remove("_meta");
         let on2 = run(true, &raw2, &scr_only);
-        assert!(on2.contains(&"--window-size=1920,1039".to_string()), "{on2:?}");
+        assert!(on2.contains(&"--window-size=1920,1036".to_string()), "{on2:?}");
 
         // Operator's own --window-size in extra_args suppresses the auto one.
         let s_custom = crate::settings::Settings { extra_args: "--window-size=1280,800".into(), ..settings() };
@@ -3379,7 +3396,7 @@ mod tests {
         }));
         assert!(claim_host_screen(&mut win, Some((1920, 1080, 1.0))));
         assert_eq!(win["screen"]["avail_height"], 1040, "Windows gets 40 px taskbar inset when template had 0");
-        assert_eq!(win["window"]["outer_height"], 1039);
+        assert_eq!(win["window"]["outer_height"], 1036);
 
         let mut linux = obj(json!({
             "_meta": { "id": "" },
@@ -3751,5 +3768,79 @@ mod tests {
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
         assert!(args.iter().any(|a| a == "--shardx-automation"));
         assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")), "{args:?}");
+    }
+
+    #[test]
+    fn pre_launch_pipeline_sanitizes_legacy_profile_before_window_derivation() {
+        let mk_legacy = || {
+            obj(json!({
+                "name": "legacy-win11-hd5300",
+                "navigator": {
+                    "platform": "Windows",
+                    "platform_version": "19.0.0",
+                    "user_agent": WIN_UA,
+                    "max_touch_points": 10
+                },
+                "client_hints": { "platform_version": "19.0.0" },
+                "screen": {
+                    "width": 1920,
+                    "height": 1080,
+                    "avail_width": 1920,
+                    "avail_height": 1040,
+                    "device_pixel_ratio": 1.2500000476837158
+                },
+                "webgpu": {
+                    "vendor": "intel",
+                    "architecture": "gen-8",
+                    "subgroupMinSize": 0,
+                    "subgroupMaxSize": 0,
+                    "features": ["subgroups", "subgroup-size-control", "shader-f16"],
+                    "limits": { "maxTextureDimension2D": 16384, "maxImmediateSize": null }
+                },
+                "battery": { "laptop": false, "charging_time": "Infinity" },
+                "connection": { "rtt_msec": 50, "save_data": false }
+            }))
+        };
+
+        // 1. Live host settle + sanitize + window derivation (adapts cleanly on Win10 or Win11 host).
+        let mut raw = mk_legacy();
+        crate::settle_platform_version(&mut raw);
+        crate::fingerprints::sanitize_fingerprint_config(&mut raw);
+        fill_window_from_screen(&mut raw);
+        crate::fingerprints::sanitize_fingerprint_config(&mut raw);
+
+        let expected_avail_h = if crate::platform_version::claims_windows10(&raw) { 1040 } else { 1032 };
+        assert_eq!(raw["screen"]["device_pixel_ratio"], json!(1.25));
+        assert_eq!(raw["screen"]["avail_height"], json!(expected_avail_h));
+        let want_oh = crate::fingerprints::desktop_derived_outer_height(expected_avail_h);
+        assert_eq!(raw["window"]["outer_height"], json!(want_oh));
+        assert_eq!(raw["window"]["inner_height"], json!(want_oh - 87));
+        assert_eq!(raw["navigator"]["max_touch_points"], json!(0));
+        assert!(raw["webgpu"].get("subgroupMinSize").is_none());
+        assert_eq!(raw["webgpu"]["features"], json!(["shader-f16"]));
+        assert!(raw["webgpu"]["limits"].get("maxImmediateSize").is_none());
+        assert!(raw["battery"]["charging_time"].is_null());
+        assert!(raw["connection"].get("save_data").is_none());
+
+        // 2. Explicit Win11 host settle enforces 48px taskbar (1032) and derived outer_height 1028.
+        let mut raw_win11 = mk_legacy();
+        crate::platform_version::settle_platform_version_for_host(&mut raw_win11, Some(22631));
+        crate::fingerprints::sanitize_fingerprint_config(&mut raw_win11);
+        fill_window_from_screen(&mut raw_win11);
+        crate::fingerprints::sanitize_fingerprint_config(&mut raw_win11);
+        assert_eq!(raw_win11["screen"]["avail_height"], json!(1032));
+        assert_eq!(raw_win11["window"]["outer_height"], json!(1028));
+        assert_eq!(raw_win11["window"]["inner_height"], json!(941));
+
+        // 3. Post-clamp sanitizer pass recovers from `avail_height - 1` (823 on 824 @ 1.25x DPR).
+        let mut post_clamp = obj(json!({
+            "navigator": { "platform": "Windows", "platform_version": "10.0.0", "user_agent": WIN_UA },
+            "client_hints": { "platform_version": "10.0.0" },
+            "screen": { "width": 1536, "height": 864, "avail_width": 1536, "avail_height": 824, "device_pixel_ratio": 1.25 },
+            "window": { "outer_width": 1536, "outer_height": 823, "inner_width": 1536, "inner_height": 736 }
+        }));
+        assert!(crate::fingerprints::sanitize_fingerprint_config(&mut post_clamp));
+        assert_eq!(post_clamp["window"]["outer_height"], json!(820));
+        assert_eq!(post_clamp["window"]["inner_height"], json!(733));
     }
 }
