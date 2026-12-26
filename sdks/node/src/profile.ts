@@ -109,10 +109,10 @@ export class Profile {
   }
 
   get hasWebGPU(): boolean {
-    const wgp = this.config["webgpu"] as Record<string, unknown> | null | undefined;
-    if (!wgp) return false;
-    const limits = wgp["limits"];
-    return !!(limits && typeof limits === "object" && Object.keys(limits as object).length > 0);
+    const wgp = this.config["webgpu"];
+    if (!wgp || typeof wgp !== "object" || Array.isArray(wgp)) return false;
+    const limits = (wgp as Record<string, unknown>)["limits"];
+    return !!(limits && typeof limits === "object" && !Array.isArray(limits) && Object.keys(limits as object).length > 0);
   }
 }
 

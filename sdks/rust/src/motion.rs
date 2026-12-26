@@ -30,12 +30,16 @@
 //! ```
 
 use std::borrow::Cow;
+use std::sync::Mutex as StdMutex;
 
 use anyhow::Result;
 use chromiumoxide::{Command, Method, Page};
 use chromiumoxide_types::MethodId;
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::control::StealthCdp;
 
 /// A CDP call to a domain chromiumoxide has no generated type for.
 #[derive(Serialize)]
@@ -56,19 +60,104 @@ impl Command for RawCommand {
     type Response = Value;
 }
 
+enum Transport<'a> {
+    Page(&'a Page),
+    Stealth(&'a StealthCdp),
+}
+
 /// Human input on one page. Cheap to make — it borrows the connection.
 pub struct Motion<'a> {
-    page: &'a Page,
+    transport: Transport<'a>,
+    pointer_pos: StdMutex<Option<(f64, f64)>>,
+    pointer_lock: AsyncMutex<()>,
+}
+
+fn pick_off_target(off_target: Option<(f64, f64)>, vw: f64, vh: f64) -> (f64, f64) {
+    let vw = if vw.is_finite() && vw > 0.0 { vw } else { 1280.0 };
+    let vh = if vh.is_finite() && vh > 0.0 { vh } else { 800.0 };
+    let max_x = (vw - 1.0).max(1.0);
+    let max_y = (vh - 1.0).max(1.0);
+    let clamp_pt = |px: f64, py: f64| -> (f64, f64) { (px.clamp(1.0, max_x), py.clamp(1.0, max_y)) };
+    let (ox1, oy1) = clamp_pt(vw * 0.12, vh * 0.12);
+    let Some((tx, ty)) = off_target else {
+        return (ox1, oy1);
+    };
+    if !tx.is_finite() || !ty.is_finite() {
+        return (ox1, oy1);
+    }
+    let dist_ok = |ox: f64, oy: f64| (tx - ox).hypot(ty - oy) >= 40.0;
+    if dist_ok(ox1, oy1) {
+        return (ox1, oy1);
+    }
+    let (ox2, oy2) = clamp_pt(vw * 0.85, vh * 0.85);
+    if dist_ok(ox2, oy2) {
+        return (ox2, oy2);
+    }
+    let corners = [(1.0, 1.0), (max_x, 1.0), (1.0, max_y), (max_x, max_y)];
+    corners
+        .into_iter()
+        .max_by(|&(ax, ay), &(bx, by)| {
+            let da = (tx - ax).hypot(ty - ay);
+            let db = (tx - bx).hypot(ty - by);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or((ox1, oy1))
 }
 
 impl<'a> Motion<'a> {
     pub fn new(page: &'a Page) -> Self {
-        Self { page }
+        Self {
+            transport: Transport::Page(page),
+            pointer_pos: StdMutex::new(None),
+            pointer_lock: AsyncMutex::new(()),
+        }
+    }
+
+    pub fn from_cdp(cdp: &'a StealthCdp) -> Self {
+        Self {
+            transport: Transport::Stealth(cdp),
+            pointer_pos: StdMutex::new(None),
+            pointer_lock: AsyncMutex::new(()),
+        }
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value> {
-        let r = self.page.execute(RawCommand { method, params }).await?;
-        Ok(r.result.clone())
+        match self.transport {
+            Transport::Page(page) => {
+                let r = page.execute(RawCommand { method, params }).await?;
+                Ok(r.result.clone())
+            }
+            Transport::Stealth(cdp) => cdp.send(method, params).await,
+        }
+    }
+
+    async fn viewport_dimensions(&self) -> (f64, f64) {
+        if let Ok(m) = self.call("Page.getLayoutMetrics", json!({})).await {
+            let v = m
+                .get("cssVisualViewport")
+                .or_else(|| m.get("visualViewport"))
+                .or_else(|| m.get("cssLayoutViewport"))
+                .or_else(|| m.get("layoutViewport"));
+            if let Some(v) = v {
+                let w = v.get("clientWidth").and_then(Value::as_f64).unwrap_or(0.0);
+                let h = v.get("clientHeight").and_then(Value::as_f64).unwrap_or(0.0);
+                if w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0 {
+                    return (w, h);
+                }
+            }
+        }
+        (1280.0, 800.0)
+    }
+
+    async fn ensure_pointer_locked(&self, off_target: Option<(f64, f64)>) -> Result<(f64, f64)> {
+        if let Some(pos) = *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Ok(pos);
+        }
+        let (vw, vh) = self.viewport_dimensions().await;
+        let (ox, oy) = pick_off_target(off_target, vw, vh);
+        self.call("Motion.createPointer", json!({ "x": ox, "y": oy })).await?;
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((ox, oy));
+        Ok((ox, oy))
     }
 
     fn ms(v: &Value) -> f64 {
@@ -77,10 +166,26 @@ impl<'a> Motion<'a> {
 
     // ---- pointer ----
 
+    /// Currently tracked pointer coordinates `(x, y)` on this `Motion` instance, if initialized.
+    pub fn pointer_pos(&self) -> Option<(f64, f64)> {
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ensure the per-instance `Motion` pointer exists (one-time `Motion.createPointer`).
+    /// When uninitialized, picks an off-target position inside the viewport (>= 40px from
+    /// `off_target`, or near the viewport origin if `None`). Subsequent calls reuse the
+    /// existing pointer without emitting another `Motion.createPointer`.
+    pub async fn ensure_pointer(&self, off_target: Option<(f64, f64)>) -> Result<(f64, f64)> {
+        let _guard = self.pointer_lock.lock().await;
+        self.ensure_pointer_locked(off_target).await
+    }
+
     /// Where the cursor starts. Not a movement — call it before anything else,
     /// since a guessed origin produces the wrong duration and curve.
     pub async fn create_pointer(&self, x: f64, y: f64) -> Result<()> {
+        let _guard = self.pointer_lock.lock().await;
         self.call("Motion.createPointer", json!({ "x": x, "y": y })).await?;
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
         Ok(())
     }
 
@@ -93,6 +198,7 @@ impl<'a> Motion<'a> {
         pace_scale: Option<f64>,
         seed: Option<i64>,
     ) -> Result<()> {
+        let _guard = self.pointer_lock.lock().await;
         let mut p = json!({ "x": x, "y": y });
         if let Some(v) = pace_scale {
             p["paceScale"] = json!(v);
@@ -101,17 +207,22 @@ impl<'a> Motion<'a> {
             p["seed"] = json!(v);
         }
         self.call("Motion.createPointer", p).await?;
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
         Ok(())
     }
 
-    /// Move along a human trajectory. `target_width` is the element's real
-    /// width; it feeds Fitts's law, so a small target genuinely takes longer.
+    /// Move along a human trajectory, creating the pointer once off-target if uninitialized.
+    /// `target_width` is the element's real width; it feeds Fitts's law, so a small target genuinely takes longer.
     pub async fn glide_to(&self, x: f64, y: f64, target_width: Option<f64>) -> Result<f64> {
+        let _guard = self.pointer_lock.lock().await;
+        self.ensure_pointer_locked(Some((x, y))).await?;
         let mut p = json!({ "x": x, "y": y });
         if let Some(w) = target_width {
             p["targetWidth"] = json!(w);
         }
-        Ok(Self::ms(&self.call("Motion.glideTo", p).await?))
+        let res = self.call("Motion.glideTo", p).await?;
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+        Ok(Self::ms(&res))
     }
 
     /// Press and release where the pointer already is.
@@ -120,7 +231,8 @@ impl<'a> Motion<'a> {
         Ok(Self::ms(&self.call("Motion.tap", p).await?))
     }
 
-    /// Press here, travel with the button held, release there.
+    /// Press here, travel with the button held, release there (creates pointer once
+    /// off-target if uninitialized).
     pub async fn drag_to(
         &self,
         x: f64,
@@ -128,11 +240,15 @@ impl<'a> Motion<'a> {
         target_width: Option<f64>,
         button: &str,
     ) -> Result<f64> {
+        let _guard = self.pointer_lock.lock().await;
+        self.ensure_pointer_locked(Some((x, y))).await?;
         let mut p = json!({ "x": x, "y": y, "button": button });
         if let Some(w) = target_width {
             p["targetWidth"] = json!(w);
         }
-        Ok(Self::ms(&self.call("Motion.dragTo", p).await?))
+        let res = self.call("Motion.dragTo", p).await?;
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+        Ok(Self::ms(&res))
     }
 
     /// Scroll under the pointer with the device the profile's platform implies
@@ -164,7 +280,9 @@ impl<'a> Motion<'a> {
     }
 
     pub async fn destroy_pointer(&self) -> Result<()> {
+        let _guard = self.pointer_lock.lock().await;
         self.call("Motion.destroyPointer", json!({})).await?;
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
 
@@ -256,5 +374,149 @@ impl<'a> Motion<'a> {
             p["turnMs"] = json!(v);
         }
         self.call("Motion.setOrientation", p).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Motion;
+    use crate::control::StealthCdp;
+    use async_tungstenite::tokio::accept_async;
+    use async_tungstenite::tungstenite::Message;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+
+    #[tokio::test]
+    async fn motion_from_cdp_drives_stealth_cdp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}/devtools/browser/motion");
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut seen = Vec::new();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let sid = req.get("sessionId").and_then(|v| v.as_str()).map(String::from);
+                seen.push((method.clone(), sid));
+                let resp = match method.as_str() {
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": { "targetInfos": [{ "targetId": "T1", "type": "page" }] }
+                    }),
+                    "Target.attachToTarget" => json!({
+                        "id": id,
+                        "result": { "sessionId": "S1" }
+                    }),
+                    m if m.starts_with("Motion.") => json!({
+                        "id": id,
+                        "result": { "durationMs": 42.0 }
+                    }),
+                    "Browser.close" => {
+                        let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string())).await;
+                        break;
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string())).await;
+            }
+            seen
+        });
+
+        let cdp = StealthCdp::connect(&url).await.unwrap();
+        let motion = Motion::from_cdp(&cdp);
+        motion.create_pointer(15.0, 25.0).await.unwrap();
+        assert_eq!(motion.glide_to(320.0, 240.0, Some(120.0)).await.unwrap(), 42.0);
+        assert_eq!(motion.tap("left", 1).await.unwrap(), 42.0);
+        assert_eq!(motion.enter_text("hello", false).await.unwrap(), 42.0);
+        assert_eq!(motion.wheel(120.0, None).await.unwrap(), 42.0);
+        cdp.close().await.unwrap();
+
+        let seen = srv.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                ("Target.getTargets".to_string(), None),
+                ("Target.attachToTarget".to_string(), None),
+                ("Page.enable".to_string(), Some("S1".to_string())),
+                ("Motion.createPointer".to_string(), Some("S1".to_string())),
+                ("Motion.glideTo".to_string(), Some("S1".to_string())),
+                ("Motion.tap".to_string(), Some("S1".to_string())),
+                ("Motion.enterText".to_string(), Some("S1".to_string())),
+                ("Motion.wheel".to_string(), Some("S1".to_string())),
+                ("Browser.close".to_string(), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn motion_ensure_pointer_creates_once_off_target_and_tracks_pointer_pos() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("ws://127.0.0.1:{port}/devtools/page/motion-ensure");
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut recorded = Vec::new();
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let params = req["params"].clone();
+                recorded.push((method.clone(), params));
+                let resp = match method.as_str() {
+                    "Page.getLayoutMetrics" => json!({
+                        "id": id,
+                        "result": { "cssVisualViewport": { "clientWidth": 1000.0, "clientHeight": 800.0 } }
+                    }),
+                    m if m.starts_with("Motion.") => json!({ "id": id, "result": { "durationMs": 25.0 } }),
+                    "Browser.close" => {
+                        let _ = ws.send(Message::Text(json!({ "id": id, "result": {} }).to_string())).await;
+                        break;
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(resp.to_string())).await;
+            }
+            recorded
+        });
+
+        let cdp = StealthCdp::connect(&url).await.unwrap();
+        let motion = Motion::from_cdp(&cdp);
+        assert_eq!(motion.pointer_pos(), None);
+
+        // Concurrent glide_to near (120, 96) emits a single off-target Motion.createPointer at (850, 680).
+        let (d1, d2) = tokio::join!(
+            motion.glide_to(120.0, 96.0, Some(80.0)),
+            motion.glide_to(500.0, 300.0, Some(100.0)),
+        );
+        assert_eq!(d1.unwrap(), 25.0);
+        assert_eq!(d2.unwrap(), 25.0);
+        assert!(motion.pointer_pos().is_some());
+
+        assert_eq!(motion.drag_to(620.0, 340.0, None, "left").await.unwrap(), 25.0);
+        assert_eq!(motion.pointer_pos(), Some((620.0, 340.0)));
+        assert_eq!(motion.ensure_pointer(Some((10.0, 10.0))).await.unwrap(), (620.0, 340.0));
+
+        motion.destroy_pointer().await.unwrap();
+        assert_eq!(motion.pointer_pos(), None);
+
+        // After destroy_pointer, ensure_pointer(None) initializes at viewport origin offset (120, 96).
+        assert_eq!(motion.ensure_pointer(None).await.unwrap(), (120.0, 96.0));
+        assert_eq!(motion.pointer_pos(), Some((120.0, 96.0)));
+        cdp.close().await.unwrap();
+
+        let recorded = srv.await.unwrap();
+        let creates: Vec<_> = recorded
+            .iter()
+            .filter(|(m, _)| m == "Motion.createPointer")
+            .collect();
+        assert_eq!(creates.len(), 2, "expected 1 create before destroy and 1 after: {recorded:?}");
+        assert_eq!(creates[0].1, json!({ "x": 850.0, "y": 680.0 }));
+        assert_eq!(creates[1].1, json!({ "x": 120.0, "y": 96.0 }));
     }
 }

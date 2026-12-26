@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { openApp, waitForIdle } from "./support/app";
+import { appModule, openApp, waitForIdle } from "./support/app";
 import { openSearch } from "./support/search";
 
 const card = (page: Page, label: string) => page.locator("[data-fingerprint-id]", { hasText: label });
@@ -236,11 +236,13 @@ test("Delete removes an imported fingerprint behind Undo; on a built-in one it o
 });
 
 test("a double click on New profile from this opens the form once and makes nothing", async ({ page }) => {
-  // The Profiles page doesn't ask for this machine's GPU check; the
-  // Fingerprints page does, and here it is slow: the clicks land while it runs.
+  // App startup may have already probed GPU compat; reset it so this test
+  // exercises the slow-probe race where both clicks land while it runs.
   await openApp(page, { section: "profiles" });
+  await appModule(page, "/src/shared/model/gpuCompat.ts", "__gpuCompat");
   await page.evaluate(() => {
     (window as unknown as { __shardxMockSlow: Record<string, number> }).__shardxMockSlow = { gpu_caps_compat: 3000 };
+    (window as unknown as { __gpuCompat: { useGpuCompat: { setState: (s: Record<string, unknown>) => void } } }).__gpuCompat.useGpuCompat.setState({ loaded: false, loading: false, caps: null, byId: {} });
   });
   await page.locator("aside").getByText("Fingerprints", { exact: true }).click();
   const before = await profileCount(page);

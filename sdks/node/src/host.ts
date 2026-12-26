@@ -8,6 +8,15 @@ import { cpus, platform as osPlatform, totalmem } from "node:os";
 import { execFileSync, execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
+/** Canonical host OS name (`"Windows" | "macOS" | "Linux" | ""`). */
+export function hostOsName(): string {
+  const plat = osPlatform();
+  if (plat === "win32") return "Windows";
+  if (plat === "darwin") return "macOS";
+  if (plat === "linux") return "Linux";
+  return "";
+}
+
 /** Logical CPU count (SMT threads). Falls back to 8 if `os.cpus()` is empty. */
 export function hostLogicalCores(): number {
   try {
@@ -109,7 +118,49 @@ function macScreenSize(): Size | null {
   return best;
 }
 
-function windowsScreenSize(): Size | null {
+const WINDOWS_DPI_SCRIPT = [
+  "$t = Add-Type -MemberDefinition '",
+  '[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v);',
+  '[DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int v);',
+  '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
+  '[DllImport("user32.dll")] public static extern uint GetDpiForSystem();',
+  '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);',
+  '[DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);',
+  '[DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr hdc);',
+  '[DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr hdc, int n);',
+  "' -Name SxDpi -Namespace Sx -PassThru;",
+  "try { if (-not $t::SetProcessDpiAwarenessContext([IntPtr](-4))) { try { [void]$t::SetProcessDpiAwareness(2) } catch { [void]$t::SetProcessDPIAware() } } } catch { try { [void]$t::SetProcessDpiAwareness(2) } catch { try { [void]$t::SetProcessDPIAware() } catch {} } };",
+  "$dpi = 0;",
+  "try { $dpi = [int]$t::GetDpiForSystem() } catch {};",
+  "if ($dpi -le 0) { $hdc = $t::GetDC([IntPtr]::Zero); if ($hdc -ne [IntPtr]::Zero) { try { $dpi = $t::GetDeviceCaps($hdc, 88) } finally { [void]$t::ReleaseDC([IntPtr]::Zero, $hdc) } } };",
+  "$w = $t::GetSystemMetrics(0); $h = $t::GetSystemMetrics(1);",
+  'Write-Output "$w $h $dpi"',
+].join(" ");
+
+function windowsDisplayMetrics(): { width: number; height: number; scale: number } | null {
+  try {
+    const out = execFileSync("powershell", ["-NoProfile", "-Command", WINDOWS_DPI_SCRIPT], {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 8000,
+    }).toString().trim();
+    const parts = out.split(/\s+/);
+    if (parts.length < 3) return null;
+    const physW = Number(parts[0]);
+    const physH = Number(parts[1]);
+    const dpi = Number(parts[2]);
+    const scale = roundScale(dpi / 96);
+    if (scale === null || !Number.isFinite(physW) || !Number.isFinite(physH) || physW <= 0 || physH <= 0) {
+      return null;
+    }
+    const width = Math.max(1, Math.round(physW / scale));
+    const height = Math.max(1, Math.round(physH / scale));
+    return { width, height, scale };
+  } catch {
+    return null;
+  }
+}
+
+function windowsScreenSizeFallback(): Size | null {
   try {
     const out = execSync(
       'powershell -NoProfile -Command ' +
@@ -127,6 +178,12 @@ function windowsScreenSize(): Size | null {
     return null;
   }
   return null;
+}
+
+function windowsScreenSize(): Size | null {
+  const m = windowsDisplayMetrics();
+  if (m) return [m.width, m.height];
+  return windowsScreenSizeFallback();
 }
 
 function linuxScreenSize(): Size | null {
@@ -187,19 +244,9 @@ function macScreenScale(): number | null {
 }
 
 function windowsScreenScale(): number | null {
-  try {
-    const out = execSync(
-      'powershell -NoProfile -Command ' +
-      '"Add-Type -AssemblyName System.Drawing; ' +
-      '[System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX / 96.0"',
-      { stdio: ["ignore", "pipe", "ignore"], timeout: 4000 },
-    ).toString().trim();
-    const s = roundScale(Number(out));
-    if (s !== null) return s;
-  } catch {
-    // Fall back below if screen size is readable.
-  }
-  return windowsScreenSize() !== null ? 1 : null;
+  const m = windowsDisplayMetrics();
+  if (m) return m.scale;
+  return windowsScreenSizeFallback() !== null ? 1 : null;
 }
 
 function linuxScreenScale(): number | null {

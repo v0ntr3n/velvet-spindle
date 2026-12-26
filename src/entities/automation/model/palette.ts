@@ -460,7 +460,7 @@ export const PALETTE: Category[] = [
         label: "palette.click.label",
         about: "palette.click.about",
         params: [{ name: "selector", label: "palette.click.selector.label", kind: "text", hint: "palette.click.selector.hint" },
-          { name: "timeout", label: "palette.click.timeout.label", kind: "number", default: 5 },
+          { name: "timeout", label: "palette.click.timeout.label", kind: "number", min: 0, default: 5 },
           NEW_TAB,
         ],
       },
@@ -470,7 +470,7 @@ export const PALETTE: Category[] = [
         label: "palette.doubleclick.label",
         about: "palette.doubleclick.about",
         params: [{ name: "selector", label: "palette.doubleclick.selector.label", kind: "text", hint: "palette.doubleclick.selector.hint" },
-          { name: "timeout", label: "palette.doubleclick.timeout.label", kind: "number", default: 5 },
+          { name: "timeout", label: "palette.doubleclick.timeout.label", kind: "number", min: 0, default: 5 },
           NEW_TAB,
         ],
       },
@@ -480,7 +480,7 @@ export const PALETTE: Category[] = [
         label: "palette.rightclick.label",
         about: "palette.rightclick.about",
         params: [{ name: "selector", label: "palette.rightclick.selector.label", kind: "text", hint: "palette.rightclick.selector.hint" },
-          { name: "timeout", label: "palette.rightclick.timeout.label", kind: "number", default: 5 },
+          { name: "timeout", label: "palette.rightclick.timeout.label", kind: "number", min: 0, default: 5 },
         ],
       },
       {
@@ -489,7 +489,7 @@ export const PALETTE: Category[] = [
         label: "palette.hover.label",
         about: "palette.hover.about",
         params: [{ name: "selector", label: "palette.hover.selector.label", kind: "text", hint: "palette.hover.selector.hint" },
-          { name: "timeout", label: "palette.hover.timeout.label", kind: "number", default: 5 },
+          { name: "timeout", label: "palette.hover.timeout.label", kind: "number", min: 0, default: 5 },
         ],
       },
       {
@@ -507,8 +507,8 @@ export const PALETTE: Category[] = [
             options: ["left", "middle", "right"],
             default: "left",
           },
-          { name: "holdMs", label: "palette.select.holdms.label", kind: "number", decimals: 0, hint: "palette.select.holdms.hint" },
-          { name: "timeout", label: "palette.select.timeout.label", kind: "number", default: 5 },
+          { name: "holdMs", label: "palette.select.holdms.label", kind: "number", decimals: 0, min: 0, hint: "palette.select.holdms.hint" },
+          { name: "timeout", label: "palette.select.timeout.label", kind: "number", min: 0, default: 5 },
         ],
       },
       {
@@ -527,7 +527,7 @@ export const PALETTE: Category[] = [
             options: ["left", "middle", "right"],
             default: "left",
           },
-          { name: "timeout", label: "palette.select.timeout.label", kind: "number", default: 5 },
+          { name: "timeout", label: "palette.select.timeout.label", kind: "number", min: 0, default: 5 },
         ],
       },
       {
@@ -538,7 +538,7 @@ export const PALETTE: Category[] = [
         params: [
           { name: "deltaY", label: "palette.scroll.deltay.label", kind: "number", decimals: 0, default: 600 },
           { name: "deltaX", label: "palette.scroll.deltax.label", kind: "number", decimals: 0, default: 0 },
-          { name: "timeout", label: "palette.scroll.timeout.label", kind: "number", default: 5 },
+          { name: "timeout", label: "palette.scroll.timeout.label", kind: "number", min: 0, default: 5 },
         ],
       },
     ],
@@ -621,7 +621,7 @@ export const PALETTE: Category[] = [
         about: "palette.waitfor.about",
         params: [
           { name: "selector", label: "palette.waitfor.selector.label", kind: "text", hint: "palette.waitfor.selector.hint" },
-          { name: "timeout", label: "palette.waitfor.timeout.label", kind: "number", default: 15 },
+          { name: "timeout", label: "palette.waitfor.timeout.label", kind: "number", min: 0, default: 15 },
         ],
       },
       {

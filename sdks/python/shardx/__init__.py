@@ -32,17 +32,20 @@ from __future__ import annotations
 import json
 import random
 import uuid
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from contextlib import asynccontextmanager
 
-from patchright.async_api import Browser as PatchrightBrowser, async_playwright
+if TYPE_CHECKING:
+    from patchright.async_api import Browser as PatchrightBrowser
 
 from .auto_resolve import (
     ANDROID_TTS_VOICES,
+    CANONICAL_GOOGLE_REMOTE_VOICES,
     align_speech_default_voice,
     has_auto_fields,
     host_locale_from,
+    profile_os_name,
     resolve_auto_fields,
     windows_tz_to_iana,
 )
@@ -64,6 +67,7 @@ from .motion import Motion
 from .stealth_cdp import StealthCdp
 from .host import (
     host_logical_cores,
+    host_os_name,
     host_ram_bucket_gb,
     host_ram_gb,
     host_screen_scale,
@@ -317,10 +321,23 @@ class ShardX:
         kwargs.setdefault("cdp", True)
         bsess = self.launch(profile, **kwargs)
         if not bsess.cdp_url:
+            rc = bsess.process.poll()
             bsess.stop()
-            raise RuntimeError("CDP endpoint unavailable — engine failed to expose remote-debugging port")
+            detail = f" (engine exited with code {rc})" if rc is not None else ""
+            raise RuntimeError(
+                f"CDP endpoint unavailable — engine failed to expose remote-debugging port{detail}"
+            )
 
         try:
+            try:
+                from patchright.async_api import async_playwright
+            except ImportError as exc:
+                raise ImportError(
+                    "ShardX.session() requires the optional `patchright` package. "
+                    "For patchright-free automation, use sdk.launch(..., cdp=True) "
+                    "with StealthCdp.connect(sess.cdp_url) and Motion.from_cdp(cdp)."
+                ) from exc
+
             async with async_playwright() as pw:
                 browser: PatchrightBrowser = await pw.chromium.connect_over_cdp(bsess.cdp_url)
                 browser._shardx = bsess  # type: ignore[attr-defined]
@@ -398,12 +415,12 @@ __all__ = [
     "settle_platform_version", "settle_platform_version_for_host", "x86_cores_for",
     "ParsedProxy", "UdpReach", "TlsReach", "parse_proxy", "probe_udp", "probe_udp_reach", "probe_tls",
     "probe_proxy", "is_reachable_relay_ip", "resolve_socks5_bind_host",
-    "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size", "host_screen_scale",
+    "host_logical_cores", "host_os_name", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size", "host_screen_scale",
     "apply_screen_strategy", "apply_screen_strategy_with_host", "default_mode_for",
     "fill_window_from_screen", "fit_window_to_screen", "real_screen_window_size",
     "GeoInfo", "geo_check_via", "provider_chain",
-    "has_auto_fields", "resolve_auto_fields", "align_speech_default_voice", "host_locale_from", "windows_tz_to_iana",
-    "ANDROID_TTS_VOICES",
+    "has_auto_fields", "resolve_auto_fields", "align_speech_default_voice", "host_locale_from", "profile_os_name", "windows_tz_to_iana",
+    "ANDROID_TTS_VOICES", "CANONICAL_GOOGLE_REMOTE_VOICES",
     "sanitize_fingerprint_config", "windows_min_taskbar_height",
     "DESKTOP_OUTER_HEIGHT_MARGIN", "ADRENO_DESKTOP_WEBGPU_PREFIX", "ADRENO_DESKTOP_WEBGL_EXTENSIONS",
     "ANDROID_GREASE_BRAND", "ANDROID_GREASE_VERSION", "ANDROID_GREASE_FULL_VERSION",

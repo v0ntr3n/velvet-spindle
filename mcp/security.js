@@ -6,11 +6,24 @@ import http from "node:http";
 
 export const SUPPORTED_PLATFORMS = ["Windows", "macOS", "Linux", "Android"];
 
-const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost)(?::([1-9]\d{0,4}))?$/i;
-const BEARER_RE = /^Bearer\s+(\S+)$/i;
+const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
+const BEARER_RE = /^Bearer[ \t]+([^\s]+)$/i;
+const CONTENT_LENGTH_RE = /^\d+$/;
 
 function sha256(value) {
   return createHash("sha256").update(value, "utf8").digest();
+}
+
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(headers, name)) {
+    return headers[name];
+  }
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) return v;
+  }
+  return undefined;
 }
 
 /**
@@ -29,7 +42,7 @@ export function resolveHttpToken(env = process.env) {
 }
 
 /**
- * Validate the HTTP Host header against 127.0.0.1 / localhost only to block DNS rebinding.
+ * Validate the HTTP Host header against 127.0.0.1 / localhost / [::1] only to block DNS rebinding.
  */
 export function isValidLoopbackHost(hostHeader, expectedPort = 0) {
   if (typeof hostHeader !== "string" || !hostHeader) return false;
@@ -60,7 +73,13 @@ export function isAllowedOrigin(originHeader, expectedPort = 0) {
   }
   if (parsed.origin !== raw) return false;
   if (parsed.protocol !== "http:") return false;
-  if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") return false;
+  if (
+    parsed.hostname !== "127.0.0.1" &&
+    parsed.hostname !== "localhost" &&
+    parsed.hostname !== "[::1]"
+  ) {
+    return false;
+  }
   const port = parsed.port ? Number(parsed.port) : 80;
   if (expectedPort > 0 && port !== expectedPort) return false;
   return true;
@@ -82,13 +101,16 @@ export function verifyBearerToken(authHeader, expectedToken) {
  * Validate Host, Origin, and Authorization headers for an incoming MCP HTTP request.
  */
 export function validateHttpRequest(req, { expectedPort = 0, token }) {
-  if (!isValidLoopbackHost(req.headers?.host, expectedPort)) {
+  const host = getHeader(req.headers, "host");
+  const origin = getHeader(req.headers, "origin");
+  const authorization = getHeader(req.headers, "authorization");
+  if (!isValidLoopbackHost(host, expectedPort)) {
     return { ok: false, status: 403, error: "forbidden host" };
   }
-  if (!isAllowedOrigin(req.headers?.origin, expectedPort)) {
+  if (!isAllowedOrigin(origin, expectedPort)) {
     return { ok: false, status: 403, error: "forbidden origin" };
   }
-  if (!verifyBearerToken(req.headers?.authorization, token)) {
+  if (!verifyBearerToken(authorization, token)) {
     return {
       ok: false,
       status: 401,
@@ -100,9 +122,31 @@ export function validateHttpRequest(req, { expectedPort = 0, token }) {
 }
 
 /**
+ * Parse and validate an optional Content-Length header against maxBodyBytes.
+ */
+export function validateContentLength(contentLengthHeader, maxBodyBytes) {
+  if (contentLengthHeader === undefined) return { ok: true, length: null };
+  if (typeof contentLengthHeader !== "string") {
+    return { ok: false, status: 400, error: "invalid content-length" };
+  }
+  const trimmed = contentLengthHeader.trim();
+  if (!CONTENT_LENGTH_RE.test(trimmed)) {
+    return { ok: false, status: 400, error: "invalid content-length" };
+  }
+  const length = Number(trimmed);
+  if (!Number.isSafeInteger(length)) {
+    return { ok: false, status: 400, error: "invalid content-length" };
+  }
+  if (length > maxBodyBytes) {
+    return { ok: false, status: 413, error: "payload too large" };
+  }
+  return { ok: true, length };
+}
+
+/**
  * Create a localhost-hardened HTTP server for the MCP StreamableHTTPServerTransport.
- * Enforces Host validation, Origin rejection, Bearer auth, and body size bounds
- * before delegating to the transport.
+ * Enforces Host validation, Origin rejection, Bearer auth, Content-Length validation,
+ * JSON syntax validation, and body size bounds before delegating to the transport.
  */
 export function createSecuredMcpHttpServer({
   token,
@@ -127,6 +171,16 @@ export function createSecuredMcpHttpServer({
       return;
     }
 
+    const clVerdict = validateContentLength(getHeader(req.headers, "content-length"), maxBodyBytes);
+    if (!clVerdict.ok) {
+      res.writeHead(clVerdict.status, {
+        "Content-Type": "application/json",
+        Connection: "close",
+      });
+      res.end(JSON.stringify({ error: clVerdict.error }), () => req.destroy());
+      return;
+    }
+
     const chunks = [];
     let totalBytes = 0;
     let rejected = false;
@@ -134,26 +188,41 @@ export function createSecuredMcpHttpServer({
     req.on("data", (chunk) => {
       if (rejected) return;
       totalBytes += chunk.length;
-      if (totalBytes > maxBodyBytes) {
+      if (totalBytes > maxBodyBytes || (clVerdict.length !== null && totalBytes > clVerdict.length)) {
         rejected = true;
         if (!res.headersSent) {
-          res.writeHead(413, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "payload too large" }));
+          res.writeHead(413, {
+            "Content-Type": "application/json",
+            Connection: "close",
+          });
+          res.end(JSON.stringify({ error: "payload too large" }), () => req.destroy());
+        } else {
+          req.destroy();
         }
-        req.destroy();
         return;
       }
       chunks.push(chunk);
     });
 
+    req.on("error", () => {
+      if (!rejected && !res.headersSent) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "bad request" }));
+      }
+    });
+
     req.on("end", async () => {
       if (rejected) return;
       let parsed;
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        parsed = raw ? JSON.parse(raw) : undefined;
-      } catch {
-        parsed = undefined;
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (raw.trim()) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid json" }));
+          return;
+        }
       }
       try {
         await handleRequest(req, res, parsed);
@@ -239,10 +308,13 @@ export async function cleanupProfileState(
 
   const motionState = motion.get(profileId);
   if (motionState) {
-    if (motionState.session && typeof motionState.session.detach === "function") {
-      try {
-        await motionState.session.detach();
-      } catch {}
+    const entries = motionState instanceof Map ? Array.from(motionState.values()) : [motionState];
+    for (const entry of entries) {
+      if (entry?.session && typeof entry.session.detach === "function") {
+        try {
+          await entry.session.detach();
+        } catch {}
+      }
     }
     motion.delete(profileId);
   }

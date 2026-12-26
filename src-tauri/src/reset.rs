@@ -1652,7 +1652,15 @@ mod tests {
 
     /// Anything under a "Volumes/T7" folder counts as another disk.
     fn t7_is_another_disk(a: &Path, b: &Path) -> bool {
-        let on_t7 = |p: &Path| p.to_string_lossy().contains("/Volumes/T7");
+        let on_t7 = |p: &Path| {
+            let mut comps = p.components().map(|c| c.as_os_str());
+            while let Some(c) = comps.next() {
+                if c == OsStr::new("Volumes") && comps.next() == Some(OsStr::new("T7")) {
+                    return true;
+                }
+            }
+            false
+        };
         on_t7(a) == on_t7(b)
     }
 

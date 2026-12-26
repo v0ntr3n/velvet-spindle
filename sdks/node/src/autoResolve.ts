@@ -7,6 +7,7 @@
 import { readlinkSync } from "node:fs";
 
 import { geoCheckVia, type GeoInfo } from "./geo.js";
+import { hostOsName } from "./host.js";
 import { acceptLanguageHeader, chromeLanguages } from "./languages.js";
 import { configClaimsMobile } from "./profile.js";
 import type { ParsedProxy } from "./proxy.js";
@@ -241,6 +242,65 @@ function claimsAndroidOrMobile(cfg: Record<string, unknown>): boolean {
 }
 
 /**
+ * Canonical Chrome remote Google TTS voice order (`local_service: false`),
+ * matching Chrome's network speech synthesis extension manifest (`Google Deutsch`
+ * first, `Google US English` second, etc.). Normalized lowercase with regular spaces.
+ */
+export const CANONICAL_GOOGLE_REMOTE_VOICES: readonly string[] = [
+  "google deutsch",
+  "google us english",
+  "google uk english female",
+  "google uk english male",
+  "google español",
+  "google español de estados unidos",
+  "google français",
+  "google हिन्दी",
+  "google bahasa indonesia",
+  "google italiano",
+  "google 日本語",
+  "google 한국의",
+  "google nederlands",
+  "google polski",
+  "google português do brasil",
+  "google русский",
+  "google 普通话（中国大陆）",
+  "google 粤語（香港）",
+  "google 國語（臺灣）",
+];
+
+const CANONICAL_GOOGLE_REMOTE_RANK = new Map<string, number>(
+  CANONICAL_GOOGLE_REMOTE_VOICES.map((name, idx) => [name, idx]),
+);
+
+function canonicalGoogleRemoteRank(v: unknown): number {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return CANONICAL_GOOGLE_REMOTE_VOICES.length;
+  const raw = (v as Record<string, unknown>)["name"];
+  if (typeof raw !== "string") return CANONICAL_GOOGLE_REMOTE_VOICES.length;
+  const norm = raw.replace(/\u00a0/g, " ").trim().replace(/\s+/g, " ").toLowerCase();
+  return CANONICAL_GOOGLE_REMOTE_RANK.get(norm) ?? CANONICAL_GOOGLE_REMOTE_VOICES.length;
+}
+
+/** Normalized OS name claimed by `cfg` (`"Windows" | "macOS" | "Linux" | "Android" | ""`). */
+export function profileOsName(cfg: Record<string, unknown>): string {
+  if (claimsAndroidOrMobile(cfg)) return "Android";
+  const nav = cfg["navigator"] as Record<string, unknown> | undefined;
+  if (nav && typeof nav["platform"] === "string") {
+    const p = normalizePlatform(nav["platform"]);
+    if (p) return p;
+  }
+  const ch = cfg["client_hints"] as Record<string, unknown> | undefined;
+  if (ch && typeof ch["platform"] === "string") {
+    const p = normalizePlatform(ch["platform"]);
+    if (p) return p;
+  }
+  const ua = typeof nav?.["user_agent"] === "string" ? nav["user_agent"].toLowerCase() : "";
+  if (ua.includes("windows nt")) return "Windows";
+  if (ua.includes("macintosh")) return "macOS";
+  if (ua.includes("x11; linux")) return "Linux";
+  return "";
+}
+
+/**
  * Align `speech.voices` with `navigator.language`:
  * - Reorders the matched voice to **index 0** (ShardX `chrome.dll` ignores
  *   JSON `is_default` and unconditionally sets `default = (index == 0)`) and
@@ -248,11 +308,21 @@ function claimsAndroidOrMobile(cfg: Record<string, unknown>): boolean {
  * - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
  *   `en-US` -> any `en-*`. Never leaves a foreign default (`ru-RU` / `de-DE`)
  *   for unsupported locales.
+ * - When `voices[0].local_service === true`:
+ *   - Same-OS (`profile_os === host_os`): keeps/restores canonical Chrome remote
+ *     Google voice order (`Google Deutsch` first, `Google US English` second, …)
+ *     among `local_service: false` voices.
+ *   - Cross-OS (`profile_os !== host_os`): promotes the locale-matched remote
+ *     voice to the first `local_service: false` slot so hosts that drop
+ *     cross-OS local voices never fall back to `Google Deutsch` as default (#81).
  * - On Android / mobile profiles where `speech.voices` is absent or empty,
  *   seeds the full 60-entry `ANDROID_TTS_VOICES` catalog and reorders the
  *   matched locale to index 0 so the engine never falls back to `as_IN`.
  */
-export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
+export function alignSpeechDefaultVoice(
+  cfg: Record<string, unknown>,
+  hostOs: string = hostOsName(),
+): boolean {
   const nav = cfg["navigator"] as Record<string, unknown> | undefined;
   const rawLang = typeof nav?.["language"] === "string" ? nav["language"].trim() : "";
   if (!rawLang || rawLang.toLowerCase() === "auto") return false;
@@ -297,7 +367,20 @@ export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
     return voices!.findIndex((v) => filter(v) && primaryLanguage(voiceLang(v)) === "en");
   };
 
-  const targetIdx = findMatch(() => true);
+  const profileOs = profileOsName(cfg);
+  const normHostOs = normalizePlatform(hostOs);
+  const sameOsDesktop = !claimsAndroidOrMobile(cfg) && Boolean(profileOs && normHostOs && profileOs === normHostOs);
+  const hasLocal = voices.some((v) => isLocal(v) === true);
+
+  let targetIdx = -1;
+  if (sameOsDesktop && hasLocal) {
+    targetIdx = findMatch((v) => isLocal(v) === true);
+    if (targetIdx < 0) {
+      targetIdx = voices.findIndex((v) => isLocal(v) === true);
+    }
+  } else {
+    targetIdx = findMatch(() => true);
+  }
   if (targetIdx < 0) return populated;
 
   let changed = populated;
@@ -310,11 +393,35 @@ export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
     changed = true;
   }
 
-  // On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
-  // voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
-  // Promote the locale-matching remote voice to the first `local_service: false` slot so
-  // `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
-  if (isLocal(voices[0]) === true) {
+  if (sameOsDesktop) {
+    // Same-OS desktop profiles preserve local voices natively; unconditionally
+    // keep/restore canonical Chrome remote Google voice order (`Google Deutsch`
+    // first, `Google US English` second, ...) among `local_service: false`
+    // voices at `i > 0` (#110 Issue 4C).
+    const remoteIndices: number[] = [];
+    for (let i = 1; i < voices.length; i++) {
+      if (isLocal(voices[i]) === false) remoteIndices.push(i);
+    }
+    if (remoteIndices.length > 1) {
+      const tagged = remoteIndices.map((idx, pos) => ({
+        pos,
+        rank: canonicalGoogleRemoteRank(voices![idx]),
+        voice: voices![idx],
+      }));
+      tagged.sort((a, b) => a.rank - b.rank || a.pos - b.pos);
+      if (tagged.some((item, pos) => item.pos !== pos)) {
+        for (let i = 0; i < remoteIndices.length; i++) {
+          voices[remoteIndices[i]] = tagged[i].voice;
+        }
+        changed = true;
+      }
+    }
+  } else if (isLocal(voices[0]) === true) {
+    // On cross-OS profiles (e.g. macOS on Windows hosts), ShardX hides/drops
+    // `local_service: true` voices and assigns `default = (index == 0)` to the
+    // first `local_service: false` voice. Promote the locale-matching remote voice
+    // to the first `local_service: false` slot so `Google Deutsch [de-DE]` never
+    // leaks as default on non-German profiles (#81).
     const firstRemoteIdx = voices.findIndex((v) => isLocal(v) === false);
     if (firstRemoteIdx > 0) {
       const remoteMatchIdx = findMatch((v) => isLocal(v) === false);

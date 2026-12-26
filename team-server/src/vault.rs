@@ -49,8 +49,24 @@ impl Vault {
                 use rand::RngCore;
                 let mut fresh = vec![0u8; KEY_LEN];
                 rand::thread_rng().fill_bytes(&mut fresh);
-                write_private(path, &fresh)?;
-                fresh
+                match write_private_atomic(path, &fresh) {
+                    Ok(()) => fresh,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let bytes = std::fs::read(path)
+                            .with_context(|| format!("read {}", path.display()))?;
+                        if bytes.len() != KEY_LEN {
+                            bail!(
+                                "{} is {} bytes, a key is {KEY_LEN}: refusing to guess",
+                                path.display(),
+                                bytes.len()
+                            );
+                        }
+                        bytes
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| format!("create {}", path.display()));
+                    }
+                }
             }
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
@@ -124,7 +140,7 @@ impl Vault {
     }
 
     pub fn open(&self, item_id: &str, sealed: &[u8]) -> Result<Vec<u8>> {
-        if sealed.len() < 1 + NONCE_LEN {
+        if sealed.len() < 1 + NONCE_LEN + TAG_LEN {
             bail!("{item_id}: stored data is too short to be anything we sealed");
         }
         if sealed[0] != FORMAT_V1 {
@@ -141,33 +157,49 @@ impl Vault {
 }
 
 #[cfg(unix)]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     // Windows has no mode bits; the file inherits the data directory's ACL,
     // which is the account the server runs as.
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
+}
+
+/// Write a brand-new private key file atomically via a temp file + sync + hard_link
+/// so a crash mid-write never leaves a truncated `server.key` on disk, and
+/// concurrent creators never overwrite an existing key.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use rand::RngCore;
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tag = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut tag);
+    let suffix: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = parent.join(format!(".server.key.tmp.{}.{suffix}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = create_private_file(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 #[cfg(test)]
@@ -263,6 +295,16 @@ mod tests {
         // A file that is not a key is refused rather than used.
         std::fs::write(dir.join("bad.key"), b"short").unwrap();
         assert!(Vault::open_or_create(&dir.join("bad.key")).is_err());
+
+        // Truncated ciphertext missing a full GCM tag is rejected cleanly.
+        assert!(first.open("p1", &[FORMAT_V1; 1 + NONCE_LEN + TAG_LEN - 1]).is_err());
+        // No temp files remain after atomic creation.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

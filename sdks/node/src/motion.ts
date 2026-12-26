@@ -12,12 +12,22 @@
 //
 // Pointer and touch are exclusive: a profile claiming a touchscreen refuses
 // every pointer command, and one that does not refuses every finger command.
-import type { CDPSession, Page } from "patchright";
+import type { Page } from "patchright";
+
+export interface CdpTransport {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  detach?(): Promise<void>;
+}
 
 export type MouseButton = "left" | "middle" | "right";
 
 /** 0, 90, 180 or 270, clockwise from the orientation the profile was written in. */
 export type ScreenAngle = 0 | 90 | 180 | 270;
+
+export interface PointerPosition {
+  x: number;
+  y: number;
+}
 
 export interface OrientationResult {
   angle: number;
@@ -27,22 +37,127 @@ export interface OrientationResult {
   durationMs: number;
 }
 
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(Math.max(v, lo), hi);
+}
+
+function pickOffTarget(
+  targetX: number | undefined,
+  targetY: number | undefined,
+  vw: number,
+  vh: number,
+): PointerPosition {
+  const w = Number.isFinite(vw) && vw > 0 ? vw : 1280;
+  const h = Number.isFinite(vh) && vh > 0 ? vh : 800;
+  const maxX = Math.max(w - 1, 1);
+  const maxY = Math.max(h - 1, 1);
+  const clampPt = (px: number, py: number): PointerPosition => ({
+    x: clamp(px, 1, maxX),
+    y: clamp(py, 1, maxY),
+  });
+  const ox1 = clampPt(w * 0.12, h * 0.12);
+  if (typeof targetX !== "number" || typeof targetY !== "number" || !Number.isFinite(targetX) || !Number.isFinite(targetY)) {
+    return ox1;
+  }
+  const distOk = (pt: PointerPosition): boolean => Math.hypot(targetX - pt.x, targetY - pt.y) >= 40;
+  if (distOk(ox1)) return ox1;
+  const ox2 = clampPt(w * 0.85, h * 0.85);
+  if (distOk(ox2)) return ox2;
+  const corners: PointerPosition[] = [
+    { x: 1, y: 1 },
+    { x: maxX, y: 1 },
+    { x: 1, y: maxY },
+    { x: maxX, y: maxY },
+  ];
+  let best = ox1;
+  let bestDist = -1;
+  for (const c of corners) {
+    const d = Math.hypot(targetX - c.x, targetY - c.y);
+    if (d > bestDist) {
+      bestDist = d;
+      best = c;
+    }
+  }
+  return best;
+}
+
 export class Motion {
-  private constructor(private readonly session: CDPSession) {}
+  private _pointerPos: PointerPosition | null = null;
+  private pointerQueue: Promise<void> = Promise.resolve();
+
+  private constructor(private readonly session: CdpTransport) {}
 
   /** Open a CDP session on `page` for the domain. */
   static async attach(page: Page): Promise<Motion> {
-    return new Motion(await page.context().newCDPSession(page));
+    const cdp = await page.context().newCDPSession(page);
+    return new Motion({
+      send: (method, params) => cdp.send(method as never, params as never),
+      detach: () => cdp.detach(),
+    });
+  }
+
+  /** Wrap an existing CDP transport such as `StealthCdp` or a `CDPSession`. */
+  static fromCdp(cdp: CdpTransport): Motion {
+    return new Motion(cdp);
   }
 
   private async call<T = Record<string, unknown>>(
     method: string,
     params: Record<string, unknown> = {},
   ): Promise<T> {
-    return (await this.session.send(method as never, params as never)) as T;
+    return (await this.session.send(method, params)) as T;
+  }
+
+  private withPointerLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.pointerQueue.then(fn, fn);
+    this.pointerQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async viewportDimensions(): Promise<{ vw: number; vh: number }> {
+    try {
+      const m = await this.call<Record<string, unknown>>("Page.getLayoutMetrics", {});
+      const v = (m?.["cssVisualViewport"] ?? m?.["visualViewport"] ?? m?.["cssLayoutViewport"] ?? m?.["layoutViewport"]) as Record<string, unknown> | undefined;
+      if (v && typeof v === "object") {
+        const vw = Number(v["clientWidth"]);
+        const vh = Number(v["clientHeight"]);
+        if (Number.isFinite(vw) && vw > 0 && Number.isFinite(vh) && vh > 0) {
+          return { vw, vh };
+        }
+      }
+    } catch {
+      /* best-effort: fall back to default desktop viewport */
+    }
+    return { vw: 1280, vh: 800 };
+  }
+
+  private async ensurePointerLocked(offTarget?: Partial<PointerPosition>): Promise<PointerPosition> {
+    if (this._pointerPos !== null) {
+      return { ...this._pointerPos };
+    }
+    const { vw, vh } = await this.viewportDimensions();
+    const { x: ox, y: oy } = pickOffTarget(offTarget?.x, offTarget?.y, vw, vh);
+    await this.call("Motion.createPointer", { x: ox, y: oy });
+    this._pointerPos = { x: ox, y: oy };
+    return { x: ox, y: oy };
   }
 
   // ---- pointer ----
+
+  /** Currently tracked pointer coordinates on this `Motion` instance, or `null` if uninitialized/destroyed. */
+  get pointerPos(): PointerPosition | null {
+    return this._pointerPos ? { ...this._pointerPos } : null;
+  }
+
+  /**
+   * Ensure the per-instance `Motion` pointer exists (one-time `Motion.createPointer`).
+   * When uninitialized, picks an off-target position inside the viewport (>= 40px from
+   * `offTarget`, or near the viewport origin if omitted). Subsequent calls reuse the
+   * existing pointer without emitting another `Motion.createPointer`.
+   */
+  async ensurePointer(offTarget?: Partial<PointerPosition>): Promise<PointerPosition> {
+    return this.withPointerLock(() => this.ensurePointerLocked(offTarget));
+  }
 
   /** Where the cursor starts. Not a movement — call it before anything else,
    *  since a guessed origin produces the wrong duration and curve. */
@@ -51,18 +166,25 @@ export class Motion {
     y: number,
     opts: { paceScale?: number; seed?: number } = {},
   ): Promise<void> {
-    await this.call("Motion.createPointer", { x, y, ...opts });
+    await this.withPointerLock(async () => {
+      await this.call("Motion.createPointer", { x, y, ...opts });
+      this._pointerPos = { x, y };
+    });
   }
 
-  /** Move along a human trajectory. `targetWidth` is the element's real width;
-   *  it feeds Fitts's law, so a small target genuinely takes longer. */
+  /** Move along a human trajectory, creating the pointer once off-target if uninitialized.
+   *  `targetWidth` is the element's real width; it feeds Fitts's law, so a small target genuinely takes longer. */
   async glideTo(x: number, y: number, targetWidth?: number): Promise<number> {
-    const r = await this.call<{ durationMs: number }>("Motion.glideTo", {
-      x,
-      y,
-      ...(targetWidth === undefined ? {} : { targetWidth }),
+    return this.withPointerLock(async () => {
+      await this.ensurePointerLocked({ x, y });
+      const r = await this.call<{ durationMs: number }>("Motion.glideTo", {
+        x,
+        y,
+        ...(targetWidth === undefined ? {} : { targetWidth }),
+      });
+      this._pointerPos = { x, y };
+      return r.durationMs;
     });
-    return r.durationMs;
   }
 
   /** Press and release where the pointer already is. */
@@ -71,14 +193,18 @@ export class Motion {
     return r.durationMs;
   }
 
-  /** Press here, travel with the button held, release there. */
+  /** Press here, travel with the button held, release there (creates pointer once off-target if uninitialized). */
   async dragTo(
     x: number,
     y: number,
     opts: { targetWidth?: number; button?: MouseButton } = {},
   ): Promise<number> {
-    const r = await this.call<{ durationMs: number }>("Motion.dragTo", { x, y, ...opts });
-    return r.durationMs;
+    return this.withPointerLock(async () => {
+      await this.ensurePointerLocked({ x, y });
+      const r = await this.call<{ durationMs: number }>("Motion.dragTo", { x, y, ...opts });
+      this._pointerPos = { x, y };
+      return r.durationMs;
+    });
   }
 
   /** Scroll under the pointer with the device the profile's platform implies —
@@ -109,7 +235,10 @@ export class Motion {
   }
 
   async destroyPointer(): Promise<void> {
-    await this.call("Motion.destroyPointer");
+    await this.withPointerLock(async () => {
+      await this.call("Motion.destroyPointer");
+      this._pointerPos = null;
+    });
   }
 
   // ---- touch (phone profiles only) ----
@@ -206,6 +335,6 @@ export class Motion {
   }
 
   async detach(): Promise<void> {
-    await this.session.detach().catch(() => {});
+    await this.session.detach?.().catch(() => {});
   }
 }

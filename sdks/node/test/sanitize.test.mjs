@@ -393,8 +393,8 @@ test("engineConfig automatically runs sanitizeFingerprintConfig without mutating
   assert.equal(src.connection.save_data, false);
 });
 
-test("alignSpeechDefaultVoice promotes locale-matched remote voice to first local_service=false slot (#81)", () => {
-  // macOS-style list: Samantha [en-US] already at index 0 (local_service: true),
+test("alignSpeechDefaultVoice promotes locale-matched remote voice on cross-OS and preserves canonical order on same-OS (#81, #110)", () => {
+  // Cross-OS (macOS profile on Windows host): Samantha [en-US] already at index 0 (local_service: true),
   // but Google Deutsch [de-DE] sits first in the local_service: false remote block.
   const macEn = {
     navigator: { platform: "macOS", language: "en-US" },
@@ -408,16 +408,16 @@ test("alignSpeechDefaultVoice promotes locale-matched remote voice to first loca
       ],
     },
   };
-  assert.equal(alignSpeechDefaultVoice(macEn), true);
+  assert.equal(alignSpeechDefaultVoice(macEn, "Windows"), true);
   assert.equal(macEn.speech.voices[0].name, "Samantha");
   assert.equal(macEn.speech.voices[0].is_default, true);
   assert.equal(macEn.speech.voices[2].name, "Google US English");
   assert.equal(macEn.speech.voices[2].local_service, false);
   assert.equal(macEn.speech.voices[2].is_default, false);
   assert.ok(macEn.speech.voices.slice(1).every((v) => v.is_default === false));
-  assert.equal(alignSpeechDefaultVoice(macEn), false, "idempotent once remote block aligned");
+  assert.equal(alignSpeechDefaultVoice(macEn, "Windows"), false, "idempotent once cross-OS remote block aligned");
 
-  // Unmatched remote locale (vi-VN) with local voice at index 0 promotes en-US fallback to first remote slot.
+  // Unmatched remote locale (vi-VN) on cross-OS promotes en-US fallback to first remote slot.
   const macVi = {
     navigator: { platform: "macOS", language: "vi-VN" },
     speech: {
@@ -428,10 +428,121 @@ test("alignSpeechDefaultVoice promotes locale-matched remote voice to first loca
       ],
     },
   };
-  assert.equal(alignSpeechDefaultVoice(macVi), true);
+  assert.equal(alignSpeechDefaultVoice(macVi, "Windows"), true);
   assert.equal(macVi.speech.voices[0].name, "Linh");
   assert.equal(macVi.speech.voices[0].is_default, true);
   assert.equal(macVi.speech.voices[1].name, "Google US English");
   assert.equal(macVi.speech.voices[1].is_default, false);
-  assert.equal(alignSpeechDefaultVoice(macVi), false, "idempotent");
+  assert.equal(alignSpeechDefaultVoice(macVi, "Windows"), false, "idempotent");
+
+  // Same-OS (Windows profile on Windows host) with voices[0].local_service === true:
+  // restores canonical Chrome remote Google voice order (Google Deutsch first, Google US English second, ...).
+  const winSameOs = {
+    navigator: { platform: "Win32", language: "ja-JP" },
+    speech: {
+      voices: [
+        { name: "Microsoft Ayumi - Japanese (Japan)", lang: "ja-JP", local_service: true, is_default: true },
+        { name: "Microsoft Haruka - Japanese (Japan)", lang: "ja-JP", local_service: true, is_default: false },
+        { name: "Google 日本語", lang: "ja-JP", local_service: false, is_default: false },
+        { name: "Google\u00a0普通话（中国大陆）", lang: "zh-CN", local_service: false, is_default: false },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+        { name: "Google UK English Female", lang: "en-GB", local_service: false, is_default: false },
+      ],
+    },
+  };
+  assert.equal(alignSpeechDefaultVoice(winSameOs, "Windows"), true);
+  assert.equal(winSameOs.speech.voices[0].name, "Microsoft Ayumi - Japanese (Japan)");
+  assert.equal(winSameOs.speech.voices[0].is_default, true);
+  assert.deepEqual(
+    winSameOs.speech.voices.slice(2).map((v) => v.name),
+    [
+      "Google Deutsch",
+      "Google US English",
+      "Google UK English Female",
+      "Google 日本語",
+      "Google\u00a0普通话（中国大陆）",
+    ],
+  );
+  assert.ok(winSameOs.speech.voices.slice(1).every((v) => v.is_default === false));
+  assert.equal(alignSpeechDefaultVoice(winSameOs, "Windows"), false, "idempotent once canonical");
+
+  // Same-OS (macOS on macOS) also restores canonical order instead of promoting Google US English ahead of Google Deutsch.
+  assert.equal(alignSpeechDefaultVoice(macEn, "macOS"), true);
+  assert.deepEqual(
+    macEn.speech.voices.slice(2).map((v) => v.name),
+    ["Google Deutsch", "Google US English", "Google français"],
+  );
+  assert.equal(alignSpeechDefaultVoice(macEn, "macOS"), false, "idempotent on same-OS macOS");
+
+  // Same-OS desktop with local voices whose locales don't match navigator.language
+  // (e.g. win-amd-00001638 ja-JP SAPI voices with en-US locale):
+  // MUST keep a local_service: true voice strictly at index 0 AND canonically sort
+  // remote Google voices at i > 0 (never promote Google US English to index 0).
+  const winJaWithEnLocale = {
+    navigator: { platform: "Win32", language: "en-US" },
+    speech: {
+      voices: [
+        { name: "Microsoft Ayumi - Japanese (Japan)", lang: "ja-JP", local_service: true, is_default: true },
+        { name: "Microsoft Haruka - Japanese (Japan)", lang: "ja-JP", local_service: true, is_default: false },
+        { name: "Google 日本語", lang: "ja-JP", local_service: false, is_default: false },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      ],
+    },
+  };
+  assert.equal(alignSpeechDefaultVoice(winJaWithEnLocale, "Windows"), true);
+  assert.equal(winJaWithEnLocale.speech.voices[0].local_service, true);
+  assert.equal(winJaWithEnLocale.speech.voices[0].name, "Microsoft Ayumi - Japanese (Japan)");
+  assert.equal(winJaWithEnLocale.speech.voices[0].is_default, true);
+  assert.deepEqual(
+    winJaWithEnLocale.speech.voices.slice(2).map((v) => v.name),
+    ["Google Deutsch", "Google US English", "Google 日本語"],
+  );
+  assert.ok(winJaWithEnLocale.speech.voices.slice(1).every((v) => v.is_default === false));
+  assert.equal(alignSpeechDefaultVoice(winJaWithEnLocale, "Windows"), false, "idempotent");
+
+  // Same-OS desktop where voices[0] was remote while a local voice exists later:
+  // moves local voice to index 0 and sorts remaining remote voices canonically.
+  const winLocalLater = {
+    navigator: { platform: "Win32", language: "fr-FR" },
+    speech: {
+      voices: [
+        { name: "Google français", lang: "fr-FR", local_service: false, is_default: true },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+        { name: "Microsoft Haruka - Japanese (Japan)", lang: "ja-JP", local_service: true, is_default: false },
+      ],
+    },
+  };
+  assert.equal(alignSpeechDefaultVoice(winLocalLater, "Windows"), true);
+  assert.equal(winLocalLater.speech.voices[0].local_service, true);
+  assert.equal(winLocalLater.speech.voices[0].name, "Microsoft Haruka - Japanese (Japan)");
+  assert.deepEqual(
+    winLocalLater.speech.voices.slice(1).map((v) => v.name),
+    ["Google Deutsch", "Google US English", "Google français"],
+  );
+  assert.equal(alignSpeechDefaultVoice(winLocalLater, "Windows"), false, "idempotent");
+
+  // Same-OS desktop with ONLY remote voices (has_local == false, e.g. Linux desktop):
+  // promotes matched locale to index 0 AND unconditionally sorts remaining remotes (i > 0) canonically.
+  const linuxRemoteOnly = {
+    navigator: { platform: "Linux x86_64", language: "fr-FR" },
+    speech: {
+      voices: [
+        { name: "Google 日本語", lang: "ja-JP", local_service: false, is_default: true },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+        { name: "Google français", lang: "fr-FR", local_service: false, is_default: false },
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      ],
+    },
+  };
+  assert.equal(alignSpeechDefaultVoice(linuxRemoteOnly, "Linux"), true);
+  assert.equal(linuxRemoteOnly.speech.voices[0].name, "Google français");
+  assert.equal(linuxRemoteOnly.speech.voices[0].is_default, true);
+  assert.deepEqual(
+    linuxRemoteOnly.speech.voices.slice(1).map((v) => v.name),
+    ["Google Deutsch", "Google US English", "Google 日本語"],
+  );
+  assert.equal(alignSpeechDefaultVoice(linuxRemoteOnly, "Linux"), false, "idempotent");
 });

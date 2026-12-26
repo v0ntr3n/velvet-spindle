@@ -57,10 +57,13 @@ class FakeTlsProxy:
         self.auth = "Proxy-Authorization: Basic " + base64.b64encode(":".join(login).encode()).decode()
         self.ctx, self.site = server_ctx(proxy_bundle), server_ctx(site_bundle)
         self.requests, self.site_refused, self.tls = [], [], 0
+        self._lock = threading.Lock()
+        self._handlers: list[threading.Thread] = []
         self.srv = socket.socket()
         self.srv.bind(("127.0.0.1", 0))
         self.srv.listen(8)
-        threading.Thread(target=self._serve, daemon=True).start()
+        self._serve_thread = threading.Thread(target=self._serve, daemon=True)
+        self._serve_thread.start()
 
     def proxy(self):
         return proxy.ParsedProxy("http", "127.0.0.1", self.srv.getsockname()[1], "u", "p")
@@ -71,7 +74,10 @@ class FakeTlsProxy:
                 c, _ = self.srv.accept()
             except OSError:
                 return
-            threading.Thread(target=self._one, args=(c,), daemon=True).start()
+            t = threading.Thread(target=self._one, args=(c,), daemon=True)
+            with self._lock:
+                self._handlers.append(t)
+            t.start()
 
     @staticmethod
     def _head(c) -> str:
@@ -117,19 +123,28 @@ class FakeTlsProxy:
                 self.site_refused.append(False)
                 return
             except ssl.SSLWantReadError:
-                if out.pending:
-                    c.sendall(out.read())
-                data = c.recv(65536)
+                try:
+                    if out.pending:
+                        c.sendall(out.read())
+                    data = c.recv(65536)
+                except (ssl.SSLError, OSError):
+                    self.site_refused.append(True)
+                    return
                 if not data:
                     self.site_refused.append(True)
                     return
                 inc.write(data)
-            except ssl.SSLError:
+            except (ssl.SSLError, OSError):
                 self.site_refused.append(True)
                 return
 
     def close(self):
         self.srv.close()
+        self._serve_thread.join(timeout=2.0)
+        with self._lock:
+            handlers = list(self._handlers)
+        for t in handlers:
+            t.join(timeout=2.0)
 
 
 @unittest.skipUnless(HAS_HTTPX, "needs httpx")
@@ -213,11 +228,13 @@ class TlsRouteTest(unittest.TestCase):
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
             c.close()
 
-        threading.Thread(target=serve, daemon=True).start()
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
         try:
             g = geo.geo_check_via(proxy.ParsedProxy("http", "127.0.0.1", srv.getsockname()[1], "u", "p"))
         finally:
             srv.close()
+            t.join(timeout=2.0)
         self.assertEqual(g.ip, "203.0.113.77")
         self.assertEqual(got["first"], b"G", "plain HTTP, no TLS record")
 

@@ -32,6 +32,27 @@ interface PendingCall {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface LoadWaiter {
+  waitUntil: "load" | "domcontentloaded";
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PageLoadState {
+  topFrameId: string | null;
+  loaderId: string | null;
+  loading: boolean;
+  domContentLoaded: boolean;
+  loadFired: boolean;
+  sawEvent: boolean;
+}
+
+export interface WaitForLoadOptions {
+  timeoutMs?: number;
+  waitUntil?: "load" | "domcontentloaded";
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 function globalWebSocketCtor(): WsCtor {
@@ -58,6 +79,15 @@ export class StealthCdp {
   private readonly ws: WsLike;
   private readonly timeoutMs: number;
   private readonly pending = new Map<number, PendingCall>();
+  private readonly loadWaiters = new Set<LoadWaiter>();
+  private readonly pageLoad: PageLoadState = {
+    topFrameId: null,
+    loaderId: null,
+    loading: false,
+    domContentLoaded: false,
+    loadFired: false,
+    sawEvent: false,
+  };
   private nextId = 0;
   private _sessionId: string | null = null;
   private _closed = false;
@@ -71,9 +101,11 @@ export class StealthCdp {
       void this.onMessage(ev.data);
     });
     this.ws.addEventListener("close", () => {
+      this._closed = true;
       this.failAll(new Error("CDP socket closed"));
     });
     this.ws.addEventListener("error", () => {
+      this._closed = true;
       this.failAll(new Error("CDP socket error"));
     });
   }
@@ -146,9 +178,50 @@ export class StealthCdp {
     return this._sessionId;
   }
 
+  /** Whether the underlying CDP WebSocket has been closed. */
+  get closed(): boolean {
+    return this._closed;
+  }
+
   /** Navigate the active page to `url` via `Page.navigate`. */
   async navigate(url: string): Promise<Record<string, unknown>> {
     return this.send("Page.navigate", { url });
+  }
+
+  /**
+   * Wait for top-frame page load readiness using purely `Page.*` events
+   * (zero `Runtime.enable` / `Runtime.evaluate`).
+   */
+  async waitForLoad(opts: WaitForLoadOptions = {}): Promise<void> {
+    if (this._closed || (typeof this.ws.readyState === "number" && this.ws.readyState > 1)) {
+      this._closed = true;
+      throw new Error("CDP waitForLoad failed: socket is closed");
+    }
+    const waitUntil = opts.waitUntil ?? "load";
+    const timeoutMs = opts.timeoutMs ?? this.timeoutMs;
+    if (this.isLoadSatisfied(waitUntil)) {
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: LoadWaiter = {
+        waitUntil,
+        resolve: () => {
+          clearTimeout(waiter.timer);
+          this.loadWaiters.delete(waiter);
+          resolve();
+        },
+        reject: (err: Error) => {
+          clearTimeout(waiter.timer);
+          this.loadWaiters.delete(waiter);
+          reject(err);
+        },
+        timer: setTimeout(() => {
+          this.loadWaiters.delete(waiter);
+          reject(new Error(`CDP waitForLoad (${waitUntil}) timed out`));
+        }, timeoutMs),
+      };
+      this.loadWaiters.add(waiter);
+    });
   }
 
   /**
@@ -210,7 +283,7 @@ export class StealthCdp {
     if (this._closed) return;
     this._closed = true;
     try {
-      await this.rawSend("Browser.close", {}, null, 2000);
+      await this.rawSend("Browser.close", {}, null, 2000, true);
     } catch {
       /* browser may close socket immediately on Browser.close */
     }
@@ -227,7 +300,20 @@ export class StealthCdp {
     params: Record<string, unknown>,
     sessionId: string | null,
     timeoutMs: number,
+    allowWhenClosed = false,
   ): Promise<Record<string, unknown>> {
+    if (typeof this.ws.readyState === "number" && this.ws.readyState > 1) {
+      this._closed = true;
+      return Promise.reject(new Error(`CDP ${method} failed: socket is closed`));
+    }
+    if (!allowWhenClosed && this._closed) {
+      return Promise.reject(new Error(`CDP ${method} failed: socket is closed`));
+    }
+    if (method === "Page.navigate") {
+      this.pageLoad.loading = true;
+      this.pageLoad.domContentLoaded = false;
+      this.pageLoad.loadFired = false;
+    }
     const id = ++this.nextId;
     const payload: Record<string, unknown> = { id, method, params };
     if (sessionId !== null) payload["sessionId"] = sessionId;
@@ -258,7 +344,10 @@ export class StealthCdp {
       return;
     }
     const id = msg["id"];
-    if (typeof id !== "number") return; // async CDP event — ignore
+    if (typeof id !== "number") {
+      this.onEvent(msg);
+      return;
+    }
     const call = this.pending.get(id);
     if (!call) return;
     this.pending.delete(id);
@@ -271,11 +360,134 @@ export class StealthCdp {
     call.resolve((res && typeof res === "object" && !Array.isArray(res)) ? (res as Record<string, unknown>) : {});
   }
 
+  private isTopFrame(frameId: unknown): boolean {
+    if (typeof frameId !== "string" || !frameId) return true;
+    return this.pageLoad.topFrameId === null || this.pageLoad.topFrameId === frameId;
+  }
+
+  private isLoadSatisfied(waitUntil: "load" | "domcontentloaded"): boolean {
+    if (!this.pageLoad.sawEvent) return false;
+    if (waitUntil === "domcontentloaded") {
+      return this.pageLoad.domContentLoaded;
+    }
+    return this.pageLoad.loadFired && !this.pageLoad.loading;
+  }
+
+  private onEvent(msg: Record<string, unknown>): void {
+    const sid = msg["sessionId"];
+    if (this._sessionId !== null && typeof sid === "string" && sid !== this._sessionId) {
+      return;
+    }
+    const method = msg["method"];
+    if (typeof method !== "string") return;
+    const params = (msg["params"] && typeof msg["params"] === "object" && !Array.isArray(msg["params"]))
+      ? (msg["params"] as Record<string, unknown>)
+      : {};
+
+    switch (method) {
+      case "Page.frameStartedLoading": {
+        const fid = params["frameId"];
+        if (!this.isTopFrame(fid)) return;
+        if (this.pageLoad.topFrameId === null && typeof fid === "string" && fid) {
+          this.pageLoad.topFrameId = fid;
+        }
+        this.pageLoad.loading = true;
+        this.pageLoad.domContentLoaded = false;
+        this.pageLoad.loadFired = false;
+        this.pageLoad.sawEvent = true;
+        break;
+      }
+      case "Page.frameNavigated": {
+        const frame = params["frame"];
+        if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+        const f = frame as Record<string, unknown>;
+        if (f["parentId"] !== undefined && f["parentId"] !== null) return;
+        if (typeof f["id"] === "string" && f["id"]) {
+          this.pageLoad.topFrameId = f["id"];
+        }
+        const newLoader = typeof f["loaderId"] === "string" && f["loaderId"] ? f["loaderId"] : null;
+        if (newLoader !== null && newLoader !== this.pageLoad.loaderId) {
+          this.pageLoad.loaderId = newLoader;
+          this.pageLoad.loading = true;
+          this.pageLoad.domContentLoaded = false;
+          this.pageLoad.loadFired = false;
+        }
+        this.pageLoad.sawEvent = true;
+        break;
+      }
+      case "Page.domContentEventFired": {
+        this.pageLoad.domContentLoaded = true;
+        this.pageLoad.sawEvent = true;
+        break;
+      }
+      case "Page.loadEventFired": {
+        this.pageLoad.domContentLoaded = true;
+        this.pageLoad.loadFired = true;
+        this.pageLoad.loading = false;
+        this.pageLoad.sawEvent = true;
+        break;
+      }
+      case "Page.frameStoppedLoading": {
+        if (!this.isTopFrame(params["frameId"])) return;
+        this.pageLoad.loading = false;
+        this.pageLoad.loadFired = true;
+        this.pageLoad.sawEvent = true;
+        break;
+      }
+      case "Page.lifecycleEvent": {
+        const fid = params["frameId"];
+        if (!this.isTopFrame(fid)) return;
+        const name = typeof params["name"] === "string" ? params["name"] : "";
+        const loader = typeof params["loaderId"] === "string" && params["loaderId"] ? params["loaderId"] : null;
+        if (name === "init") {
+          if (this.pageLoad.topFrameId === null && typeof fid === "string" && fid) {
+            this.pageLoad.topFrameId = fid;
+          }
+          if (loader !== null && loader !== this.pageLoad.loaderId) {
+            this.pageLoad.loaderId = loader;
+            this.pageLoad.loading = true;
+            this.pageLoad.domContentLoaded = false;
+            this.pageLoad.loadFired = false;
+          } else if (!this.pageLoad.loadFired) {
+            this.pageLoad.loading = true;
+          }
+          this.pageLoad.sawEvent = true;
+        } else if (name === "DOMContentLoaded") {
+          if (this.pageLoad.loaderId === null && loader !== null) {
+            this.pageLoad.loaderId = loader;
+          }
+          this.pageLoad.domContentLoaded = true;
+          this.pageLoad.sawEvent = true;
+        } else if (name === "load" || name === "networkAlmostIdle" || name === "networkIdle") {
+          if (this.pageLoad.loaderId === null && loader !== null) {
+            this.pageLoad.loaderId = loader;
+          }
+          this.pageLoad.domContentLoaded = true;
+          this.pageLoad.loadFired = true;
+          this.pageLoad.loading = false;
+          this.pageLoad.sawEvent = true;
+        }
+        break;
+      }
+      default:
+        return;
+    }
+
+    for (const waiter of [...this.loadWaiters]) {
+      if (this.isLoadSatisfied(waiter.waitUntil)) {
+        waiter.resolve();
+      }
+    }
+  }
+
   private failAll(err: Error): void {
     for (const [id, call] of this.pending) {
       this.pending.delete(id);
       clearTimeout(call.timer);
       call.reject(err);
+    }
+    for (const waiter of [...this.loadWaiters]) {
+      waiter.reject(err);
     }
   }
 }

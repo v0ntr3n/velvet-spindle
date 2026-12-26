@@ -49,7 +49,7 @@ const files = [];
     const p = join(dir, name);
     // src/dev is the in-browser mock backend: its strings are seed data, not UI.
     if (statSync(p).isDirectory()) { if (name !== "i18n" && p !== join(SRC, "dev")) walk(p); }
-    else if (name.endsWith(".tsx") || name.endsWith(".ts")) files.push(p);
+    else if ((name.endsWith(".tsx") || name.endsWith(".ts")) && !name.endsWith(".test.ts") && !name.endsWith(".test.tsx")) files.push(p);
   }
 })(SRC);
 

@@ -3,6 +3,8 @@ import { openApp } from "./support/app";
 
 const WINDOWS_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
+const MAC_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 
 /** Window commands the app sent to the mock backend, e.g. "plugin:window|minimize". */
 function windowCalls(page: Page) {
@@ -38,36 +40,40 @@ test("pressing the gray ground around and between the panels drags the window, a
   await expect.poll(() => windowCalls(page)).toContain("plugin:window|toggle_maximize");
 });
 
-test("in the real macOS window a 38 px strip holds the traffic lights and the mark sits at the normal left inset", async ({ page }) => {
-  // Tauri sets window.isTauri; the traffic lights exist only in its window.
-  await page.addInitScript(() => { (window as unknown as { isTauri: boolean }).isTauri = true; });
-  await openApp(page);
-  const mark = page.locator("aside [data-brand]");
-  await expect(mark).toContainText("ShardBrowser");
-  const box = (await mark.boundingBox())!;
-  // The panels start below a 38 px title strip that holds the lights
-  // (trafficLightPosition 14,21); the mark is not pushed right of them.
-  expect((await page.locator("aside").boundingBox())?.y).toBe(38);
-  expect((await page.locator("main").boundingBox())?.y).toBe(38);
-  expect(box.x).toBeLessThanOrEqual(30);
-  // The header row is 52 px tall (not collapsed, not grown), and the mark sits inside it.
-  const header = (await mark.locator("xpath=..").boundingBox())!;
-  expect(header.height).toBe(52);
-  expect(box.height).toBeGreaterThan(0);
-  expect(box.y + box.height).toBeLessThanOrEqual(header.y + 52);
-});
+test.describe("on macOS", () => {
+  test.use({ userAgent: MAC_UA });
 
-test("without traffic lights (the browser preview) the mark sits at the left, in line with the nav icons", async ({ page }) => {
-  await openApp(page);
-  const mark = (await page.locator("aside [data-brand]").boundingBox())!;
-  const icon = (await page.locator("aside nav").getByText("Proxies", { exact: true }).locator("xpath=..").locator("svg").first().boundingBox())!;
-  expect(Math.abs(mark.x - icon.x)).toBeLessThanOrEqual(2);
-  expect(mark.y + mark.height).toBeLessThanOrEqual(52);
-});
+  test("in the real macOS window a 38 px strip holds the traffic lights and the mark sits at the normal left inset", async ({ page }) => {
+    // Tauri sets window.isTauri; the traffic lights exist only in its window.
+    await page.addInitScript(() => { (window as unknown as { isTauri: boolean }).isTauri = true; });
+    await openApp(page);
+    const mark = page.locator("aside [data-brand]");
+    await expect(mark).toContainText("ShardBrowser");
+    const box = (await mark.boundingBox())!;
+    // The panels start below a 38 px title strip that holds the lights
+    // (trafficLightPosition 14,21); the mark is not pushed right of them.
+    expect((await page.locator("aside").boundingBox())?.y).toBe(38);
+    expect((await page.locator("main").boundingBox())?.y).toBe(38);
+    expect(box.x).toBeLessThanOrEqual(30);
+    // The header row is 52 px tall (not collapsed, not grown), and the mark sits inside it.
+    const header = (await mark.locator("xpath=..").boundingBox())!;
+    expect(header.height).toBe(52);
+    expect(box.height).toBeGreaterThan(0);
+    expect(box.y + box.height).toBeLessThanOrEqual(header.y + 52);
+  });
 
-test("no window controls on macOS: the system traffic lights are used", async ({ page }) => {
-  await openApp(page);
-  await expect(page.getByRole("button", { name: "Minimize" })).toHaveCount(0);
+  test("without traffic lights (the browser preview) the mark sits at the left, in line with the nav icons", async ({ page }) => {
+    await openApp(page);
+    const mark = (await page.locator("aside [data-brand]").boundingBox())!;
+    const icon = (await page.locator("aside nav").getByText("Proxies", { exact: true }).locator("xpath=..").locator("svg").first().boundingBox())!;
+    expect(Math.abs(mark.x - icon.x)).toBeLessThanOrEqual(2);
+    expect(mark.y + mark.height).toBeLessThanOrEqual(52);
+  });
+
+  test("no window controls on macOS: the system traffic lights are used", async ({ page }) => {
+    await openApp(page);
+    await expect(page.getByRole("button", { name: "Minimize" })).toHaveCount(0);
+  });
 });
 
 test("pressing an empty spot of the page header drags the window", async ({ page }) => {

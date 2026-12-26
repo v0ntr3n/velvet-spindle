@@ -1088,3 +1088,51 @@ mod extensions {
         assert_eq!(here(&id).version, "1.1", "and on A");
     }
 }
+
+#[tokio::test]
+async fn lease_boundary_and_conflict_copy_without_browser_data_behave_cleanly() {
+    let t = Two::new().await;
+    let x = t.profile("Edge");
+    let now_s = now();
+    let mine = crate::team::device_id();
+
+    // Expired lease (expires_at <= now) is treated as free
+    book::change(|b| {
+        b.held.insert(
+            x.clone(),
+            book::Held { device_id: "other-dev".into(), device_name: "Other".into(), expires_at: now_s },
+        );
+    })
+    .unwrap();
+    assert!(book::read().held_by(&x).is_none(), "expires_at == now must be expired");
+    assert_eq!(t.row(&x).sync.unwrap().open_on, None);
+
+    // Same-device lease record does not block stopping sync locally
+    book::change(|b| {
+        b.held.insert(
+            x.clone(),
+            book::Held { device_id: mine.clone(), device_name: "This".into(), expires_at: now_s + 60 },
+        );
+    })
+    .unwrap();
+    profile_set(std::slice::from_ref(&x), false).unwrap();
+    profile_set(std::slice::from_ref(&x), true).unwrap();
+
+    // Live other-device lease DOES block stopping sync locally
+    book::change(|b| {
+        b.held.insert(
+            x.clone(),
+            book::Held { device_id: "other-dev".into(), device_name: "Other".into(), expires_at: now_s + 60 },
+        );
+    })
+    .unwrap();
+    assert!(profile_set(std::slice::from_ref(&x), false).is_err());
+
+    // conflict_copy with with_data=true when no browser data directory exists
+    // must NOT mark a phantom dirty session on the copy.
+    let copy_id = cycle::conflict_copy(&x, true).unwrap();
+    let b = book::read();
+    assert!(b.conflicts.contains(&copy_id));
+    assert!(b.picked.contains(&copy_id));
+    assert!(!b.sessions.contains_key(&copy_id), "no data moved -> no phantom dirty session");
+}

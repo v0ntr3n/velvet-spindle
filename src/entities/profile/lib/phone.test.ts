@@ -25,7 +25,7 @@ test("an Android release is <major>.0.0 from Android 10, as in platform_version.
   for (const v of ["15.7.1", "26.1.0", "6.8.0", "9.0.0", "19.0.0", "16", "16.0", ""]) assert.equal(isAndroidRelease(v), false, v);
   const rust = readFileSync(join(ROOT, "src-tauri/src/platform_version.rs"), "utf8");
   const range = /const ANDROID_MAJORS[^=]*=\s*(\d+)\.\.=(\d+);/.exec(rust);
-  assert.ok(range, "platform_version.rs has ANDROID_MAJORS");
+  if (!range) throw new Error("platform_version.rs has ANDROID_MAJORS");
   assert.equal(isAndroidRelease(`${range[1]}.0.0`), true);
   assert.equal(isAndroidRelease(`${Number(range[1]) - 1}.0.0`), false);
   assert.equal(isAndroidRelease(`${range[2]}.0.0`), true);

@@ -1522,6 +1522,35 @@ mod tests {
         })
     }
 
+    /// Production source with CRLF normalized to LF and top-level
+    /// `#[cfg(test)] mod ... { ... }` blocks blanked out (preserving line numbers).
+    fn prod_source(text: &str) -> String {
+        let normalized = text.replace("\r\n", "\n");
+        let lines: Vec<&str> = normalized.lines().collect();
+        let mut out = Vec::with_capacity(lines.len());
+        let mut i = 0;
+        while i < lines.len() {
+            if lines[i] == "#[cfg(test)]"
+                && lines.get(i + 1).is_some_and(|l| l.starts_with("mod ") && l.ends_with('{'))
+            {
+                out.push("");
+                i += 1;
+                while i < lines.len() {
+                    let is_end = lines[i] == "}";
+                    out.push("");
+                    i += 1;
+                    if is_end {
+                        break;
+                    }
+                }
+            } else {
+                out.push(lines[i]);
+                i += 1;
+            }
+        }
+        out.join("\n")
+    }
+
     #[test]
     fn no_http_outside_client() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -1534,7 +1563,8 @@ mod tests {
             if rel == "space/client.rs" {
                 continue;
             }
-            let text = std::fs::read_to_string(path).unwrap();
+            let raw = std::fs::read_to_string(path).unwrap();
+            let text = prod_source(&raw);
             let allowed = OTHER_TRAFFIC.iter().any(|(f, _)| *f == rel);
             for (n, line) in code(&text) {
                 if TALKS.iter().any(|t| line.contains(t)) {
@@ -1553,11 +1583,10 @@ mod tests {
         assert!(bad.is_empty(), "talking to a server outside space/client.rs:\n{}", bad.join("\n"));
         assert!(unused.is_empty(), "no longer talks HTTP, take it off the list: {unused:?}");
         // Inside it, one pool and one way to open a connection: the switch to TLS.
-        let ours = std::fs::read_to_string(src.join("space/client.rs")).unwrap();
-        let ours = ours.split("#[cfg(test)]\nmod tests").next().unwrap();
-        let builders = code(ours).filter(|(_, l)| l.contains("Client::builder(")).count();
+        let ours = prod_source(&std::fs::read_to_string(src.join("space/client.rs")).unwrap());
+        let builders = code(&ours).filter(|(_, l)| l.contains("Client::builder(")).count();
         assert_eq!(builders, 1, "one place makes team connections: link()");
-        let opens = code(ours).filter(|(_, l)| l.contains("TcpStream::connect")).count();
+        let opens = code(&ours).filter(|(_, l)| l.contains("TcpStream::connect")).count();
         assert_eq!(opens, 1, "one place opens them: open()");
     }
 

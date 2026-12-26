@@ -59,22 +59,27 @@ use rand::seq::SliceRandom;
 use serde_json::Value;
 
 pub use auto_resolve::{
-    align_speech_default_voice, has_auto_fields, host_locale_from, resolve_auto_fields,
-    windows_tz_to_iana, ANDROID_TTS_VOICES,
+    align_speech_default_voice, align_speech_default_voice_for_host, has_auto_fields,
+    host_locale_from, profile_os_name, resolve_auto_fields, windows_tz_to_iana,
+    ANDROID_TTS_VOICES, CANONICAL_GOOGLE_REMOTE_VOICES,
 };
 pub use browser::{
-    build_browser_env, build_launch_args, engine_config, prewarm_gpu_shader_cache,
-    prewarm_gpu_shader_cache_from, valid_iana_timezone, Browser, BrowserSession,
-    BuildLaunchArgsInput, LaunchOptions, WebRtcMode, SHADER_CACHE_META_FILE, SHADER_CACHE_SUBDIRS,
+    build_browser_env, build_launch_args, engine_config, engine_config_for_host,
+    prewarm_gpu_shader_cache, prewarm_gpu_shader_cache_from, valid_iana_timezone, Browser,
+    BrowserSession, BuildLaunchArgsInput, LaunchOptions, WebRtcMode, SHADER_CACHE_META_FILE,
+    SHADER_CACHE_SUBDIRS,
 };
 #[cfg(feature = "control")]
 pub use chromiumoxide;
 #[cfg(feature = "control")]
-pub use control::{Session, StealthCdp};
+pub use control::{Session, StealthCdp, WaitUntil};
 #[cfg(feature = "control")]
 pub use motion::Motion;
 pub use geo::{geo_check_via, provider_chain, GeoInfo};
-pub use host::{host_logical_cores, host_ram_bucket_gb, host_ram_gb, host_screen_scale, host_screen_size, Size};
+pub use host::{
+    host_logical_cores, host_os_name, host_ram_bucket_gb, host_ram_gb, host_screen_scale,
+    host_screen_size, Size,
+};
 pub use profile::{
     apply_engine_version, apply_real_gpu, config_uses_real_gpu, user_data_dir, FingerprintLibrary,
     Profile,
@@ -98,9 +103,9 @@ pub use runtime::{
     Runtime, CHROMIUM_VERSION, PUB_BASE,
 };
 pub use sanitize::{
-    sanitize_fingerprint_config, windows_min_taskbar_height, ADRENO_DESKTOP_WEBGL_EXTENSIONS,
-    ADRENO_DESKTOP_WEBGPU_PREFIX, ANDROID_GREASE_BRAND, ANDROID_GREASE_FULL_VERSION,
-    ANDROID_GREASE_VERSION, DESKTOP_OUTER_HEIGHT_MARGIN,
+    sanitize_fingerprint_config, sanitize_fingerprint_config_for_host, windows_min_taskbar_height,
+    ADRENO_DESKTOP_WEBGL_EXTENSIONS, ADRENO_DESKTOP_WEBGPU_PREFIX, ANDROID_GREASE_BRAND,
+    ANDROID_GREASE_FULL_VERSION, ANDROID_GREASE_VERSION, DESKTOP_OUTER_HEIGHT_MARGIN,
 };
 pub use widevine::seed_widevine_from_launcher;
 pub use screen::{

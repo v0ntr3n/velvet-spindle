@@ -15,7 +15,7 @@ const rust = (path: string) => read(join("src-tauri/src", path));
 /** A `pub const NAME: &str = "…";` of a Rust source. */
 function rustConst(src: string, name: string): string {
   const m = new RegExp(`pub const ${name}: &str = "([^"]*)";`).exec(src);
-  assert.ok(m, `${name} not found`);
+  if (!m) throw new Error(`${name} not found`);
   return m[1];
 }
 
@@ -46,7 +46,7 @@ test("the worded refusals follow the backend's formats, and read back", () => {
 test("the mock judges every door the backend enforces in a team", () => {
   const doors = rust("space/doors.rs");
   const list = /pub const ENFORCED: &\[&str\] = &\[([\s\S]*?)\];/.exec(doors);
-  assert.ok(list, "ENFORCED not found");
+  if (!list) throw new Error("ENFORCED not found");
   // The Tauri commands, not the local API's routes ("POST /profiles").
   const commands = [...list[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
   assert.ok(commands.length > 20, "too few doors read");
@@ -83,7 +83,7 @@ test("the refusals of steps 5 to 10 are the backend's words, and the app says ea
 });
 
 test("a sync's stops are the backend's words, and the app says each in its own", () => {
-  const cycle = read("src-tauri/src/space/sync/cycle.rs").replace(/\\\n\s*/g, "");
+  const cycle = read("src-tauri/src/space/sync/cycle.rs").replace(/\\\r?\n\s*/g, "");
   const vanished = /const VANISHED: &str = "([^"]*)";/.exec(cycle);
   assert.equal(vanished?.[1], SYNC_STOPS.vanished);
   assert.ok(cycle.includes(`"${SYNC_STOPS.unread("{what}", "{e:#}")}"`), "the unread stop moved");

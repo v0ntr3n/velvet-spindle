@@ -118,6 +118,13 @@ pub struct Compat {
     /// `!vendor_mismatch` (Tier 1) before falling back to cross-vendor templates.
     #[serde(default)]
     pub vendor_mismatch: bool,
+    /// True when the template is compatible with no subgroup mismatch AND either
+    /// matches the host's non-empty `webgpu_architecture` (ASCII case-insensitive)
+    /// or claims a fixed subgroup size matching the host's observed/fixed subgroup
+    /// size (`tpl_min == tpl_max == host_sg`). Host-aware template selection
+    /// prefers Tier 0 (`arch_exact`) before wider same-vendor range matches.
+    #[serde(default)]
+    pub arch_exact: bool,
     /// The profile's own GPU string, so the UI can say "this is a Mali profile
     /// on an Apple GPU" without a second lookup.
     pub profile_renderer: String,
@@ -147,9 +154,13 @@ struct Disk {
 const DISK_FORMAT: u32 = 4;
 
 /// Whether an answer is kept for later runs. A machine without WebGPU is an
-/// answer; no WebGL, an unasked WebGPU or another engine build is not.
+/// answer; no WebGL, an unasked WebGPU, a poisoned Metal empty-adapter record,
+/// or another engine build is not.
 fn worth_keeping(caps: &HostGlCaps, engine: &str) -> bool {
-    !caps.webgl1.is_empty() && caps.webgpu.is_some() && caps.engine_version == engine
+    let has_gl = caps.webgl1.iter().any(|s| !s.trim().is_empty());
+    let poisoned_metal =
+        caps.renderer.contains("Metal Renderer") && caps.webgpu.as_ref().is_some_and(Vec::is_empty);
+    has_gl && caps.webgpu.is_some() && !poisoned_metal && caps.engine_version == engine
 }
 
 fn read_disk(text: &str, engine: &str, build: &str) -> Option<HostGlCaps> {
@@ -166,12 +177,57 @@ fn read_disk_cached(text: &str, engine: &str, build: &str) -> Option<HostGlCaps>
         return Some(exact);
     }
     let disk: Disk = serde_json::from_str(text).ok()?;
-    (disk.format == DISK_FORMAT && !disk.caps.webgl1.is_empty() && disk.caps.webgpu.is_some())
+    let has_gl = disk.caps.webgl1.iter().any(|s| !s.trim().is_empty());
+    let poisoned_metal = disk.caps.renderer.contains("Metal Renderer")
+        && disk.caps.webgpu.as_ref().is_some_and(Vec::is_empty);
+    (disk.format == DISK_FORMAT && has_gl && disk.caps.webgpu.is_some() && !poisoned_metal)
         .then_some(disk.caps)
 }
 
+/// Remove a corrupt or obsolete (`format < DISK_FORMAT`) cache file so future
+/// calls do not repeatedly parse garbage; preserves newer-format caches.
+fn prune_corrupt_cache_file(path: &Path, text: &str) {
+    let should_remove = match serde_json::from_str::<Disk>(text) {
+        Ok(d) => d.format < DISK_FORMAT,
+        Err(_) => true,
+    };
+    if should_remove {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn read_cache_file(path: &Path, engine: &str, build: &str, allow_stale_build: bool) -> Option<HostGlCaps> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let hit = if allow_stale_build {
+        read_disk_cached(&text, engine, build)
+    } else {
+        read_disk(&text, engine, build)
+    };
+    if hit.is_none() {
+        prune_corrupt_cache_file(path, &text);
+    }
+    hit
+}
+
+fn write_disk_cache(path: &Path, disk: &Disk) -> Result<()> {
+    let text = serde_json::to_string_pretty(disk)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn cached_for(engine: &str, build: &str) -> Option<HostGlCaps> {
-    read_disk(&std::fs::read_to_string(cache_path().ok()?).ok()?, engine, build)
+    let path = cache_path().ok()?;
+    read_cache_file(&path, engine, build, false)
 }
 
 /// Read the cached `HostGlCaps` without launching the engine or waiting on a
@@ -191,8 +247,8 @@ pub fn cached_host_caps() -> Option<HostGlCaps> {
             }
         }
     }
-    let text = std::fs::read_to_string(cache_path().ok()?).ok()?;
-    read_disk_cached(&text, &engine, &build)
+    let path = cache_path().ok()?;
+    read_cache_file(&path, &engine, &build, true)
 }
 
 /// The JS the probe runs. Kept here rather than in a file so there is nothing
@@ -344,6 +400,13 @@ async fn evaluate_in_core(port: u16) -> Result<String> {
         };
         let v: Value = serde_json::from_str(&text)?;
         if v["id"] == 1 {
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                return Err(anyhow!("probe CDP error: {err}"));
+            }
+            if let Some(exc) = v["result"].get("exceptionDetails").filter(|e| !e.is_null()) {
+                let text = exc["text"].as_str().unwrap_or("exception");
+                return Err(anyhow!("probe JS exception: {text}"));
+            }
             return v["result"]["result"]["value"]
                 .as_str()
                 .map(str::to_string)
@@ -405,7 +468,19 @@ impl Flight {
                 // Cached from disk earlier in this run, but shader cache is
                 // missing/empty: run the engine once to harvest shader caches.
                 Some(Ok(_)) => {}
-                Some(Err(why)) => return Err(anyhow!("the GPU check failed earlier in this run: {why}")),
+                Some(Err(why)) => {
+                    if shader_ok {
+                        if let Some(hit) = disk() {
+                            *memo = Memo {
+                                engine: engine.to_string(),
+                                answer: Some(Ok(hit.clone())),
+                                probed: false,
+                            };
+                            return Ok(hit);
+                        }
+                    }
+                    return Err(anyhow!("the GPU check failed earlier in this run: {why}"));
+                }
                 None => {}
             }
         }
@@ -712,9 +787,7 @@ async fn ask_engine(binary: &Path, engine: &str, build: &str) -> Result<HostGlCa
     // A cache that cannot be written costs a probe next run, not this answer.
     if let (true, Ok(path)) = (worth_keeping(&caps, engine), cache_path()) {
         let disk = Disk { format: DISK_FORMAT, engine_build: build.to_string(), caps: caps.clone() };
-        if let Ok(text) = serde_json::to_string_pretty(&disk) {
-            let _ = std::fs::write(path, text);
-        }
+        let _ = write_disk_cache(&path, &disk);
     }
     Ok(caps)
 }
@@ -724,7 +797,12 @@ fn parse_answer(raw: &str, engine: &str) -> Result<HostGlCaps> {
     let parsed: Value = serde_json::from_str(raw)?;
     let list = |v: &Value| -> Vec<String> {
         v.as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let opt_str = |key: &str| -> Option<String> {
@@ -1038,13 +1116,14 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
     let tpl_claims_subgroups = payload["webgpu"]["features"]
         .as_array()
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("subgroups")));
-    let host_has_positive_subgroup = host_subgroup_size(caps).is_some()
+    let host_sg = host_subgroup_size(caps);
+    let host_has_positive_subgroup = host_sg.is_some()
         || caps.webgpu_subgroup_min_size.is_some_and(|s| s > 0)
         || caps.webgpu_subgroup_max_size.is_some_and(|s| s > 0);
     let subgroup_mismatch = if tpl_zero_subgroup {
         host_has_positive_subgroup || tpl_claims_subgroups
     } else {
-        match (host_subgroup_size(caps), raw_min, raw_max) {
+        match (host_sg, raw_min, raw_max) {
             (Some(host_sg), Some(tpl_min), Some(tpl_max)) if tpl_min > 0 && tpl_max >= tpl_min => {
                 host_sg < tpl_min || host_sg > tpl_max
             }
@@ -1069,18 +1148,38 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
         (Some(h), Some(t)) => h != t,
         _ => false,
     };
+    let compatible = missing_webgl1.is_empty()
+        && missing_webgl2.is_empty()
+        && missing_webgpu.is_empty()
+        && !software_host
+        && !subgroup_mismatch;
+    let host_arch = caps
+        .webgpu_architecture
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tpl_arch = payload["webgpu"]["architecture"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let arch_matches = matches!(
+        (host_arch, tpl_arch),
+        (Some(h), Some(t)) if h.eq_ignore_ascii_case(t)
+    );
+    let subgroup_exact = matches!(
+        (host_sg, raw_min, raw_max),
+        (Some(sg), Some(mn), Some(mx)) if mn > 0 && mn == mx && mn == sg
+    );
+    let arch_exact = compatible && !subgroup_mismatch && (arch_matches || subgroup_exact);
     Compat {
-        compatible: missing_webgl1.is_empty()
-            && missing_webgl2.is_empty()
-            && missing_webgpu.is_empty()
-            && !software_host
-            && !subgroup_mismatch,
+        compatible,
         missing_webgl1,
         missing_webgl2,
         missing_webgpu,
         software_host,
         subgroup_mismatch,
         vendor_mismatch,
+        arch_exact,
         profile_renderer,
     }
 }
@@ -1489,6 +1588,7 @@ mod tests {
         assert!(!qc.compatible);
         assert!(qc.subgroup_mismatch);
         assert!(qc.vendor_mismatch);
+        assert!(!qc.arch_exact);
 
         // AMD GCN-5 (64..=64) -> exact match.
         let amd_gcn = json!({
@@ -1507,9 +1607,9 @@ mod tests {
             }
         });
         let gc = compat(&amd_gcn, &amd_host);
-        assert!(gc.compatible && !gc.subgroup_mismatch && !gc.vendor_mismatch);
+        assert!(gc.compatible && !gc.subgroup_mismatch && !gc.vendor_mismatch && gc.arch_exact);
 
-        // AMD RDNA-3 (32..=64) covers 64 -> compatible & same vendor.
+        // AMD RDNA-3 (32..=64) covers 64 -> compatible & same vendor, but not arch_exact.
         let amd_rdna = json!({
             "webgl": {
                 "vendor": "Google Inc. (AMD)",
@@ -1526,7 +1626,7 @@ mod tests {
             }
         });
         let rc = compat(&amd_rdna, &amd_host);
-        assert!(rc.compatible && !rc.subgroup_mismatch && !rc.vendor_mismatch);
+        assert!(rc.compatible && !rc.subgroup_mismatch && !rc.vendor_mismatch && !rc.arch_exact);
 
         // Fallback when compute subgroup probe didn't run but adapter min==max==64.
         let mut fallback_host = amd_host.clone();
@@ -1666,6 +1766,74 @@ mod tests {
         .unwrap();
         assert!(!legacy_compat.subgroup_mismatch);
         assert!(!legacy_compat.vendor_mismatch);
+        assert!(!legacy_compat.arch_exact);
+    }
+
+    #[test]
+    fn arch_exact_matches_architecture_or_fixed_subgroup_only_when_compatible() {
+        let amd_host = HostGlCaps {
+            renderer: "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["shader-f16".into(), "subgroups".into()]),
+            webgpu_vendor: Some("amd".into()),
+            webgpu_architecture: Some("gcn-5".into()),
+            webgpu_subgroup_min_size: Some(64),
+            webgpu_subgroup_max_size: Some(64),
+            webgpu_compute_subgroup_size: Some(64),
+            engine_version: "159.0.8154.58".into(),
+        };
+
+        // Case-insensitive architecture match sets arch_exact even when template advertises a range.
+        let same_arch_range = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "GCN-5", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+        });
+        assert!(compat(&same_arch_range, &amd_host).arch_exact);
+
+        // Exact fixed subgroup (64..=64) matching host_sg sets arch_exact even when architecture differs/omitted.
+        let fixed_sg_only = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "gcn-4", "features": ["subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+        });
+        assert!(compat(&fixed_sg_only, &amd_host).arch_exact);
+
+        // Different architecture + range (rdna-3 32..=64) is compatible but NOT arch_exact.
+        let rdna_range = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "rdna-3", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+        });
+        let r = compat(&rdna_range, &amd_host);
+        assert!(r.compatible && !r.subgroup_mismatch && !r.vendor_mismatch && !r.arch_exact);
+
+        // Matching architecture with missing WebGPU feature (compatible = false) must NOT be arch_exact.
+        let missing_feat = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["timestamp-query"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+        });
+        let mf = compat(&missing_feat, &amd_host);
+        assert!(!mf.compatible && !mf.arch_exact);
+
+        // Matching architecture with subgroup mismatch must NOT be arch_exact.
+        let bad_sg = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+        });
+        let bs = compat(&bad_sg, &amd_host);
+        assert!(!bs.compatible && bs.subgroup_mismatch && !bs.arch_exact);
+
+        // Empty/blank architectures on both host and template do not count as a match.
+        let mut blank_host = amd_host;
+        blank_host.webgpu_architecture = Some("   ".into());
+        blank_host.webgpu_compute_subgroup_size = None;
+        blank_host.webgpu_subgroup_min_size = Some(32);
+        blank_host.webgpu_subgroup_max_size = Some(64);
+        let blank_tpl = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+        });
+        assert!(!compat(&blank_tpl, &blank_host).arch_exact);
     }
 
     use std::sync::atomic::AtomicUsize;
@@ -1974,5 +2142,85 @@ mod tests {
         assert!(!shader_cache_ready_in(&cache, "160.0.0.0", "1"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round14_corrupt_disk_cache_recovery_and_atomic_write() {
+        let base = std::env::temp_dir().join(format!(
+            "shardx-glcaps-corrupt-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("host-gl-caps.json");
+
+        // 1. Truncated / corrupt JSON is rejected and removed from disk on read.
+        std::fs::write(&path, r#"{"format":4,"renderer":"truncated"#).unwrap();
+        assert!(read_cache_file(&path, "159", "1", true).is_none());
+        assert!(!path.exists(), "corrupt cache file must be pruned");
+
+        // 2. Obsolete format (< DISK_FORMAT) is also pruned on read.
+        let mut c = caps();
+        c.engine_version = "159".into();
+        let old = serde_json::to_string(&Disk { format: 2, engine_build: "1".into(), caps: c.clone() }).unwrap();
+        std::fs::write(&path, old).unwrap();
+        assert!(read_cache_file(&path, "159", "1", true).is_none());
+        assert!(!path.exists(), "obsolete cache file must be pruned");
+
+        // 3. Future format (> DISK_FORMAT) returns None but is NOT deleted.
+        let future = serde_json::to_string(&Disk { format: DISK_FORMAT + 1, engine_build: "1".into(), caps: c.clone() }).unwrap();
+        std::fs::write(&path, future).unwrap();
+        assert!(read_cache_file(&path, "159", "1", true).is_none());
+        assert!(path.exists(), "newer-format cache must not be destroyed");
+
+        // 4. Poisoned Metal record with empty `webgpu: []` is rejected even in `read_disk_cached`.
+        let mut poisoned = c.clone();
+        poisoned.renderer = M3_MAX.into();
+        poisoned.webgpu = Some(vec![]);
+        assert!(!worth_keeping(&poisoned, "159"));
+        let poisoned_json = serde_json::to_string(&Disk { format: DISK_FORMAT, engine_build: "1".into(), caps: poisoned }).unwrap();
+        assert!(read_disk(&poisoned_json, "159", "1").is_none());
+        assert!(read_disk_cached(&poisoned_json, "159", "1").is_none());
+
+        // 5. Atomic write replaces cache cleanly and leaves no temp files behind.
+        let disk = Disk { format: DISK_FORMAT, engine_build: "1".into(), caps: c };
+        write_disk_cache(&path, &disk).unwrap();
+        assert_eq!(read_cache_file(&path, "159", "1", false).unwrap().renderer, "Apple M3");
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+
+        // 6. parse_answer rejects blank-only webgl1 extension lists.
+        let blank_gl = r#"{"renderer":"R","vendor":"V","webgl1":["","  "],"webgl2":[],"webgpu":[]}"#;
+        assert!(parse_answer(blank_gl, "159").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn round14_probe_timeout_and_missing_binary_cleanup() {
+        // Missing binary fails fast without hanging and leaves no scratch dir behind.
+        let missing = std::env::temp_dir().join(format!(
+            "shardx-missing-engine-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let err = run_probe(&missing, Duration::from_millis(200)).await.unwrap_err();
+        assert!(err.to_string().contains("start the engine for a GPU probe"), "{err:#}");
+
+        // Force probe failure when a valid disk cache exists still returns the error on `force=true`,
+        // while subsequent non-forced call recovers from disk fallback.
+        let flight = Flight::default();
+        let asked = &AtomicUsize::new(0);
+        let fail = move || async move {
+            asked.fetch_add(1, SeqCst);
+            Err::<HostGlCaps, _>(anyhow!("timed out"))
+        };
+        assert!(flight.answer_with_cache(true, "159+1", || Some(caps()), || true, fail).await.is_err());
+        assert_eq!(asked.load(SeqCst), 1);
+        let recovered = flight.answer_with_cache(false, "159+1", || Some(caps()), || true, fail).await.unwrap();
+        assert_eq!(recovered.renderer, "Apple M3");
+        assert_eq!(asked.load(SeqCst), 1);
     }
 }

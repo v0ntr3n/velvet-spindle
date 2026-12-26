@@ -386,3 +386,63 @@ async fn a_due_run_starts_marked_as_scheduled_and_its_end_is_kept() {
     assert_eq!(last_runs()["sched-act"].result, "missed");
     forget_kept();
 }
+
+#[test]
+fn dst_spring_forward_and_fall_back_edge_cases() {
+    // Weekly on Sunday (7) at the exact 02:00 spring-forward boundary on 2026-03-29:
+    // 02:00 local jumps straight to 03:00 CEST (01:00 UTC).
+    let w = weekly(&[7], &["02:00"]);
+    assert_eq!(next(&w, "2026-03-29 00:59"), Some(utc("2026-03-29 01:00")));
+    assert_eq!(next(&w, "2026-03-29 01:00"), Some(utc("2026-04-05 00:00")), "next Sunday 02:00 CEST");
+
+    // Weekly on Sunday across fall-back (2026-10-25): 02:00 occurs twice (00:00 UTC CEST, 01:00 UTC CET).
+    // Fires once on the first pass (00:00 UTC), then skips to next Sunday.
+    assert_eq!(next(&w, "2026-10-24 23:59"), Some(utc("2026-10-25 00:00")));
+    assert_eq!(next(&w, "2026-10-25 00:00"), Some(utc("2026-11-01 01:00")), "next Sunday 02:00 CET");
+
+    // Daily times straddling the fall-back fold: 01:30, 02:30, 03:30 on 2026-10-25.
+    // 01:30 CEST = 23:30 UTC (Oct 24)
+    // 02:30 first pass (CEST) = 00:30 UTC (Oct 25)
+    // 03:30 CET = 02:30 UTC (Oct 25) -- 02:30 second pass (01:30 UTC) is NOT fired again.
+    let d = daily(&["01:30", "02:30", "03:30"]);
+    assert_eq!(next(&d, "2026-10-24 23:00"), Some(utc("2026-10-24 23:30")));
+    assert_eq!(next(&d, "2026-10-24 23:30"), Some(utc("2026-10-25 00:30")));
+    assert_eq!(next(&d, "2026-10-25 00:30"), Some(utc("2026-10-25 02:30")));
+
+    // Interval schedule remains strictly monotonic in elapsed UTC seconds across fall-back.
+    let since = utc("2026-10-24 23:30");
+    let iv = every(60, since);
+    assert_eq!(next_after(&iv, since, &Berlin), Some(utc("2026-10-25 00:30")));
+    assert_eq!(next_after(&iv, utc("2026-10-25 00:30"), &Berlin), Some(utc("2026-10-25 01:30")));
+    assert_eq!(next_after(&iv, utc("2026-10-25 01:30"), &Berlin), Some(utc("2026-10-25 02:30")));
+}
+
+#[test]
+fn leap_year_and_non_leap_feb_29_edge_cases() {
+    // 2024 is a leap year: Feb 29 exists, 09:00 CET = 08:00 UTC.
+    let leap_once = once("2024-02-29T09:00");
+    assert!(check(&leap_once).is_ok());
+    assert_eq!(next(&leap_once, "2024-02-28 08:00"), Some(utc("2024-02-29 08:00")));
+
+    // 2025 (non-leap) and 2100 (century non-leap) reject Feb 29.
+    for bad_date in ["2025-02-29T09:00", "2100-02-29T09:00"] {
+        let s = once(bad_date);
+        assert!(check(&s).is_err(), "{bad_date} must be rejected");
+        assert_eq!(next(&s, "2024-01-01 00:00"), None);
+    }
+
+    // 2000 (400-year leap) accepts Feb 29.
+    assert!(check(&once("2000-02-29T09:00")).is_ok());
+
+    // Daily and Weekly step cleanly through Feb 28 -> Feb 29 -> Mar 1 in 2024,
+    // and Feb 28 -> Mar 1 in 2025.
+    let d = daily(&["09:00"]);
+    assert_eq!(next(&d, "2024-02-28 08:00"), Some(utc("2024-02-29 08:00")));
+    assert_eq!(next(&d, "2024-02-29 08:00"), Some(utc("2024-03-01 08:00")));
+    assert_eq!(next(&d, "2025-02-28 08:00"), Some(utc("2025-03-01 08:00")));
+
+    // Weekly on Thursday (4) in 2024 lands on 2024-02-29 (which was a Thursday).
+    let thu = weekly(&[4], &["12:00"]);
+    assert_eq!(next(&thu, "2024-02-22 11:00"), Some(utc("2024-02-29 11:00")));
+    assert_eq!(next(&thu, "2024-02-29 11:00"), Some(utc("2024-03-07 11:00")));
+}

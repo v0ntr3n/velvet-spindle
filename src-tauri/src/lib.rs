@@ -15,6 +15,7 @@ mod runtime;
 mod settings;
 mod store;
 mod sync_bus;
+pub mod os_input;
 mod cdp;
 mod requests;
 mod db;
@@ -550,7 +551,7 @@ fn clamp_screen_to(payload: &mut serde_json::Map<String, Value>, real_w: i64, re
     if let Some(win) = win_slot.as_object_mut() {
         win.insert("outer_width".into(), Value::from(avail_w));
         win.insert("inner_width".into(), Value::from(avail_w));
-        let outer_h = (avail_h - 1).max(1);
+        let outer_h = crate::fingerprints::desktop_derived_outer_height(avail_h);
         win.insert("outer_height".into(), Value::from(outer_h));
         win.insert("inner_height".into(), Value::from((outer_h - 87).max(1)));
     }
@@ -607,7 +608,7 @@ async fn profile_unlock(id: String, password: String) -> Result<Value, String> {
     serde_json::to_value(stored).map_err(|e| e.to_string())
 }
 
-/// Enrich a new profile in place: platform_version, hardware, audio/uvpa/rtt, screen clamp.
+/// Enrich a new profile in place: platform_version, hardware, audio/uvpa/rtt, screen clamp, sanitize.
 pub fn enrich_new_config(
     window: Option<&tauri::WebviewWindow>,
     obj: &mut serde_json::Map<String, Value>,
@@ -618,6 +619,7 @@ pub fn enrich_new_config(
     if let Some(w) = window {
         clamp_screen_to_real_display(w, obj);
     }
+    crate::fingerprints::sanitize_fingerprint_config(obj);
 }
 
 /// A profile payload as a save takes it, enriched when new, with the rev an
@@ -2095,12 +2097,39 @@ async fn launch(profile_id: String, password: Option<String>, proxy_tls: Option<
 static BUS: tokio::sync::OnceCell<std::sync::Arc<sync_bus::Bus>> =
     tokio::sync::OnceCell::const_new();
 
+/// Under `#[cfg(test)]`, `BUS` is initialized once and shared across independent
+/// `#[tokio::test]` runtimes. Spawning `Bus::start` on the caller's ephemeral test
+/// runtime kills the accept loop when that test finishes, leaving `BUS` pointing
+/// at a closed socket for later tests. Keep a dedicated persistent runtime alive
+/// for the test process so `BUS` stays reachable across tests.
+#[cfg(test)]
+fn test_bus_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("test bus tokio runtime")
+    })
+}
+
 pub(crate) async fn bus() -> Result<std::sync::Arc<sync_bus::Bus>, String> {
     BUS.get_or_try_init(|| async {
         // Fresh per run: tells a browser this launcher started it rather than
         // anything else on the machine.
         let token = uuid::Uuid::new_v4().simple().to_string();
-        sync_bus::Bus::start(token).await.map_err(|e| e.to_string())
+        #[cfg(test)]
+        {
+            test_bus_runtime()
+                .spawn(sync_bus::Bus::start(token))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(test))]
+        {
+            sync_bus::Bus::start(token).await.map_err(|e| e.to_string())
+        }
     })
     .await
     .cloned()
@@ -3662,14 +3691,52 @@ mod phone_tests {
         }).as_object().cloned().unwrap();
         clamp_screen_to(&mut p, 1440, 900, 2.0);
         assert_eq!((p["screen"]["width"].as_i64(), p["screen"]["avail_height"].as_i64()), (Some(1440), Some(852)));
-        assert_eq!(p["window"]["outer_height"].as_i64(), Some(851));
+        assert_eq!(p["window"]["outer_height"].as_i64(), Some(848));
         let before = p.clone();
         clamp_screen_to(&mut p, 2560, 1440, 2.0);
         assert_eq!(p, before, "a display that holds the claim at the same scale leaves it");
         clamp_screen_to(&mut p, 2560, 1440, 1.0);
         assert_eq!((p["screen"]["width"].as_i64(), p["screen"]["avail_height"].as_i64()), (Some(1440), Some(852)));
-        assert_eq!(p["window"]["outer_height"].as_i64(), Some(851));
+        assert_eq!(p["window"]["outer_height"].as_i64(), Some(848));
         assert_eq!(p["screen"]["device_pixel_ratio"].as_f64(), Some(1.0), "DPR follows the host scale");
+    }
+
+    #[test]
+    fn clamp_screen_to_uses_dpr_safe_margin_for_816_and_759() {
+        // Win11 template (48px taskbar inset) clamped to 1536x864 @ 1.25x -> avail_h = 816, outer_h = 812.
+        let mut win11 = json!({
+            "navigator": { "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "platform": "Windows" },
+            "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032, "device_pixel_ratio": 1 }
+        }).as_object().cloned().unwrap();
+        clamp_screen_to(&mut win11, 1536, 864, 1.25);
+        assert_eq!(win11["screen"]["avail_height"].as_i64(), Some(816));
+        assert_eq!(win11["window"]["outer_height"].as_i64(), Some(812));
+        assert_eq!(win11["window"]["inner_height"].as_i64(), Some(725));
+
+        // mac-m3-air15 (1710x1112, avail_height 1007 -> 105px inset) clamped to 1536x864 @ 1.25x -> avail_h = 759, outer_h = 755.
+        let mut mac = json!({
+            "navigator": { "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", "platform": "MacIntel" },
+            "screen": { "width": 1710, "height": 1112, "avail_width": 1710, "avail_height": 1007, "device_pixel_ratio": 2 }
+        }).as_object().cloned().unwrap();
+        clamp_screen_to(&mut mac, 1536, 864, 1.25);
+        assert_eq!(mac["screen"]["avail_height"].as_i64(), Some(759));
+        assert_eq!(mac["window"]["outer_height"].as_i64(), Some(755));
+        assert_eq!(mac["window"]["inner_height"].as_i64(), Some(668));
+    }
+
+    #[test]
+    fn enrich_new_config_sanitizes_before_saving() {
+        let mut cfg = json!({
+            "navigator": { "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "platform": "Windows" },
+            "screen": { "width": 1536, "height": 864, "avail_width": 1536, "avail_height": 816, "device_pixel_ratio": 1.2500000476837158 },
+            "window": { "outer_width": 1536, "outer_height": 815, "inner_width": 1536, "inner_height": 728 },
+            "connection": { "effective_type": "4g", "rtt_msec": 50, "save_data": false }
+        }).as_object().cloned().unwrap();
+        super::enrich_new_config(None, &mut cfg);
+        assert_eq!(cfg["screen"]["device_pixel_ratio"], json!(1.25));
+        assert_eq!(cfg["window"]["outer_height"].as_i64(), Some(812));
+        assert_eq!(cfg["window"]["inner_height"].as_i64(), Some(725));
+        assert!(cfg["connection"].get("save_data").is_none());
     }
 
     /// #131: the pick failed on a phone and the form kept the previous OS's version.
@@ -3942,5 +4009,27 @@ mod command_future_tests {
         for (name, size) in &sizes {
             assert!(*size < 64 * 1024, "{name} future is {size} bytes");
         }
+    }
+
+    #[test]
+    fn bus_survives_ephemeral_tokio_runtimes() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let port = rt1.block_on(async { crate::bus().await.unwrap().port });
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt2.block_on(async {
+            let b = crate::bus().await.unwrap();
+            assert_eq!(b.port, port);
+            tokio::net::TcpStream::connect(("127.0.0.1", b.port))
+                .await
+                .expect("bus socket must stay connectable after initializing runtime drops");
+        });
     }
 }

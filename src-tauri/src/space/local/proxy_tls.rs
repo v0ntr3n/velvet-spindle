@@ -109,9 +109,15 @@ fn raise_sticky(seen: &Sticky) {
     }
     let write = || -> Result<()> {
         let path = crate::store::proxy_tls_sticky_path()?;
-        let tmp = path.with_extension("json.tmp");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string_pretty(kept)?)?;
-        std::fs::rename(&tmp, &path)?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     };
     if let Err(e) = write() {
@@ -251,7 +257,11 @@ pub(crate) fn verify_shardx(
 
 /// `ShardX Proxy Intermediate G<N>` → N.
 fn generation_of(cn: &str) -> Option<u32> {
-    cn.rsplit_once(" G")?.1.parse().ok()
+    let digits = cn.rsplit_once(" G")?.1;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// (tag, content, rest) of the DER element at the front of `buf`.
@@ -504,6 +514,7 @@ pub fn mode() -> Mode {
 
 /// Traffic.setProxy's URL under the setting: an `http://` proxy that passes the TLS check goes as `https://`.
 /// No one is asked here, so "ask" means TLS.
+#[cfg_attr(not(feature = "automation"), allow(dead_code))]
 pub async fn swap_url(raw: &str) -> String {
     let t = raw.trim();
     let Some(rest) = t.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).map(|_| &t[7..]) else {
@@ -828,5 +839,69 @@ mod tests {
         eprintln!("https: tcp {:?} udp {:?} tls {:?} ip {} geo {:?}", https.tcp_ms, https.udp_ms, https.tls_ms, https.ip, https.geo_error);
         assert!(https.tls_ms.is_some() && https.udp_ms.is_some());
         assert_eq!(https.ip, http.ip, "the geo request went through the TLS proxy too");
+    }
+
+    #[test]
+    fn round19_expired_leaf_ip_san_mismatch_and_concurrent_sticky_store() {
+        let (primary, backup) = (root("Primary Root"), root("Backup Root"));
+        let roots = Roots { primary: Some(primary.root_der.clone()), backup: Some(backup.root_der.clone()) };
+        let ip: IpAddr = "198.51.100.2".parse().unwrap();
+        let other_ip: IpAddr = "198.51.100.99".parse().unwrap();
+        let now = UnixTime::now();
+
+        // 1. Expired leaf on backup root must NOT raise sticky.primary_distrusted or min_generation.
+        let (expired_backup, _) = chain_for(&backup, 9, ip, false);
+        let mut sticky_state = Sticky { primary_distrusted: false, min_generation: 2 };
+        let err = verify_shardx(&roots, &expired_backup, &ServerName::IpAddress(ip.into()), now, &mut sticky_state).unwrap_err();
+        assert!(matches!(err, VerifyError::Chain(ref m) if m.contains("Expired")), "{err:?}");
+        assert!(!sticky_state.primary_distrusted);
+        assert_eq!(sticky_state.min_generation, 2);
+
+        // 2. Expired primary leaf when primary is already distrusted still fails cleanly.
+        let (expired_primary, _) = chain_for(&primary, 5, ip, false);
+        let mut distrusted = Sticky { primary_distrusted: true, min_generation: 3 };
+        let err2 = verify_shardx(&roots, &expired_primary, &ServerName::IpAddress(ip.into()), now, &mut distrusted).unwrap_err();
+        assert!(matches!(err2, VerifyError::Chain(ref m) if m.contains("Expired")), "{err2:?}");
+
+        // 3. IP SAN mismatch on backup root (valid cert for ip, queried with other_ip) must fail and leave sticky unchanged.
+        let valid_backup = chain(&backup, 4, ip);
+        let err3 = verify_shardx(&roots, &valid_backup, &ServerName::IpAddress(other_ip.into()), now, &mut sticky_state).unwrap_err();
+        assert!(matches!(err3, VerifyError::Chain(ref m) if m.contains("CertNotValidForName")), "{err3:?}");
+        assert!(!sticky_state.primary_distrusted);
+        assert_eq!(sticky_state.min_generation, 2);
+
+        // 4. generation_of rejects signed "+5" and empty suffix.
+        assert_eq!(generation_of("ShardX Proxy Intermediate G+5"), None);
+        assert_eq!(generation_of("ShardX Proxy Intermediate G"), None);
+
+        // 5. Concurrent sticky read/write across threads stays monotonic and writes valid JSON without temp leftovers.
+        let _root = crate::store::test_root("proxy_tls_concurrent_sticky");
+        let cfg_dir = crate::store::test_config();
+        *STICKY.lock().unwrap() = None;
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let cfg_dir = cfg_dir.clone();
+                s.spawn(move || {
+                    crate::store::set_test_config(cfg_dir);
+                    for step in 1..=10u32 {
+                        let seen = Sticky {
+                            primary_distrusted: t % 2 == 1 && step >= 5,
+                            min_generation: t * 2 + step,
+                        };
+                        raise_sticky(&seen);
+                        let cur = sticky();
+                        assert!(cur.min_generation >= seen.min_generation);
+                    }
+                    crate::store::set_test_config(None);
+                });
+            }
+        });
+        let final_state = sticky();
+        assert!(final_state.primary_distrusted);
+        assert_eq!(final_state.min_generation, 24);
+        let disk_path = crate::store::proxy_tls_sticky_path().unwrap();
+        let on_disk: Sticky = serde_json::from_str(&std::fs::read_to_string(&disk_path).unwrap()).unwrap();
+        assert_eq!(on_disk, final_state);
+        *STICKY.lock().unwrap() = None;
     }
 }

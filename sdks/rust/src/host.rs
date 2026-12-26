@@ -7,6 +7,19 @@ use std::process::Command;
 /// Primary monitor size in CSS pixels.
 pub type Size = (u32, u32);
 
+/// Canonical host OS name (`"Windows" | "macOS" | "Linux" | ""`).
+pub fn host_os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
+    } else {
+        ""
+    }
+}
+
 /// Logical CPU count (SMT threads). Falls back to 8.
 pub fn host_logical_cores() -> usize {
     std::thread::available_parallelism()
@@ -107,15 +120,7 @@ pub fn host_screen_size() -> Option<Size> {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = cmd_out(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "Add-Type -AssemblyName System.Windows.Forms; $s=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \"$($s.Width)x$($s.Height)\"",
-            ],
-        )?;
-        return parse_wxh(out.trim());
+        return win_dpi::screen_size_css();
     }
     #[cfg(target_os = "linux")]
     {
@@ -188,21 +193,10 @@ pub fn host_screen_scale() -> Option<f64> {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(out) = cmd_out(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "Add-Type -AssemblyName System.Drawing; [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero).DpiX / 96.0",
-            ],
-        ) {
-            if let Ok(v) = out.trim().parse::<f64>() {
-                if let Some(s) = round_scale(v) {
-                    return Some(s);
-                }
-            }
+        if let Some(s) = win_dpi::dpi_scale() {
+            return Some(s);
         }
-        return host_screen_size().map(|_| 1.0);
+        return win_dpi::screen_size_css().map(|_| 1.0);
     }
     #[cfg(target_os = "linux")]
     {
@@ -231,5 +225,117 @@ pub fn host_screen_scale() -> Option<f64> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_dpi {
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDPIAware() -> i32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetDC(h_wnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(h_wnd: *mut c_void, h_dc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
+    }
+
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    const PROCESS_PER_MONITOR_DPI_AWARE: i32 = 2;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const LOGPIXELSX: i32 = 88;
+
+    fn enable_dpi_awareness() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            // SAFETY: NUL-terminated ASCII module/symbol names; function pointer signatures
+            // match Win32 `SetProcessDpiAwarenessContext`, `SetProcessDpiAwareness`, and
+            // `SetProcessDPIAware`.
+            unsafe {
+                let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+                if !user32.is_null() {
+                    let p = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                    if !p.is_null() {
+                        let f = std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> i32>(p);
+                        if f(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut c_void) != 0 {
+                            return;
+                        }
+                    }
+                }
+                let shcore = LoadLibraryA(b"shcore.dll\0".as_ptr());
+                if !shcore.is_null() {
+                    let p = GetProcAddress(shcore, b"SetProcessDpiAwareness\0".as_ptr());
+                    let ok = if !p.is_null() {
+                        let f = std::mem::transmute::<*const c_void, extern "system" fn(i32) -> i32>(p);
+                        f(PROCESS_PER_MONITOR_DPI_AWARE) == 0
+                    } else {
+                        false
+                    };
+                    let _ = FreeLibrary(shcore);
+                    if ok {
+                        return;
+                    }
+                }
+                let _ = SetProcessDPIAware();
+            }
+        });
+    }
+
+    pub fn dpi_scale() -> Option<f64> {
+        enable_dpi_awareness();
+        // SAFETY: Win32 `GetDpiForSystem` / `GetDC` / `GetDeviceCaps` / `ReleaseDC` called with
+        // valid handles and matched signatures.
+        unsafe {
+            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if !user32.is_null() {
+                let p = GetProcAddress(user32, b"GetDpiForSystem\0".as_ptr());
+                if !p.is_null() {
+                    let f = std::mem::transmute::<*const c_void, extern "system" fn() -> u32>(p);
+                    let dpi = f();
+                    if dpi > 0 {
+                        if let Some(s) = super::round_scale(dpi as f64 / 96.0) {
+                            return Some(s);
+                        }
+                    }
+                }
+            }
+            let hdc = GetDC(std::ptr::null_mut());
+            if !hdc.is_null() {
+                let dpi = GetDeviceCaps(hdc, LOGPIXELSX);
+                let _ = ReleaseDC(std::ptr::null_mut(), hdc);
+                if dpi > 0 {
+                    return super::round_scale(dpi as f64 / 96.0);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn screen_size_css() -> Option<super::Size> {
+        enable_dpi_awareness();
+        // SAFETY: `GetSystemMetrics` accepts integer metric constants with no pointer preconditions.
+        let (phys_w, phys_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        if phys_w <= 0 || phys_h <= 0 {
+            return None;
+        }
+        let scale = dpi_scale().unwrap_or(1.0);
+        let css_w = ((phys_w as f64 / scale).round() as i64).max(1) as u32;
+        let css_h = ((phys_h as f64 / scale).round() as i64).max(1) as u32;
+        Some((css_w, css_h))
     }
 }

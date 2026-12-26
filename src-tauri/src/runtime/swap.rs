@@ -149,15 +149,41 @@ pub fn journal(layout: &Layout) -> Option<Journal> {
     serde_json::from_str(&fs::read_to_string(layout.journal()).ok()?).ok()
 }
 
+fn journal_tmp(layout: &Layout) -> PathBuf {
+    layout.base.join(format!(".{}.swap.tmp", layout.root))
+}
+
 /// Whole or not at all, and on disk before the rename it announces.
 fn write_journal(layout: &Layout, j: &Journal) -> io::Result<()> {
     use io::Write;
-    let tmp = layout.base.join(format!(".{}.swap.tmp", layout.root));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(serde_json::to_string(j).unwrap_or_default().as_bytes())?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, layout.journal())
+    let tmp = journal_tmp(layout);
+    let res = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(serde_json::to_string(j).unwrap_or_default().as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, layout.journal())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let res = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// The record of a tree a swap put live and nobody saved yet. A journal not
@@ -421,7 +447,7 @@ pub fn keep_download(layout: &Layout, etag: &str) -> io::Result<Downloaded> {
     let _ = fs::remove_file(layout.archive_note());
     fs::rename(layout.part(), layout.archive())?;
     let note = Downloaded { etag: etag.to_string(), size: fs::metadata(layout.archive())?.len() };
-    fs::write(layout.archive_note(), serde_json::to_string(&note).unwrap_or_default())?;
+    write_atomic(&layout.archive_note(), serde_json::to_string(&note).unwrap_or_default().as_bytes())?;
     Ok(note)
 }
 
@@ -430,6 +456,7 @@ pub fn drop_download(layout: &Layout) {
     // The note first: an archive without one is never taken for complete.
     let _ = fs::remove_file(layout.archive_note());
     let _ = fs::remove_file(layout.archive());
+    let _ = fs::remove_file(journal_tmp(layout));
     let _ = fs::remove_file(layout.part());
 }
 
@@ -523,7 +550,7 @@ pub fn stage(layout: &Layout, dl: &Downloaded, ops: &Ops) -> Result<Staged, Fail
         ));
     }
     let staged = Staged { etag: dl.etag.clone(), files: count_files(&tree), version };
-    if let Err(e) = fs::write(layout.staged_note(), serde_json::to_string(&staged).unwrap_or_default()) {
+    if let Err(e) = write_atomic(&layout.staged_note(), serde_json::to_string(&staged).unwrap_or_default().as_bytes()) {
         return failed(Stage::Extract, format!("Could not finish unpacking the engine update: {e}"));
     }
     drop_download(layout);
@@ -669,6 +696,7 @@ pub fn sweep(layout: &Layout, ops: &Ops) {
     if layout.staging().exists() && staged(layout).is_none() {
         ops.clear(layout, &layout.staging());
     }
+    let _ = fs::remove_file(journal_tmp(layout));
     let _ = fs::remove_file(layout.part());
     let _ = fs::remove_file(layout.legacy_tmp());
     if downloaded(layout).is_none() {

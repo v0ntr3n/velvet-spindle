@@ -70,6 +70,9 @@ pub fn new_admin_secret() -> String {
 }
 
 pub fn mint_admin(secret: &str, ttl_secs: u64) -> Result<String> {
+    if secret.is_empty() {
+        bail!("admin secret must not be empty");
+    }
     let now = unix_now();
     let claims = AdminClaims {
         sub: "admin".into(),
@@ -86,14 +89,21 @@ pub fn mint_admin(secret: &str, ttl_secs: u64) -> Result<String> {
 
 /// The admin token this server would have signed for this signed part, while still good.
 pub fn admin_token_of(secret: &str, signed: &str) -> Option<String> {
+    if secret.is_empty() {
+        return None;
+    }
     let sig = jsonwebtoken::crypto::sign(signed.as_bytes(), &EncodingKey::from_secret(secret.as_bytes()), Algorithm::HS256).ok()?;
     let token = format!("{signed}.{sig}");
     is_admin(secret, &token).then_some(token)
 }
 
 pub fn is_admin(secret: &str, token: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
     let mut v = Validation::new(Algorithm::HS256);
     v.set_required_spec_claims(&["exp"]);
+    v.leeway = 60;
     jsonwebtoken::decode::<AdminClaims>(token, &DecodingKey::from_secret(secret.as_bytes()), &v)
         .map(|d| d.claims.sub == "admin")
         .unwrap_or(false)
@@ -351,5 +361,65 @@ mod tests {
         let token = key.sign(&permission_for("m1", "t", 1, vec![], 600)).unwrap();
         assert!(verify_permission("not base64 at all!!", &token).is_err());
         assert!(verify_permission(&URL_SAFE_NO_PAD.encode([0u8; 8]), &token).is_err());
+    }
+
+    #[test]
+    fn empty_secret_fails_closed_and_clock_skew_leeway_is_bounded() {
+        assert!(mint_admin("", 3600).is_err());
+        assert!(!is_admin("", "a.b.c"));
+        assert!(admin_token_of("", "a.b").is_none());
+
+        let secret = new_admin_secret();
+        let now = unix_now();
+        // Within 60s clock-skew leeway -> accepted
+        let skewed_claims = AdminClaims { sub: "admin".into(), iat: now - 100, exp: now - 30 };
+        let skewed = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &skewed_claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        assert!(is_admin(&secret, &skewed), "within 60s clock-skew leeway");
+
+        // Past 60s clock-skew leeway -> rejected
+        let stale_claims = AdminClaims { sub: "admin".into(), iat: now - 200, exp: now - 65 };
+        let stale = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &stale_claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        assert!(!is_admin(&secret, &stale), "past 60s leeway must expire");
+
+        // Wrong subject -> rejected
+        let wrong_sub = AdminClaims { sub: "member".into(), iat: now, exp: now + 300 };
+        let bad_sub = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &wrong_sub,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        assert!(!is_admin(&secret, &bad_sub));
+
+        // Permission clock-skew leeway + algorithm confusion
+        let key = PermissionKey::generate();
+        let mut perm_skew = permission_for("m1", "t", 1, some_grants(), 0);
+        perm_skew.exp = now.saturating_sub(30);
+        let tok_skew = key.sign(&perm_skew).unwrap();
+        assert!(verify_permission(&key.public_b64(), &tok_skew).is_ok());
+
+        let mut perm_expired = permission_for("m1", "t", 1, some_grants(), 0);
+        perm_expired.exp = now.saturating_sub(65);
+        let tok_expired = key.sign(&perm_expired).unwrap();
+        assert!(verify_permission(&key.public_b64(), &tok_expired).is_err());
+
+        // HS256 token signed with raw public key bytes must be rejected by EdDSA verifier
+        let confused = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &permission_for("m1", "t", 1, some_grants(), 600),
+            &EncodingKey::from_secret(&key.public_raw()),
+        )
+        .unwrap();
+        assert!(verify_permission(&key.public_b64(), &confused).is_err());
     }
 }

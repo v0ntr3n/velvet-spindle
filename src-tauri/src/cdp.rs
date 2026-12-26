@@ -336,6 +336,11 @@ struct Session {
     page_session: Mutex<Option<String>>,
     /// The tab that session drives.
     page_target: Mutex<Option<String>>,
+    /// Current tracked pointer coordinates `(x, y)` for this tab's page session.
+    pointer_pos: Mutex<Option<(f64, f64)>>,
+    /// Serializes pointer initialization and movement so concurrent steps cannot
+    /// race `Motion.createPointer`.
+    pointer_lock: tokio::sync::Mutex<()>,
     /// Top-frame load/lifecycle readiness for the active page session.
     page_load: Mutex<PageLoadState>,
     tabs: Mutex<Tabs>,
@@ -454,6 +459,7 @@ impl Session {
             }
             return Err(err);
         }
+        *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let _ = self
             .call("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), Some(&sid))
             .await;
@@ -492,6 +498,23 @@ impl Session {
         }
         self.tabs_changed("Shardx.tabActivated", json!({ "targetId": target }));
         Ok(())
+    }
+
+    fn handle_target_crashed(&self, target_id: Option<&str>, session_id: Option<&str>) -> bool {
+        let cur_target = self.target();
+        let cur_session = self.page();
+        let matches_target = target_id.is_some() && cur_target.as_deref() == target_id;
+        let matches_session = session_id.is_some() && cur_session.as_deref() == session_id;
+        let unscoped = target_id.is_none() && session_id.is_none();
+        if matches_target || matches_session || unscoped {
+            if let Ok(mut pl) = self.page_load.lock() {
+                *pl = PageLoadState::default();
+            }
+            *self.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            true
+        } else {
+            false
+        }
     }
 
     async fn with_dom<T, F, Fut>(self: &Arc<Self>, f: F) -> Result<T>
@@ -575,6 +598,8 @@ where
         next_id: AtomicU64::new(1),
         page_session: Mutex::new(None),
         page_target: Mutex::new(None),
+        pointer_pos: Mutex::new(None),
+        pointer_lock: tokio::sync::Mutex::new(()),
         page_load: Mutex::new(PageLoadState::default()),
         tabs: Mutex::new(Tabs::default()),
         screencast: Mutex::new(None),
@@ -704,6 +729,7 @@ where
                             let hit = gone.is_none() || g.as_deref() == gone;
                             if hit {
                                 *g = None;
+                                *session.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             }
                             hit
                         };
@@ -731,6 +757,12 @@ where
                             }
                         }
                         on_event(method.to_string(), v.get("params").cloned().unwrap_or(Value::Null));
+                    }
+                    Some("Target.targetCrashed") => {
+                        let params = v.get("params").cloned().unwrap_or(Value::Null);
+                        let target_id = params.get("targetId").and_then(|s| s.as_str());
+                        session.handle_target_crashed(target_id, from);
+                        on_event(method.to_string(), params);
                     }
                     _ => {
                         on_event(
@@ -790,11 +822,154 @@ pub fn detach(profile_id: &str) {
 /// Sends a page-scoped command. Every automation action goes through here.
 pub async fn page_call(profile_id: &str, method: &str, params: Value) -> Result<Value> {
     let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    if method == "Motion.destroyPointer" {
+        let _ptr = s.pointer_lock.lock().await;
+        *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let page = match s.page() {
+            Some(p) => p,
+            None => s.recover().await?,
+        };
+        return s.call(method, params, Some(&page)).await;
+    }
     let page = match s.page() {
         Some(p) => p,
         None => s.recover().await?,
     };
     s.call(method, params, Some(&page)).await
+}
+
+fn pick_off_target(x: f64, y: f64, vw: f64, vh: f64) -> (f64, f64) {
+    let vw = if vw.is_finite() && vw > 0.0 { vw } else { 1280.0 };
+    let vh = if vh.is_finite() && vh > 0.0 { vh } else { 800.0 };
+    let max_x = (vw - 1.0).max(1.0);
+    let max_y = (vh - 1.0).max(1.0);
+    let clamp_pt = |px: f64, py: f64| -> (f64, f64) { (px.clamp(1.0, max_x), py.clamp(1.0, max_y)) };
+    let dist_ok = |ox: f64, oy: f64| -> bool {
+        x.is_finite() && y.is_finite() && (x - ox).hypot(y - oy) >= 40.0
+    };
+
+    let (ox1, oy1) = clamp_pt(vw * 0.12, vh * 0.12);
+    if dist_ok(ox1, oy1) {
+        return (ox1, oy1);
+    }
+    let (ox2, oy2) = clamp_pt(vw * 0.85, vh * 0.85);
+    if dist_ok(ox2, oy2) {
+        return (ox2, oy2);
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return (ox1, oy1);
+    }
+    let corners = [(1.0, 1.0), (max_x, 1.0), (1.0, max_y), (max_x, max_y)];
+    corners
+        .into_iter()
+        .max_by(|&(ax, ay), &(bx, by)| {
+            let da = (x - ax).hypot(y - ay);
+            let db = (x - bx).hypot(y - by);
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or((ox1, oy1))
+}
+
+async fn viewport_dimensions(s: &Session, page: &str) -> (f64, f64) {
+    if let Ok(m) = s.call("Page.getLayoutMetrics", json!({}), Some(page)).await {
+        let v = m
+            .get("cssVisualViewport")
+            .or_else(|| m.get("visualViewport"))
+            .or_else(|| m.get("cssLayoutViewport"))
+            .or_else(|| m.get("layoutViewport"));
+        if let Some(v) = v {
+            let w = v.get("clientWidth").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let h = v.get("clientHeight").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            if w > 0.0 && h > 0.0 {
+                return (w, h);
+            }
+        }
+    }
+    (1280.0, 800.0)
+}
+
+async fn ensure_pointer_locked(
+    s: &Session,
+    page: &str,
+    target_x: f64,
+    target_y: f64,
+) -> Result<(f64, f64)> {
+    if let Some(pos) = *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) {
+        return Ok(pos);
+    }
+    let (vw, vh) = viewport_dimensions(s, page).await;
+    let (ox, oy) = pick_off_target(target_x, target_y, vw, vh);
+    s.call("Motion.createPointer", json!({ "x": ox, "y": oy }), Some(page))
+        .await?;
+    *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((ox, oy));
+    Ok((ox, oy))
+}
+
+/// Returns the currently tracked pointer position for `profile_id`, if initialized.
+pub fn pointer_pos(profile_id: &str) -> Option<(f64, f64)> {
+    let s = get(profile_id)?;
+    let pos = *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner());
+    pos
+}
+
+/// Ensures the per-session `Motion` pointer exists (initialized off-target from `(x, y)`).
+pub async fn ensure_pointer(profile_id: &str, x: f64, y: f64) -> Result<(f64, f64)> {
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    let _ptr = s.pointer_lock.lock().await;
+    let page = match s.page() {
+        Some(p) => p,
+        None => s.recover().await?,
+    };
+    ensure_pointer_locked(&s, &page, x, y).await
+}
+
+/// Moves the per-session pointer smoothly to `(x, y)`, creating it once off-target
+/// on the first pointer action for this tab session.
+pub async fn glide_to(
+    profile_id: &str,
+    x: f64,
+    y: f64,
+    target_width: Option<f64>,
+) -> Result<()> {
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    let _ptr = s.pointer_lock.lock().await;
+    let page = match s.page() {
+        Some(p) => p,
+        None => s.recover().await?,
+    };
+    ensure_pointer_locked(&s, &page, x, y).await?;
+    let mut params = json!({ "x": x, "y": y });
+    if let Some(w) = target_width {
+        params["targetWidth"] = json!(w);
+    }
+    s.call("Motion.glideTo", params, Some(&page)).await?;
+    *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+    Ok(())
+}
+
+/// Drags the per-session pointer to `(x, y)` using `button`, creating it once off-target
+/// if uninitialized.
+pub async fn drag_to(
+    profile_id: &str,
+    x: f64,
+    y: f64,
+    button: &str,
+    target_width: Option<f64>,
+) -> Result<()> {
+    let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
+    let _ptr = s.pointer_lock.lock().await;
+    let page = match s.page() {
+        Some(p) => p,
+        None => s.recover().await?,
+    };
+    ensure_pointer_locked(&s, &page, x, y).await?;
+    let mut params = json!({ "x": x, "y": y, "button": button });
+    if let Some(w) = target_width {
+        params["targetWidth"] = json!(w);
+    }
+    s.call("Motion.dragTo", params, Some(&page)).await?;
+    *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = Some((x, y));
+    Ok(())
 }
 
 /// The open tabs, in the order they opened.
@@ -871,6 +1046,7 @@ pub async fn close_tab(profile_id: &str, target_id: &str) -> Result<Option<Strin
         if let Ok(mut g) = s.page_session.lock() {
             *g = None;
         }
+        *s.pointer_pos.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     s.call("Target.closeTarget", json!({ "targetId": target_id }), None).await?;
     if let Ok(mut t) = s.tabs.lock() {
@@ -1122,12 +1298,23 @@ pub struct DomScope {
     page_sid: String,
 }
 
+/// Rejects empty, whitespace-only, or hop-empty (`>>>`) selectors before touching
+/// CDP `DOM.enable`.
+pub(crate) fn validate_selector(selector: &str) -> Result<&str> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() || trimmed.split(">>>").all(|h| h.trim().is_empty()) {
+        return Err(anyhow!("selector must not be empty"));
+    }
+    Ok(trimmed)
+}
+
 impl DomScope {
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.session.call(method, params, Some(&self.page_sid)).await
     }
 
     pub async fn query_piercing(&self, selector: &str) -> Result<Vec<i64>> {
+        validate_selector(selector)?;
         let doc = self.call("DOM.getDocument", json!({ "depth": 0 })).await?;
         let root = doc
             .get("root")
@@ -1138,6 +1325,7 @@ impl DomScope {
     }
 
     pub async fn query_piercing_in(&self, root_id: i64, selector: &str) -> Result<Vec<i64>> {
+        validate_selector(selector)?;
         let mut scope = vec![root_id];
 
         let hops: Vec<&str> = selector.split(">>>").map(|h| h.trim()).collect();
@@ -1201,6 +1389,7 @@ where
 /// under the previous hop's node, which is the only way across — CSS itself
 /// cannot express it.
 pub async fn query_piercing(profile_id: &str, selector: &str) -> Result<Vec<i64>> {
+    validate_selector(selector)?;
     let sel = selector.to_string();
     with_dom(profile_id, move |dom| async move { dom.query_piercing(&sel).await }).await
 }
@@ -1213,6 +1402,9 @@ pub async fn query_piercing(profile_id: &str, selector: &str) -> Result<Vec<i64>
 /// Scoped inside [`with_dom`] so `InspectorDOMAgent` is disabled immediately
 /// after the lookup finishes (or errors).
 pub async fn pick_element(profile_id: &str, x: f64, y: f64) -> Result<Picked> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(anyhow!("pick coordinates must be finite"));
+    }
     with_dom(profile_id, move |dom| async move {
         pick_element_in(&dom, x, y).await
     })
@@ -1443,10 +1635,11 @@ impl EventWait {
                     }
                     continue;
                 }
-                // Lagged, or the socket closed: the event we want may have
-                // been among what was dropped, so stop rather than hang.
-                Ok(Err(_)) => return false,
-                Err(_) => return false,
+                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    eprintln!("[cdp] EventWait::until lagged by {skipped} events");
+                    continue;
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return false,
             }
         }
     }
@@ -1455,6 +1648,7 @@ impl EventWait {
     /// `Page.loadEventFired`, top-frame `Page.frameStoppedLoading`, or
     /// top-frame `Page.lifecycleEvent` (`load` / `networkAlmostIdle` / `networkIdle`).
     pub async fn until_load(mut self, timeout: std::time::Duration) -> bool {
+        let entry_seq = self.session.page_load.lock().map(|pl| pl.seq).unwrap_or(0);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1471,7 +1665,16 @@ impl EventWait {
                         return true;
                     }
                 }
-                Ok(Err(_)) | Err(_) => return false,
+                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    eprintln!("[cdp] EventWait::until_load lagged by {skipped} events");
+                    if let Ok(pl) = self.session.page_load.lock() {
+                        if pl.seq != entry_seq && pl.load_fired && !pl.loading {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return false,
             }
         }
     }
@@ -1479,6 +1682,7 @@ impl EventWait {
     /// Waits up to `timeout` for the next top-frame `Page` lifecycle/load/nav event.
     /// Keeps the subscription open so callers can wait across multiple transitions.
     pub async fn next_page_event(&mut self, timeout: std::time::Duration) -> Option<&'static str> {
+        let entry_seq = self.session.page_load.lock().map(|pl| pl.seq).unwrap_or(0);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1523,7 +1727,24 @@ impl EventWait {
                         _ => {}
                     }
                 }
-                Ok(Err(_)) | Err(_) => return None,
+                Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    eprintln!("[cdp] EventWait::next_page_event lagged by {skipped} events");
+                    if let Ok(pl) = self.session.page_load.lock() {
+                        if pl.seq != entry_seq {
+                            if pl.load_fired && !pl.loading {
+                                return Some("load");
+                            }
+                            if pl.dom_content_loaded {
+                                return Some("domcontentloaded");
+                            }
+                            if pl.loading {
+                                return Some("loading");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return None,
             }
         }
     }
@@ -1665,6 +1886,8 @@ pub(crate) mod tests {
             next_id: AtomicU64::new(1),
             page_session: Mutex::new(Some("sid-1".into())),
             page_target: Mutex::new(Some("target-1".into())),
+            pointer_pos: Mutex::new(None),
+            pointer_lock: tokio::sync::Mutex::new(()),
             page_load: Mutex::new(PageLoadState::default()),
             tabs: Mutex::new(Tabs::default()),
             screencast: Mutex::new(None),
@@ -1861,5 +2084,244 @@ pub(crate) mod tests {
 
         st.apply_event("Page.loadEventFired", &json!({ "timestamp": 2.0 }));
         assert!(!st.loading && st.load_fired);
+    }
+
+    #[test]
+    fn pick_off_target_stays_within_viewport_and_keeps_minimum_distance() {
+        // Standard 1280x800 viewport, target near top-left (153.6, 96.0) -> switches to opposite quadrant.
+        let (ox, oy) = pick_off_target(150.0, 95.0, 1280.0, 800.0);
+        assert!(ox >= 1.0 && ox <= 1279.0 && oy >= 1.0 && oy <= 799.0);
+        assert!((150.0 - ox).hypot(95.0 - oy) >= 40.0);
+
+        // Standard viewport, target at center -> top-left quadrant (12% of viewport).
+        let (ox2, oy2) = pick_off_target(640.0, 400.0, 1280.0, 800.0);
+        assert!((640.0 - ox2).hypot(400.0 - oy2) >= 40.0);
+
+        // Tiny viewport where 40px cannot fit -> picks farthest clamped corner != target.
+        let (ox3, oy3) = pick_off_target(10.0, 10.0, 30.0, 30.0);
+        assert_eq!((ox3, oy3), (29.0, 29.0));
+        assert_ne!((ox3, oy3), (10.0, 10.0));
+    }
+
+    #[tokio::test]
+    async fn pointer_created_once_off_target_reused_across_moves_and_reset_on_bind_and_destroy() {
+        let log: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_r = log.clone();
+        let (session, _) = mock_session(move |method, params| {
+            log_r.lock().unwrap().push((method.to_string(), params.clone()));
+            match method {
+                "Page.getLayoutMetrics" => Ok(json!({
+                    "cssVisualViewport": { "clientWidth": 1280.0, "clientHeight": 800.0 }
+                })),
+                "Target.attachToTarget" => Ok(json!({ "sessionId": "sid-2" })),
+                "Page.getFrameTree" => Ok(json!({
+                    "frameTree": { "frame": { "id": "F2", "loaderId": "L2", "url": "https://b.example/" } }
+                })),
+                _ => Ok(json!({})),
+            }
+        });
+
+        let pid = format!("ptr-test-{}", uuid::Uuid::new_v4().simple());
+        sessions().lock().unwrap().insert(pid.clone(), session.clone());
+
+        assert_eq!(pointer_pos(&pid), None);
+
+        // First glide: creates pointer ONCE at off-target (ox, oy) >= 40px from (500, 300), then glides.
+        glide_to(&pid, 500.0, 300.0, Some(64.0))
+            .await
+            .expect("first glide");
+        assert_eq!(pointer_pos(&pid), Some((500.0, 300.0)));
+
+        // Second glide and drag: reuse existing pointer, zero new Motion.createPointer calls.
+        glide_to(&pid, 720.0, 420.0, None).await.expect("second glide");
+        assert_eq!(pointer_pos(&pid), Some((720.0, 420.0)));
+        drag_to(&pid, 820.0, 460.0, "left", Some(48.0))
+            .await
+            .expect("drag");
+        assert_eq!(pointer_pos(&pid), Some((820.0, 460.0)));
+
+        {
+            let recorded = log.lock().unwrap().clone();
+            let creates: Vec<&Value> = recorded
+                .iter()
+                .filter(|(m, _)| m == "Motion.createPointer")
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(creates.len(), 1, "expected exactly 1 createPointer: {recorded:?}");
+            let ox = creates[0]["x"].as_f64().unwrap();
+            let oy = creates[0]["y"].as_f64().unwrap();
+            assert!((500.0 - ox).hypot(300.0 - oy) >= 40.0);
+            assert!(ox >= 1.0 && ox <= 1279.0 && oy >= 1.0 && oy <= 799.0);
+            assert_eq!(recorded.iter().filter(|(m, _)| m == "Motion.glideTo").count(), 2);
+            assert_eq!(recorded.iter().filter(|(m, _)| m == "Motion.dragTo").count(), 1);
+        }
+
+        // Motion.destroyPointer resets pointer_pos so next ensure_pointer/glide_to creates a new pointer off-target.
+        page_call(&pid, "Motion.destroyPointer", json!({}))
+            .await
+            .expect("destroyPointer");
+        assert_eq!(pointer_pos(&pid), None);
+
+        let (ox_e, oy_e) = ensure_pointer(&pid, 150.0, 95.0)
+            .await
+            .expect("ensure_pointer");
+        assert!((150.0 - ox_e).hypot(95.0 - oy_e) >= 40.0);
+        assert_eq!(pointer_pos(&pid), Some((ox_e, oy_e)));
+        glide_to(&pid, 150.0, 95.0, None).await.expect("glide after destroy");
+        assert_eq!(pointer_pos(&pid), Some((150.0, 95.0)));
+
+        {
+            let recorded = log.lock().unwrap().clone();
+            let creates: Vec<&Value> = recorded
+                .iter()
+                .filter(|(m, _)| m == "Motion.createPointer")
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(creates.len(), 2, "expected new createPointer after destroyPointer");
+            let ox2 = creates[1]["x"].as_f64().unwrap();
+            let oy2 = creates[1]["y"].as_f64().unwrap();
+            assert!((150.0 - ox2).hypot(95.0 - oy2) >= 40.0);
+        }
+
+        // Session::bind (tab switch) resets pointer_pos so the next tab creates its own pointer.
+        session.bind("target-2").await.expect("bind resets pointer");
+        assert_eq!(pointer_pos(&pid), None);
+
+        glide_to(&pid, 300.0, 200.0, None).await.expect("glide on new tab");
+        assert_eq!(pointer_pos(&pid), Some((300.0, 200.0)));
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == "Motion.createPointer")
+                .count(),
+            3
+        );
+
+        sessions().lock().unwrap().remove(&pid);
+    }
+
+    #[tokio::test]
+    async fn empty_and_whitespace_selectors_rejected_before_dom_enable() {
+        let calls = install_mock_session("empty-sel-guard", |method, _| {
+            Err(format!("unexpected CDP call: {method}"))
+        });
+
+        for bad in ["", "   ", "\t\n", ">>>", "  >>>  "] {
+            assert!(
+                validate_selector(bad).is_err(),
+                "validate_selector should reject {bad:?}"
+            );
+            let err = query_piercing("empty-sel-guard", bad)
+                .await
+                .expect_err("query_piercing must reject empty selector");
+            assert!(err.to_string().contains("empty"), "{err}");
+        }
+
+        let err = pick_element("empty-sel-guard", f64::NAN, 10.0)
+            .await
+            .expect_err("pick_element must reject non-finite coords");
+        assert!(err.to_string().contains("finite"), "{err}");
+
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "no DOM.enable should be sent on invalid selectors/coords: {:?}",
+            *calls.lock().unwrap()
+        );
+        remove_mock_session("empty-sel-guard");
+    }
+
+    #[tokio::test]
+    async fn event_wait_recovers_from_broadcast_lag() {
+        let (session, _) = mock_session(|_, _| Ok(json!({})));
+        let pid = format!("lag-test-{}", uuid::Uuid::new_v4().simple());
+        sessions().lock().unwrap().insert(pid.clone(), session.clone());
+
+        // 1) EventWait::until skips over a Lagged gap and catches a subsequent target event.
+        let waiter = watch(&pid).unwrap();
+        for i in 0..100 {
+            let _ = session
+                .events
+                .send(json!({ "method": "Network.requestWillBeSent", "params": { "i": i } }).to_string());
+        }
+        let _ = session
+            .events
+            .send(json!({ "method": "Page.domContentEventFired", "params": {} }).to_string());
+        assert!(
+            waiter
+                .until("Page.domContentEventFired", std::time::Duration::from_millis(500))
+                .await
+        );
+
+        // 2) EventWait::until_load observes PageLoadState transition even if load event was dropped in the gap.
+        let waiter_load = watch(&pid).unwrap();
+        let load_task = tokio::spawn(async move {
+            waiter_load
+                .until_load(std::time::Duration::from_millis(500))
+                .await
+        });
+        tokio::task::yield_now().await;
+        if let Ok(mut pl) = session.page_load.lock() {
+            pl.apply_event("Page.loadEventFired", &json!({}));
+        }
+        for i in 0..100 {
+            let _ = session
+                .events
+                .send(json!({ "method": "Network.dataReceived", "params": { "i": i } }).to_string());
+        }
+        assert!(load_task.await.unwrap());
+
+        // 3) EventWait::next_page_event survives Lagged and reports state change.
+        let mut waiter_next = watch(&pid).unwrap();
+        let next_task = tokio::spawn(async move {
+            waiter_next
+                .next_page_event(std::time::Duration::from_millis(500))
+                .await
+        });
+        tokio::task::yield_now().await;
+        if let Ok(mut pl) = session.page_load.lock() {
+            pl.apply_event("Page.frameStartedLoading", &json!({ "frameId": "F1" }));
+            pl.apply_event("Page.loadEventFired", &json!({}));
+        }
+        for i in 0..100 {
+            let _ = session
+                .events
+                .send(json!({ "method": "Network.dataReceived", "params": { "i": i } }).to_string());
+        }
+        assert_eq!(next_task.await.unwrap(), Some("load"));
+
+        sessions().lock().unwrap().remove(&pid);
+    }
+
+    #[test]
+    fn target_crashed_resets_page_load_and_pointer_pos() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (session, _) = mock_session(|_, _| Ok(json!({})));
+            *session.pointer_pos.lock().unwrap() = Some((120.0, 240.0));
+            {
+                let mut pl = session.page_load.lock().unwrap();
+                pl.apply_event(
+                    "Page.frameNavigated",
+                    &json!({ "frame": { "id": "F1", "loaderId": "L1", "url": "https://example.com/" } }),
+                );
+                pl.apply_event("Page.loadEventFired", &json!({}));
+                assert!(pl.load_fired);
+                assert_eq!(pl.url, "https://example.com/");
+            }
+
+            // Crash on an unrelated target leaves current state untouched.
+            assert!(!session.handle_target_crashed(Some("other-target"), Some("other-sid")));
+            assert_eq!(*session.pointer_pos.lock().unwrap(), Some((120.0, 240.0)));
+            assert!(session.page_load.lock().unwrap().load_fired);
+
+            // Crash on the active target resets both page_load and pointer_pos.
+            assert!(session.handle_target_crashed(Some("target-1"), None));
+            assert_eq!(*session.pointer_pos.lock().unwrap(), None);
+            assert_eq!(*session.page_load.lock().unwrap(), PageLoadState::default());
+        });
     }
 }

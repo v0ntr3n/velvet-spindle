@@ -41,13 +41,17 @@ test("the local HTTP API is the Local API", async ({ page }) => {
 test("every command label uses the glossary's verbs, for one and for many", async ({ page }) => {
   await openApp(page);
   await appModule(page, "/src/shared/commands/index.ts", "__cmds");
-  const labels: string[] = await page.evaluate(() => {
+  const labels: { id: string; text: string }[] = await page.evaluate(() => {
     type C = { id: string; label: (n: number) => string };
     const { allCommands } = (window as unknown as { __cmds: { allCommands(): C[] } }).__cmds;
-    return allCommands().flatMap((c) => [c.label(1), c.label(2)]);
+    return allCommands().flatMap((c) => [{ id: c.id, text: c.label(1) }, { id: c.id, text: c.label(2) }]);
   });
   expect(labels.length).toBeGreaterThan(20);
-  for (const l of labels) expect(l, l).not.toMatch(/\b(?:[Bb]ind|[Dd]istribut|[Ll]aunch|[Tt]emplate)\b/);
+  // CONTEXT.md: "Template" names a Profile template only (`profile.saveAsTemplate`), never a fingerprint.
+  for (const l of labels) {
+    const re = l.id === "profile.saveAsTemplate" ? /\b(?:[Bb]ind|[Dd]istribut|[Ll]aunch)\b/ : /\b(?:[Bb]ind|[Dd]istribut|[Ll]aunch|[Tt]emplate)\b/;
+    expect(l.text, l.text).not.toMatch(re);
+  }
 });
 
 test("sentence case: views, the Trash and All profiles", async ({ page }) => {

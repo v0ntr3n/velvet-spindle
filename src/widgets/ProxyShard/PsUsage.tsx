@@ -276,7 +276,7 @@ export function PsUsage() {
                   {...c}
                   span={span}
                   // Two columns: an odd last card spans both, never beside an empty cell.
-                  className={lower.length % 2 === 1 && c === lower.at(-1) ? "@min-[400px]:col-span-2 @min-[640px]:col-span-1" : undefined}
+                  className={lower.length % 2 === 1 && c === lower[lower.length - 1] ? "@min-[400px]:col-span-2 @min-[640px]:col-span-1" : undefined}
                 />
               ))}
             </div>

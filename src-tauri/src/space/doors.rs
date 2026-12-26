@@ -864,3 +864,22 @@ fn every_window_write_with_an_epoch_takes_the_windows_ticket() {
         assert!(named.iter().any(|n| n == door), "{door} not found in {named:?}");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn clear_rejects_unenforced_unknown_and_non_write_doors() {
+    // Unenforced open door must never pass clear()
+    let err = clear(Door("GET /health"), "t1", &Ask::default()).unwrap_err();
+    assert!(matches!(err, CmdError::Refused { status: 500, .. }), "{err:?}");
+
+    // Unknown door name rejected cleanly
+    let err = clear(Door("GET /nonexistent"), "t1", &Ask::default()).unwrap_err();
+    assert!(matches!(err, CmdError::Refused { status: 500, .. }), "{err:?}");
+
+    // Ask::holds returns None for start/run-only conditions
+    let ask = Ask::default();
+    assert_eq!(ask.holds(When::NotOpen), None);
+    assert_eq!(ask.holds(When::ShowsCdp), None);
+    assert_eq!(ask.holds(When::EachStart), None);
+    assert_eq!(ask.holds(When::Always), Some(true));
+}

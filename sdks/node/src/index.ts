@@ -305,14 +305,17 @@ export {
   WINDOWS_11_FIRST_BUILD, WINDOWS11_WEBGPU_FEATURES,
 } from "./randomize.js";
 export {
-  hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize, hostScreenScale,
+  hostLogicalCores, hostOsName, hostRamGb, hostRamBucketGb, hostScreenSize, hostScreenScale,
 } from "./host.js";
 export type { Size } from "./host.js";
 export { applyScreenStrategy, applyScreenStrategyWithHost, defaultScreenModeFor, fillWindowFromScreen, fitWindowToScreen, realScreenWindowSize } from "./screen.js";
 export type { ScreenStrategy } from "./screen.js";
 export { geoCheckVia, providerChain } from "./geo.js";
 export type { GeoInfo, GeoProvider, GeoJsonFetcher } from "./geo.js";
-export { hasAutoFields, resolveAutoFields, alignSpeechDefaultVoice, hostLocaleFrom, ANDROID_TTS_VOICES } from "./autoResolve.js";
+export {
+  hasAutoFields, resolveAutoFields, alignSpeechDefaultVoice, hostLocaleFrom, profileOsName,
+  ANDROID_TTS_VOICES, CANONICAL_GOOGLE_REMOTE_VOICES,
+} from "./autoResolve.js";
 export type { GeoLookup } from "./autoResolve.js";
 export {
   sanitizeFingerprintConfig,
@@ -326,5 +329,6 @@ export {
 } from "./sanitize.js";
 export { seedWidevineFromLauncher } from "./widevine.js";
 export { Motion } from "./motion.js";
-export type { MouseButton, ScreenAngle, OrientationResult } from "./motion.js";
+export type { CdpTransport, MouseButton, PointerPosition, ScreenAngle, OrientationResult } from "./motion.js";
 export { StealthCdp } from "./stealthCdp.js";
+export type { WaitForLoadOptions } from "./stealthCdp.js";

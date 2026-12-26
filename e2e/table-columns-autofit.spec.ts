@@ -211,7 +211,7 @@ test("Proxies, short of room: the Test result's IP moves into the pill's tooltip
   // take 6 px more than the bare page's 21 px gutter did, and the list's tile
   // (borderless step 2, 4 px of inset each side) another 6: the list of 1180
   // at 1192, its select column in its own slot again (owner, 2026-10-07).
-  await page.setViewportSize({ width: 1192, height: 800 });
+  await page.setViewportSize({ width: 1165, height: 800 });
   await expect(ips).toHaveCount(0);
   await expect.poll(async () => (await texts(page, "Proxies", "country", ".truncate")).filter((r) => !r.whole).map((r) => r.text)).toEqual([]);
   for (const r of await texts(page, "Proxies", "address", "")) expect(r, r.text).toMatchObject({ whole: true });

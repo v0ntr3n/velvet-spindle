@@ -168,7 +168,7 @@ def _is_desktop_adreno_webgl_ext(ext: Any) -> bool:
     return lower.startswith("webgl_compressed_texture_s3tc") or lower in _ADRENO_WEBGL_LOWER
 
 
-def sanitize_fingerprint_config(config: dict) -> bool:
+def sanitize_fingerprint_config(config: dict, *, host_os: Optional[str] = None) -> bool:
     """Mutate `config` in place to enforce all fingerprint integrity invariants.
     Idempotent: returns True if any field was modified, False otherwise."""
     if not isinstance(config, dict):
@@ -295,15 +295,15 @@ def sanitize_fingerprint_config(config: dict) -> bool:
             if raw_lang.lower() == "auto":
                 nav["language"] = effective_lang
                 try:
-                    if align_speech_default_voice(config):
+                    if align_speech_default_voice(config, host_os=host_os):
                         changed = True
                 finally:
                     nav["language"] = raw_lang
-            elif align_speech_default_voice(config):
+            elif align_speech_default_voice(config, host_os=host_os):
                 changed = True
 
     # Align speech voices whenever concrete navigator.language + voices exist.
-    if align_speech_default_voice(config):
+    if align_speech_default_voice(config, host_os=host_os):
         changed = True
 
     # 4. Float32 DPR noise rounding (e.g. 2.549999952316284 -> 2.55; preserves exact 1.0625 / 2.625).

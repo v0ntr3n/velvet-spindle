@@ -5,7 +5,10 @@ use std::sync::{OnceLock, RwLock};
 
 use axum::{
     extract::{Path, Query, Request},
-    http::{header::AUTHORIZATION, HeaderValue, StatusCode},
+    http::{
+        header::{AUTHORIZATION, HOST, ORIGIN},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
@@ -133,6 +136,62 @@ fn fail_all<E: Into<anyhow::Error>>(fallback: StatusCode) -> impl Fn(E) -> ApiEr
     }
 }
 
+/// JSON body extractor that always returns deterministic `400` JSON errors on
+/// empty, malformed, type-mismatched, or oversized payloads instead of Axum's
+/// plain-text `400`/`415`/`422`/`413` rejections.
+struct ApiJson<T>(T);
+
+#[axum::async_trait]
+impl<S, T> axum::extract::FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(err(StatusCode::BAD_REQUEST, "request body must not be empty"));
+        }
+        serde_json::from_slice(&bytes)
+            .map(ApiJson)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+    }
+}
+
+/// Optional JSON body extractor: empty/whitespace payloads yield `T::default()`,
+/// while malformed, type-mismatched, or oversized payloads fail with `400` JSON.
+struct OptionalApiJson<T>(T);
+
+#[axum::async_trait]
+impl<S, T> axum::extract::FromRequest<S> for OptionalApiJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + Default,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(OptionalApiJson(T::default()));
+        }
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?;
+        if !val.is_object() {
+            return Err(err(StatusCode::BAD_REQUEST, "request body must be a JSON object"));
+        }
+        serde_json::from_value(val)
+            .map(OptionalApiJson)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+    }
+}
+
 // ---- the space a request is about ----
 
 /// Sent back on every answer: the space's edition the answer is about. A caller
@@ -164,10 +223,12 @@ type ApiResult = Result<Json<Value>, ApiError>;
 
 // ---- auth middleware ----
 
-async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
+fn has_valid_bearer(headers: &HeaderMap) -> bool {
     let secret = read_secret();
-    let ok = req
-        .headers()
+    if secret.is_empty() {
+        return false;
+    }
+    headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| {
@@ -175,22 +236,186 @@ async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
                 .or_else(|| h.strip_prefix("bearer "))
         })
         .map(|t| verify(&secret, t.trim()))
-        .unwrap_or(false);
-    if ok {
+        .unwrap_or(false)
+}
+
+async fn auth(req: Request, next: Next) -> Result<Response, StatusCode> {
+    if has_valid_bearer(req.headers()) {
         Ok(next.run(req).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
+// ---- loopback boundary middleware ----
+
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
+/// Accept only `127.0.0.1`, `localhost` (ASCII case-insensitive), or `[::1]`,
+/// optionally followed by `:port` (`1..=65535`, no leading zero/sign, matching
+/// `expected_port` when `expected_port > 0`).
+fn is_valid_loopback_host(host: &str, expected_port: u16) -> bool {
+    let raw = host.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let port_str = if raw.starts_with('[') {
+        if raw == "[::1]" {
+            None
+        } else if let Some(p) = raw.strip_prefix("[::1]:") {
+            Some(p)
+        } else {
+            return false;
+        }
+    } else {
+        let (name, port) = match raw.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (raw, None),
+        };
+        if name != "127.0.0.1" && !name.eq_ignore_ascii_case("localhost") {
+            return false;
+        }
+        port
+    };
+    if let Some(p) = port_str {
+        if p.is_empty() || p.starts_with('0') || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(port) = p.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 || (expected_port > 0 && port != expected_port) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Accept only an exact `http://` loopback origin (`127.0.0.1`, `localhost`,
+/// or `[::1]`) matching `expected_port` when `expected_port > 0`, with no
+/// path, query, fragment, userinfo, or non-canonical host form.
+fn is_allowed_origin(origin: &str, expected_port: u16) -> bool {
+    let raw = origin.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" || parsed.port() == Some(0) {
+        return false;
+    }
+    if !raw.eq_ignore_ascii_case(&parsed.origin().ascii_serialization()) {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
+        return false;
+    }
+    if expected_port > 0 && parsed.port_or_known_default() != Some(expected_port) {
+        return false;
+    }
+    true
+}
+
+fn is_allowed_fetch_site(value: &str) -> bool {
+    let raw = value.trim();
+    raw.eq_ignore_ascii_case("same-origin") || raw.eq_ignore_ascii_case("none")
+}
+
+/// Evaluates the local loopback security boundary before routing or lock
+/// checks: validates `Host` (blocks DNS rebinding), rejects cross-origin
+/// `Origin` and `Sec-Fetch-Site` browser probes, and never emits CORS/PNA
+/// headers. Returns `Some(403 Response)` when rejected, `None` when allowed.
+fn guard_boundary(headers: &HeaderMap, expected_port: u16) -> Option<Response> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let host_ok = match (hosts.next(), hosts.next()) {
+        (Some(h), None) => h
+            .to_str()
+            .ok()
+            .is_some_and(|s| is_valid_loopback_host(s, expected_port)),
+        _ => false,
+    };
+    if !host_ok {
+        return Some(err(StatusCode::FORBIDDEN, "forbidden host").into_response());
+    }
+
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let origin_ok = match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(o), None) => o
+            .to_str()
+            .ok()
+            .is_some_and(|s| is_allowed_origin(s, expected_port)),
+        (Some(_), Some(_)) => false,
+    };
+    if !origin_ok {
+        return Some(err(StatusCode::FORBIDDEN, "forbidden origin").into_response());
+    }
+
+    let mut fetch_sites = headers.get_all(&SEC_FETCH_SITE).iter();
+    let fetch_site_ok = match (fetch_sites.next(), fetch_sites.next()) {
+        (None, _) => true,
+        (Some(v), None) => v.to_str().ok().is_some_and(is_allowed_fetch_site),
+        (Some(_), Some(_)) => false,
+    };
+    if !fetch_site_ok {
+        return Some(err(StatusCode::FORBIDDEN, "forbidden origin").into_response());
+    }
+
+    None
+}
+
+/// Outer tower service wrapping `Router` so `guard_boundary` runs strictly
+/// before Axum's path/method routing and `unless_locked` middleware. Mounting
+/// outside `Router` ensures cross-origin `OPTIONS` probes cannot reach
+/// `MethodRouter` and receive an `Allow` header, and bad requests cannot probe
+/// `404` routes or the `503` data-lock state.
+#[derive(Clone)]
+struct BoundaryService {
+    inner: Router,
+    expected_port: u16,
+}
+
+impl tower_service::Service<Request> for BoundaryService {
+    type Response = Response;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Response, std::convert::Infallible>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        <Router as tower_service::Service<Request>>::poll_ready(&mut self.inner, cx)
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        if let Some(rejection) = guard_boundary(req.headers(), self.expected_port) {
+            return Box::pin(std::future::ready(Ok(rejection)));
+        }
+        Box::pin(<Router as tower_service::Service<Request>>::call(
+            &mut self.inner,
+            req,
+        ))
+    }
+}
+
 // ---- handlers ----
 
-async fn health() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "name": "shardx-launcher",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+async fn health(headers: HeaderMap) -> Json<Value> {
+    if has_valid_bearer(&headers) {
+        Json(json!({
+            "ok": true,
+            "name": "shardx-launcher",
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+    } else {
+        Json(json!({ "ok": true }))
+    }
 }
 
 async fn list_profiles() -> ApiResult {
@@ -254,9 +479,10 @@ struct NewFingerprintQuery {
 }
 
 /// Extract the safe, non-sensitive `_meta` fields from a fingerprint JSON map
-/// (`gpu_preset_id`, `screen_custom`, `android_media`, `real_gpu`) so API calls
-/// preserve template provenance and GPU/display preferences without accepting
-/// internal fields (`id`, `rev`, `lock`, `temporary`, etc.).
+/// (`gpu_preset_id`, `screen_custom`, `android_media`, `real_gpu`,
+/// `media_devices_custom`) so API calls preserve template provenance and
+/// GPU/display/media preferences without accepting internal fields (`id`,
+/// `rev`, `lock`, `temporary`, etc.).
 fn safe_meta_fields(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     let Some(meta) = cfg.get("_meta").and_then(Value::as_object) else {
@@ -270,7 +496,7 @@ fn safe_meta_fields(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<Str
     {
         out.insert("gpu_preset_id".into(), json!(id));
     }
-    for flag in ["screen_custom", "android_media", "real_gpu"] {
+    for flag in ["screen_custom", "android_media", "real_gpu", "media_devices_custom"] {
         if meta.get(flag).and_then(Value::as_bool) == Some(true) {
             out.insert(flag.into(), json!(true));
         }
@@ -495,14 +721,14 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
     Ok(Json(serde_json::to_value(pm).unwrap_or(Value::Null)))
 }
 
-async fn create_profile(Extension(t): Extension<Ticket>, Json(body): Json<CreateReq>) -> ApiResult {
+async fn create_profile(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<CreateReq>) -> ApiResult {
     persist_created(Door("POST /profiles"), &t, None, body).await
 }
 
 async fn create_profile_in_folder(
     Extension(t): Extension<Ticket>,
     Path(folder): Path<String>,
-    Json(body): Json<CreateReq>,
+    ApiJson(body): ApiJson<CreateReq>,
 ) -> ApiResult {
     persist_created(Door("POST /folders/:folder/profiles"), &t, Some(folder), body).await
 }
@@ -527,7 +753,7 @@ struct TempReq {
 }
 
 /// Temporary profile (hidden, auto-deleted on close); pair with /start.
-async fn create_temporary(Extension(t): Extension<Ticket>, Json(body): Json<TempReq>) -> ApiResult {
+async fn create_temporary(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<TempReq>) -> ApiResult {
     // Kept on this machine and started at once: not a team's yet.
     if t.team().is_some() {
         return Err(refusal(&CmdError::NotOffered(space::TEAM_NOT_YET)));
@@ -709,7 +935,7 @@ fn validate_extension_ids(ids: &[String]) -> Result<(), ApiError> {
 }
 
 /// Edit profile; only provided fields change. Returns the updated profile.
-async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<EditReq>) -> ApiResult {
+async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(body): ApiJson<EditReq>) -> ApiResult {
     let door = Door("PATCH /profiles/:id");
     let mut stored = match body.password.as_deref() {
         // Edited whole and sealed again: the file's readable part has nothing to edit.
@@ -742,6 +968,9 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
             }
             if let Some(am) = meta.get("android_media").and_then(Value::as_bool) {
                 stored.meta.android_media = am;
+            }
+            if let Some(mdc) = meta.get("media_devices_custom").and_then(Value::as_bool) {
+                stored.meta.media_devices_custom = mdc;
             }
             if let Some(rg) = meta.get("real_gpu").and_then(Value::as_bool) {
                 fp_real_gpu = Some(rg);
@@ -836,7 +1065,7 @@ struct RenameFolderReq {
 async fn rename_folder_ep(
     Extension(t): Extension<Ticket>,
     Path(folder): Path<String>,
-    Json(body): Json<RenameFolderReq>,
+    ApiJson(body): ApiJson<RenameFolderReq>,
 ) -> ApiResult {
     let n = space::profile::rename_folder(Door("PATCH /folders/:folder"), &t, &folder, &body.name)
         .await
@@ -879,6 +1108,9 @@ fn fail_locked(fallback: StatusCode) -> impl Fn(anyhow::Error) -> ApiError {
     }
 }
 
+const MAX_START_BODY_BYTES: usize = 64 * 1024;
+const MAX_START_PASSWORD_BYTES: usize = 4096;
+
 #[derive(Deserialize, Default)]
 struct StartReq {
     /// `true`, `false` or `"light"` (one process; a page crash closes the browser).
@@ -908,6 +1140,40 @@ fn look_of(body: &StartReq) -> Result<crate::launch::Look, String> {
     Ok(crate::launch::Look { headless, light, lean: body.lean })
 }
 
+fn parse_start_req(raw: &[u8]) -> Result<StartReq, ApiError> {
+    if raw.len() > MAX_START_BODY_BYTES {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("start request body exceeds {MAX_START_BODY_BYTES} bytes"),
+        ));
+    }
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(StartReq::default());
+    }
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid start request body: {e}")))?;
+    if !val.is_object() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "start request body must be a JSON object",
+        ));
+    }
+    let req: StartReq = serde_json::from_value(val)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid start request body: {e}")))?;
+    look_of(&req).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if req
+        .password
+        .as_ref()
+        .is_some_and(|p| p.len() > MAX_START_PASSWORD_BYTES)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("password exceeds {MAX_START_PASSWORD_BYTES} bytes"),
+        ));
+    }
+    Ok(req)
+}
+
 fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::LaunchOutcome) -> Value {
     let headless = if look.light { json!("light") } else { json!(look.headless) };
     json!({
@@ -920,13 +1186,31 @@ fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::L
 }
 
 /// Launch a profile; body `{ "headless": true | "light", "lean": true, "password": "…", "cdp": true | false }`, all optional.
-async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> ApiResult {
-    let Json(body) = body.unwrap_or_default();
+async fn start_profile(
+    Path(id): Path<String>,
+    raw: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> ApiResult {
+    if id.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "profile id must not be empty"));
+    }
+    let raw = raw.map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let body = parse_start_req(&raw)?;
     let look = look_of(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let enable_cdp = body.cdp.unwrap_or(true);
-    let outcome = crate::launch::launch_profile_unlocked(&id, enable_cdp, look, 0, "", body.password.as_deref(), crate::launch::ProxyTls::Unattended)
+    let b = crate::bus()
         .await
-        .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let outcome = crate::launch::launch_profile_unlocked(
+        &id,
+        enable_cdp,
+        look,
+        b.port,
+        &b.token,
+        body.password.as_deref(),
+        crate::launch::ProxyTls::Unattended,
+    )
+    .await
+    .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(start_response(&id, look, outcome)))
 }
 
@@ -954,7 +1238,7 @@ struct ImportCookiesReq {
     cookies: Vec<crate::space::cookies::Cookie>,
 }
 
-async fn import_cookies(Path(id): Path<String>, Json(body): Json<ImportCookiesReq>) -> ApiResult {
+async fn import_cookies(Path(id): Path<String>, ApiJson(body): ApiJson<ImportCookiesReq>) -> ApiResult {
     // Running browser would clobber imports on exit.
     if crate::is_profile_running(&id) {
         return Err(err(
@@ -1010,7 +1294,7 @@ struct AddProxyReq {
 }
 
 /// Add proxy (an identical one already stored is reused); returns summary.
-async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq>) -> ApiResult {
+async fn add_proxy(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<AddProxyReq>) -> ApiResult {
     let mut entry = if let Some(s) = body.proxy.as_ref() {
         crate::space::proxy::parse_single(s)
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("unparseable proxy: {s}")))?
@@ -1149,7 +1433,7 @@ struct AddExtensionReq {
 
 /// Add to the library. The response carries the icon, since the caller has
 /// just asked for exactly this one.
-async fn add_extension(Extension(t): Extension<Ticket>, Json(body): Json<AddExtensionReq>) -> ApiResult {
+async fn add_extension(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<AddExtensionReq>) -> ApiResult {
     let entry = match (body.url.as_deref(), body.path.as_deref()) {
         (Some(u), _) if !u.is_empty() => crate::space::extensions::import_url(Door("POST /extensions"), &t, u)
             .await
@@ -1189,13 +1473,6 @@ struct ExtUpdateQuery {
     id: Option<String>,
 }
 
-fn ext_update_req(raw: &[u8]) -> Result<ExtUpdateReq, ApiError> {
-    if raw.iter().all(u8::is_ascii_whitespace) {
-        return Ok(ExtUpdateReq::default());
-    }
-    serde_json::from_slice(raw).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))
-}
-
 /// This machine's library only: a team's extensions are not updated yet.
 fn ext_updates_here(t: &Ticket) -> Result<(), ApiError> {
     match t.team() {
@@ -1228,8 +1505,7 @@ async fn list_extension_updates(Extension(t): Extension<Ticket>, Query(q): Query
 
 /// Asks the Web Store now. One request covers every linked extension, so `id`
 /// only narrows the answer; a check already under way is waited for.
-async fn check_extension_updates(Extension(t): Extension<Ticket>, raw: axum::body::Bytes) -> ApiResult {
-    let req = ext_update_req(&raw)?;
+async fn check_extension_updates(Extension(t): Extension<Ticket>, OptionalApiJson(req): OptionalApiJson<ExtUpdateReq>) -> ApiResult {
     ext_updates_here(&t)?;
     space::ready().await;
     ext_update_states(req.id.as_deref())?;
@@ -1247,8 +1523,7 @@ fn ext_update_eligible(u: &space::extensions::ExtensionUpdate) -> bool {
 /// Updates one at a time, as the window does. With `id`, that one, whatever its
 /// state (the updater refuses what it must). Without, every eligible one and
 /// never `confirmed`; the rest are listed as not eligible, with their state.
-async fn apply_extension_updates(Extension(t): Extension<Ticket>, raw: axum::body::Bytes) -> ApiResult {
-    let req = ext_update_req(&raw)?;
+async fn apply_extension_updates(Extension(t): Extension<Ticket>, OptionalApiJson(req): OptionalApiJson<ExtUpdateReq>) -> ApiResult {
     ext_updates_here(&t)?;
     space::ready().await;
     if req.confirmed && req.id.is_none() {
@@ -1305,7 +1580,7 @@ struct BookmarkReq {
 
 /// Upsert. Profiles pick the change up on their next launch, not immediately —
 /// the bookmarks file is written just before the browser reads it.
-async fn save_bookmark(Extension(t): Extension<Ticket>, Json(body): Json<BookmarkReq>) -> ApiResult {
+async fn save_bookmark(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<BookmarkReq>) -> ApiResult {
     let id = body.id.unwrap_or_default();
     let was = if id.is_empty() || (body.root.is_some() && body.path.is_some()) {
         None
@@ -1394,7 +1669,7 @@ struct TagReq {
 }
 
 /// Adds a tag or changes one. Two tags cannot share a name (case aside): 400.
-async fn save_tag_ep(Extension(t): Extension<Ticket>, Json(body): Json<TagReq>) -> ApiResult {
+async fn save_tag_ep(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<TagReq>) -> ApiResult {
     space::ready().await;
     let state = space::tags::list().map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
     let id = body.id.unwrap_or_default();
@@ -1444,7 +1719,7 @@ struct ProfileTagsReq {
 }
 
 /// Gives one profile exactly these tags.
-async fn set_profile_tags(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<ProfileTagsReq>) -> ApiResult {
+async fn set_profile_tags(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(body): ApiJson<ProfileTagsReq>) -> ApiResult {
     space::ready().await;
     let exists = space::profile::list_all()
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?
@@ -1484,7 +1759,7 @@ struct TemplateReq {
 
 /// Upsert. A template keeps a profile's settings and where its fingerprint came
 /// from, never the fingerprint, name, notes or cookies.
-async fn save_template(Extension(t): Extension<Ticket>, Json(body): Json<TemplateReq>) -> ApiResult {
+async fn save_template(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<TemplateReq>) -> ApiResult {
     crate::space::ready().await;
     let id = body.id.unwrap_or_default();
     let mut tpl = match id.as_str() {
@@ -1555,11 +1830,10 @@ fn numbered(base: &str) -> String {
 async fn create_from_template(
     Extension(t): Extension<Ticket>,
     Path(id): Path<String>,
-    body: Option<Json<FromTemplateReq>>,
+    OptionalApiJson(body): OptionalApiJson<FromTemplateReq>,
 ) -> ApiResult {
     crate::space::ready().await;
     let door = Door("POST /templates/:id/profiles");
-    let body = body.map(|b| b.0).unwrap_or_default();
     let tpl = space::templates::get(&id).map_err(fail(StatusCode::NOT_FOUND))?;
     let (mut cfg, fid) =
         crate::profile_from_template(crate::main_window().as_ref(), &tpl).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
@@ -1655,11 +1929,20 @@ fn normalize_platform(p: &str) -> String {
 
 /// Select the highest-priority non-empty compatibility tier from evaluated
 /// library entries:
+/// - Tier 0: `compatible && !subgroup_mismatch && !vendor_mismatch && arch_exact`
 /// - Tier 1: `compatible && !subgroup_mismatch && !vendor_mismatch`
 /// - Tier 2: `compatible && !subgroup_mismatch`
 /// - Tier 3: `compatible`
 /// - Tier 4: all candidates (never empty when `items` is non-empty)
 pub(crate) fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
+    let t0: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch && c.arch_exact)
+        .map(|(e, _)| e)
+        .collect();
+    if !t0.is_empty() {
+        return t0;
+    }
     let t1: Vec<&T> = items
         .iter()
         .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch)
@@ -1749,14 +2032,14 @@ async fn list_projects() -> ApiResult {
     Ok(Json(serde_json::to_value(list).unwrap_or(Value::Null)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CreateProjectReq {
     #[serde(default)]
     name: String,
 }
 
-async fn create_project(Extension(t): Extension<Ticket>, body: Option<Json<CreateProjectReq>>) -> ApiResult {
-    let name = body.map(|Json(b)| b.name).unwrap_or_default();
+async fn create_project(Extension(t): Extension<Ticket>, OptionalApiJson(body): OptionalApiJson<CreateProjectReq>) -> ApiResult {
+    let name = body.name;
     let project = crate::space::automation::create(Door("POST /automation/projects"), &t, &name)
         .await
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -1779,7 +2062,7 @@ async fn get_project(Path(id): Path<String>) -> ApiResult {
 
 /// Whole-project replace. The id in the path wins over the body's, and an
 /// unknown id is a 404 rather than a silent create.
-async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(mut body): Json<Value>) -> ApiResult {
+async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(mut body): ApiJson<Value>) -> ApiResult {
     find_project(&id)?;
     if let Some(obj) = body.as_object_mut() {
         obj.insert("id".into(), Value::String(id.clone()));
@@ -1797,7 +2080,7 @@ async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
 }
 
 /// Sets or clears (null) one project's schedule; the rest of the project is left alone.
-async fn set_schedule(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
+async fn set_schedule(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(body): ApiJson<Value>) -> ApiResult {
     let mut project = find_project(&id)?;
     let schedule: Option<crate::space::automation::Schedule> = serde_json::from_value(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a schedule: {e}")))?;
@@ -1846,7 +2129,7 @@ async fn export_project(Path(id): Path<String>) -> ApiResult {
     Ok(Json(serde_json::to_value(bundle).unwrap_or(Value::Null)))
 }
 
-async fn import_project(Extension(t): Extension<Ticket>, Json(body): Json<Value>) -> ApiResult {
+async fn import_project(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<Value>) -> ApiResult {
     let bundle: crate::space::automation::Bundle = serde_json::from_value(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a project bundle: {e}")))?;
     let project = crate::space::automation::import(Door("POST /automation/import"), &t, bundle)
@@ -1932,7 +2215,7 @@ struct InstallModuleReq {
 
 /// `path` is a .wasm file on this machine; the API is local and a module is
 /// native code the operator built themselves.
-async fn install_module(Json(body): Json<InstallModuleReq>) -> ApiResult {
+async fn install_module(ApiJson(body): ApiJson<InstallModuleReq>) -> ApiResult {
     #[cfg(feature = "automation")]
     {
         if body.path.trim().is_empty() {
@@ -1966,14 +2249,17 @@ async fn remove_module(Path(id): Path<String>) -> ApiResult {
 // ---- server ----
 
 pub async fn serve(secret: String, port: u16) {
+    use axum::ServiceExt as _;
+
     set_secret(&secret);
-    let app = router();
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
-            eprintln!("[launcher] automation API listening on http://{addr}");
-            if let Err(e) = axum::serve(listener, app).await {
+            let bound_addr = listener.local_addr().unwrap_or(addr);
+            let app = router_for_port(bound_addr.port());
+            eprintln!("[launcher] automation API listening on http://{bound_addr}");
+            if let Err(e) = axum::serve(listener, app.into_make_service()).await {
                 eprintln!("[launcher] API server error: {e}");
             }
         }
@@ -1983,7 +2269,12 @@ pub async fn serve(secret: String, port: u16) {
 
 /// Every route, assembled. Split out so a test can build it: axum only catches
 /// two routes on one path at construction, and that is a panic at startup.
-fn router() -> Router {
+#[cfg(test)]
+fn router() -> BoundaryService {
+    router_for_port(0)
+}
+
+fn router_for_port(expected_port: u16) -> BoundaryService {
     let protected = Router::new()
         .route("/profiles", get(list_profiles).post(create_profile))
         .route("/profiles/temporary", post(create_temporary))
@@ -2036,10 +2327,11 @@ fn router() -> Router {
         .route_layer(middleware::from_fn(in_space))
         .route_layer(middleware::from_fn(auth));
 
-    Router::new()
+    let inner = Router::new()
         .route("/health", get(health))
         .merge(protected)
-        .layer(middleware::from_fn(unless_locked))
+        .layer(middleware::from_fn(unless_locked));
+    BoundaryService { inner, expected_port }
 }
 
 /// While the data is being moved or reset (the lock in migrate.rs), every
@@ -2078,6 +2370,7 @@ mod tests {
             let req = Request::builder()
                 .method(method)
                 .uri(path)
+                .header(HOST, "127.0.0.1")
                 .body(Body::empty())
                 .unwrap();
             let res = router().oneshot(req).await.unwrap();
@@ -2093,7 +2386,11 @@ mod tests {
     #[tokio::test]
     async fn health_stays_open() {
         let _serial = crate::migrate::serial();
-        let req = Request::builder().uri("/health").body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
         let res = router().oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
     }
@@ -2105,7 +2402,12 @@ mod tests {
         assert!(crate::migrate::hold());
         let mut answers = Vec::new();
         for (method, path) in [("GET", "/health"), ("GET", "/profiles"), ("POST", "/profiles/x/start")] {
-            let req = Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, "127.0.0.1")
+                .body(Body::empty())
+                .unwrap();
             answers.push(router().oneshot(req).await.unwrap().status());
         }
         crate::migrate::release();
@@ -2116,7 +2418,11 @@ mod tests {
     async fn authed(method: &str, path: &str, body: Option<Value>) -> (StatusCode, Option<String>, Value) {
         set_secret("api-personal-test");
         let token = mint("api-personal-test", 600).unwrap();
-        let req = Request::builder().method(method).uri(path).header(AUTHORIZATION, format!("Bearer {token}"));
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "127.0.0.1")
+            .header(AUTHORIZATION, format!("Bearer {token}"));
         let req = match body {
             Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())),
             None => req.body(Body::empty()),
@@ -2189,6 +2495,7 @@ mod tests {
         let req = Request::builder()
             .method("POST")
             .uri("/profiles")
+            .header(HOST, "127.0.0.1")
             .header(AUTHORIZATION, format!("Bearer {}", mint("api-personal-test", 600).unwrap()))
             .header(EPOCH_HEADER, (crate::team::space_epoch() + 1).to_string())
             .header("content-type", "application/json")
@@ -2446,6 +2753,7 @@ mod tests {
                 let mut req = Request::builder()
                     .method(method)
                     .uri(path)
+                    .header(HOST, "127.0.0.1")
                     .header(AUTHORIZATION, format!("Bearer {}", self.token));
                 if let Some(e) = epoch {
                     req = req.header(EPOCH_HEADER, e.to_string());
@@ -2814,24 +3122,28 @@ mod tests {
     }
 
     #[test]
-    fn select_compat_tier_walks_all_four_tiers() {
-        let mk = |compatible, subgroup_mismatch, vendor_mismatch| crate::gpu_caps::Compat {
+    fn select_compat_tier_walks_all_five_tiers() {
+        let mk = |compatible, subgroup_mismatch, vendor_mismatch, arch_exact| crate::gpu_caps::Compat {
             compatible,
             subgroup_mismatch,
             vendor_mismatch,
+            arch_exact,
             ..Default::default()
         };
         let all = vec![
-            ("t1-a", mk(true, false, false)),
-            ("t1-b", mk(true, false, false)),
-            ("t2", mk(true, false, true)),
-            ("t3", mk(true, true, true)),
-            ("t4", mk(false, true, true)),
+            ("t0-a", mk(true, false, false, true)),
+            ("t0-b", mk(true, false, false, true)),
+            ("t1-a", mk(true, false, false, false)),
+            ("t1-b", mk(true, false, false, false)),
+            ("t2", mk(true, false, true, true)),
+            ("t3", mk(true, true, true, false)),
+            ("t4", mk(false, true, true, false)),
         ];
-        assert_eq!(select_compat_tier(&all), vec![&"t1-a", &"t1-b"]);
-        assert_eq!(select_compat_tier(&all[2..]), vec![&"t2"]);
-        assert_eq!(select_compat_tier(&all[3..]), vec![&"t3"]);
-        assert_eq!(select_compat_tier(&all[4..]), vec![&"t4"]);
+        assert_eq!(select_compat_tier(&all), vec![&"t0-a", &"t0-b"]);
+        assert_eq!(select_compat_tier(&all[2..]), vec![&"t1-a", &"t1-b"]);
+        assert_eq!(select_compat_tier(&all[4..]), vec![&"t2"]);
+        assert_eq!(select_compat_tier(&all[5..]), vec![&"t3"]);
+        assert_eq!(select_compat_tier(&all[6..]), vec![&"t4"]);
     }
 
     #[test]
@@ -2902,17 +3214,23 @@ mod tests {
             engine_version: "159".into(),
         };
 
-        // Host OS (Windows) on AMD Wave64 -> Tier 1 selects only AMD Wave64-compatible templates, excluding NVIDIA Wave32.
+        // Host OS (Windows) on AMD GCN-5 64..64 -> Tier 0 prefers exact gcn-5 64..64 over rdna-3 32..64.
         fn ids<'a>(v: Vec<&'a crate::fingerprints::LibraryEntry>) -> Vec<&'a str> {
             v.into_iter().map(|e| e.id.as_str()).collect()
         }
         assert_eq!(
             ids(filter_fingerprint_candidates(&all, Some("windows"), "Windows", Some(&amd_host))),
-            vec!["win-amd-gcn5", "win-amd-rdna3"]
+            vec!["win-amd-gcn5"]
         );
         assert_eq!(
             ids(filter_fingerprint_candidates(&all, None, "Windows", Some(&amd_host))),
-            vec!["win-amd-gcn5", "win-amd-rdna3"]
+            vec!["win-amd-gcn5"]
+        );
+        // Without a Tier 0 arch_exact match, Tier 1 falls back to same-vendor covering range (rdna-3), excluding NVIDIA.
+        let without_exact = vec![amd_rdna.clone(), nv_quadro.clone()];
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&without_exact, Some("windows"), "Windows", Some(&amd_host))),
+            vec!["win-amd-rdna3"]
         );
 
         // NVIDIA Wave32 host with only AMD templates -> Tier 2 picks RDNA (32..=64) over GCN-5 (64..=64).
@@ -3194,5 +3512,463 @@ mod tests {
                 "cdp_error": null,
             })
         );
+    }
+
+    async fn read_json(res: Response) -> (StatusCode, HeaderMap, String, Value) {
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, text, val)
+    }
+
+    #[tokio::test]
+    async fn boundary_rejects_dns_rebinding_and_invalid_hosts() {
+        let _serial = crate::migrate::serial();
+        set_secret("api-boundary-test");
+        let token = mint("api-boundary-test", 600).unwrap();
+
+        let bad_hosts = [
+            "anti.bot:40325",
+            "127.0.0.1.evil.com:40325",
+            "localhost.evil.com:40325",
+            "0.0.0.0:40325",
+            "127.0.0.1:9999",
+            "127.0.0.1:040325",
+            "127.0.0.1:+40325",
+            "127.0.0.1:0",
+            "127.0.0.1:",
+            "[::1]:9999",
+            "127.1:40325",
+            "",
+        ];
+        for host in bad_hosts {
+            for (path, with_auth) in [("/health", false), ("/profiles", true)] {
+                let mut builder = Request::builder().uri(path).header(HOST, host);
+                if with_auth {
+                    builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let req = builder.body(Body::empty()).unwrap();
+                let (status, headers, _, body) =
+                    read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "host={host:?} path={path}");
+                assert_eq!(body, json!({ "error": "forbidden host" }), "host={host:?}");
+                assert!(headers.get("access-control-allow-origin").is_none());
+                assert!(headers.get("access-control-allow-private-network").is_none());
+            }
+        }
+
+        // Missing Host header -> 403 forbidden host (even with valid Bearer).
+        let missing = Request::builder()
+            .uri("/profiles")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(missing).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden host" }));
+
+        // Duplicate Host headers -> 403 forbidden host.
+        let dup = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(HOST, "localhost:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(dup).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden host" }));
+
+        // Boundary runs outside unless_locked: bad Host gets 403, not 503 lock-state oracle.
+        assert!(crate::migrate::hold());
+        let while_locked = Request::builder()
+            .uri("/health")
+            .header(HOST, "anti.bot:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(while_locked).await.unwrap()).await;
+        crate::migrate::release();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden host" }));
+    }
+
+    #[tokio::test]
+    async fn boundary_accepts_valid_loopback_hosts() {
+        let _serial = crate::migrate::serial();
+        for host in [
+            "127.0.0.1:40325",
+            "localhost:40325",
+            "LOCALHOST:40325",
+            "[::1]:40325",
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+        ] {
+            let req = Request::builder()
+                .uri("/health")
+                .header(HOST, host)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, _, body) =
+                read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::OK, "valid host rejected: {host}");
+            assert_eq!(body, json!({ "ok": true }));
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_rejects_cross_origin_and_emits_no_cors_or_allow_headers() {
+        let _serial = crate::migrate::serial();
+        let bad_origins = [
+            "https://anti.bot",
+            "http://anti.bot",
+            "null",
+            "NULL",
+            "",
+            "http://localhost:3000",
+            "http://127.0.0.1:1420",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "tauri://localhost",
+            "https://127.0.0.1:40325",
+            "http://127.0.0.1:40325/path",
+            "http://127.0.0.1:40325/",
+            "http://127.0.0.1:40325?a=1",
+            "http://user:pass@127.0.0.1:40325",
+            "http://127.1:40325",
+            "http://127.0.0.1",
+        ];
+        for origin in bad_origins {
+            for (method, path) in [
+                ("GET", "/health"),
+                ("GET", "/fingerprints"),
+                ("OPTIONS", "/fingerprints"),
+                ("GET", "/"),
+            ] {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(HOST, "127.0.0.1:40325")
+                    .header(ORIGIN, origin)
+                    .body(Body::empty())
+                    .unwrap();
+                let (status, headers, _, body) =
+                    read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path} origin={origin:?}"
+                );
+                assert_eq!(body, json!({ "error": "forbidden origin" }));
+                assert!(headers.get("access-control-allow-origin").is_none());
+                assert!(headers.get("access-control-allow-private-network").is_none());
+                assert!(headers.get("allow").is_none());
+            }
+        }
+
+        // Duplicate Origin headers -> 403 forbidden origin.
+        let dup = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(ORIGIN, "http://127.0.0.1:40325")
+            .header(ORIGIN, "http://localhost:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(dup).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden origin" }));
+
+        // Valid loopback origins (and absent Origin) pass with no CORS/PNA headers.
+        for origin in [
+            None,
+            Some("http://127.0.0.1:40325"),
+            Some("http://localhost:40325"),
+            Some("http://LOCALHOST:40325"),
+            Some("http://[::1]:40325"),
+        ] {
+            let mut builder = Request::builder()
+                .uri("/health")
+                .header(HOST, "127.0.0.1:40325");
+            if let Some(o) = origin {
+                builder = builder.header(ORIGIN, o);
+            }
+            let (status, headers, _, body) = read_json(
+                router_for_port(40325)
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "valid origin rejected: {origin:?}");
+            assert_eq!(body, json!({ "ok": true }));
+            assert!(headers.get("access-control-allow-origin").is_none());
+            assert!(headers.get("access-control-allow-private-network").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn boundary_enforces_sec_fetch_site() {
+        let _serial = crate::migrate::serial();
+        for site in ["cross-site", "CROSS-SITE", "same-site", "Same-Site", "", "unknown"] {
+            let req = Request::builder()
+                .uri("/health")
+                .header(HOST, "127.0.0.1:40325")
+                .header(&SEC_FETCH_SITE, site)
+                .body(Body::empty())
+                .unwrap();
+            let (status, headers, _, body) =
+                read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "sec-fetch-site={site:?}");
+            assert_eq!(body, json!({ "error": "forbidden origin" }));
+            assert!(headers.get("access-control-allow-origin").is_none());
+        }
+
+        // Duplicate Sec-Fetch-Site headers -> 403.
+        let dup = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(&SEC_FETCH_SITE, "same-origin")
+            .header(&SEC_FETCH_SITE, "none")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(dup).await.unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "forbidden origin" }));
+
+        for site in [None, Some("same-origin"), Some("SAME-ORIGIN"), Some("none"), Some("None")] {
+            let mut builder = Request::builder()
+                .uri("/health")
+                .header(HOST, "127.0.0.1:40325");
+            if let Some(s) = site {
+                builder = builder.header(&SEC_FETCH_SITE, s);
+            }
+            let (status, _, _, body) = read_json(
+                router_for_port(40325)
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "allowed sec-fetch-site={site:?}");
+            assert_eq!(body, json!({ "ok": true }));
+        }
+    }
+
+    #[tokio::test]
+    async fn health_hides_identity_unauthenticated_and_shows_when_authed() {
+        let _serial = crate::migrate::serial();
+        set_secret("api-health-test");
+        let token = mint("api-health-test", 600).unwrap();
+
+        // Unauthenticated -> exact {"ok":true}, no branding or version leaked.
+        let req = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, raw, body) =
+            read_json(router_for_port(40325).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "ok": true }));
+        assert!(!raw.contains("name"), "unauthed /health leaked name: {raw}");
+        assert!(!raw.contains("version"), "unauthed /health leaked version: {raw}");
+        assert!(!raw.contains("shardx-launcher"), "unauthed /health leaked product name: {raw}");
+
+        // Invalid Bearer -> still 200 {"ok":true} so MCP can distinguish down vs bad token.
+        let bad_auth = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(AUTHORIZATION, "Bearer invalid-token")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, raw, body) =
+            read_json(router_for_port(40325).oneshot(bad_auth).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "ok": true }));
+        assert!(!raw.contains("shardx-launcher"));
+
+        // Valid Bearer -> includes name and version.
+        let authed_req = Request::builder()
+            .uri("/health")
+            .header(HOST, "127.0.0.1:40325")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _, body) =
+            read_json(router_for_port(40325).oneshot(authed_req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "ok": true,
+                "name": "shardx-launcher",
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn media_devices_custom_preserved_across_create_folder_and_patch() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-media-devices-custom").with_config();
+
+        // Direct safe_meta_fields check: keeps media_devices_custom: true and drops unsafe/false fields.
+        let sample = json!({
+            "_meta": {
+                "gpu_preset_id": "win-a",
+                "media_devices_custom": true,
+                "id": "smuggled",
+                "temporary": true
+            }
+        });
+        let extracted = safe_meta_fields(sample.as_object().unwrap());
+        assert_eq!(
+            Value::Object(extracted),
+            json!({ "gpu_preset_id": "win-a", "media_devices_custom": true })
+        );
+        let sample_false = json!({ "_meta": { "media_devices_custom": false } });
+        assert!(safe_meta_fields(sample_false.as_object().unwrap()).is_empty());
+
+        // POST /profiles preserves _meta.media_devices_custom = true.
+        let fp_custom = json!({
+            "_meta": { "media_devices_custom": true, "id": "ignored" },
+            "navigator": { "platform": "Win32" },
+            "media_devices": { "audio_inputs": 2, "audio_outputs": 1, "video_inputs": 1 }
+        });
+        let (status, _, created) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "CustomMedia", "fingerprint": fp_custom })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id1 = created["id"].as_str().unwrap();
+        let (_, _, stored1) = authed("GET", &format!("/profiles/{id1}"), None).await;
+        assert_eq!(stored1["_meta"]["media_devices_custom"], json!(true), "{stored1}");
+
+        // POST /folders/:folder/profiles preserves _meta.media_devices_custom = true.
+        let (status, _, created_folder) = authed(
+            "POST",
+            "/folders/Media/profiles",
+            Some(json!({ "name": "FolderMedia", "fingerprint": fp_custom })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created_folder}");
+        let id2 = created_folder["id"].as_str().unwrap();
+        let (_, _, stored2) = authed("GET", &format!("/profiles/{id2}"), None).await;
+        assert_eq!(stored2["_meta"]["folder"], json!("Media"), "{stored2}");
+        assert_eq!(stored2["_meta"]["media_devices_custom"], json!(true), "{stored2}");
+
+        // PATCH /profiles/:id toggles media_devices_custom false -> true -> false.
+        let (status, _, plain) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "PlainMedia", "fingerprint": { "navigator": { "platform": "Win32" } } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plain}");
+        let id3 = plain["id"].as_str().unwrap();
+        let (_, _, before) = authed("GET", &format!("/profiles/{id3}"), None).await;
+        assert!(before["_meta"].get("media_devices_custom").is_none(), "{before}");
+
+        let (status, _, patched_on) = authed(
+            "PATCH",
+            &format!("/profiles/{id3}"),
+            Some(json!({
+                "fingerprint": {
+                    "_meta": { "media_devices_custom": true },
+                    "navigator": { "platform": "Win32" },
+                    "media_devices": { "audio_inputs": 3, "audio_outputs": 2, "video_inputs": 1 }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched_on}");
+        assert_eq!(patched_on["_meta"]["media_devices_custom"], json!(true), "{patched_on}");
+
+        let (status, _, patched_off) = authed(
+            "PATCH",
+            &format!("/profiles/{id3}"),
+            Some(json!({
+                "fingerprint": {
+                    "_meta": { "media_devices_custom": false },
+                    "navigator": { "platform": "Win32" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched_off}");
+        assert!(patched_off["_meta"].get("media_devices_custom").is_none(), "{patched_off}");
+    }
+
+    #[tokio::test]
+    async fn start_req_and_api_json_validation_return_deterministic_400_json() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-validation").with_config();
+        set_secret("api-validation-test");
+        let token = mint("api-validation-test", 600).unwrap();
+
+        let post = |path: &str, raw_body: String| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(HOST, "127.0.0.1:40325")
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(raw_body))
+                .unwrap();
+            async move { read_json(router_for_port(40325).oneshot(req).await.unwrap()).await }
+        };
+
+        // Invalid StartReq payloads (types, malformed JSON, non-object, oversized body, oversized password).
+        let oversized_body = format!(r#"{{"password":"{}"}}"#, "x".repeat(MAX_START_BODY_BYTES + 32));
+        let oversized_pw = format!(r#"{{"password":"{}"}}"#, "p".repeat(MAX_START_PASSWORD_BYTES + 16));
+        for bad in [
+            r#"{"lean":"yes"}"#.to_string(),
+            r#"{"cdp":"true"}"#.to_string(),
+            r#"{"headless":123}"#.to_string(),
+            r#"{"headless":"bogus"}"#.to_string(),
+            r#"{"password":42}"#.to_string(),
+            "{bad".to_string(),
+            "[]".to_string(),
+            oversized_body,
+            oversized_pw,
+        ] {
+            let (status, _, text, val) = post("/profiles/p1/start", bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "payload={bad} body={text}");
+            assert!(
+                val.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "expected JSON error for payload={bad}, got {text}"
+            );
+        }
+
+        // Empty and invalid payloads on required-JSON endpoints return 400 JSON.
+        for bad in ["".to_string(), "   ".to_string(), "{bad".to_string(), r#"{"name":123}"#.to_string()] {
+            let (status, _, text, val) = post("/profiles", bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "payload={bad} body={text}");
+            assert!(
+                val.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "expected JSON error for /profiles payload={bad}, got {text}"
+            );
+        }
+
+        // Optional-body endpoints reject invalid JSON/types with 400 JSON instead of swallowing them.
+        for (path, bad) in [
+            ("/templates/t1/profiles", "{bad"),
+            ("/automation/projects", r#"{"name":123}"#),
+        ] {
+            let (status, _, text, val) = post(path, bad.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path={path} body={text}");
+            assert!(
+                val.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "expected JSON error for {path}, got {text}"
+            );
+        }
     }
 }

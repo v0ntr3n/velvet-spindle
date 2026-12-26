@@ -488,13 +488,109 @@ def _seed_android_voices() -> list[dict]:
     ]
 
 
-def align_speech_default_voice(cfg: dict) -> bool:
+# Canonical Chrome remote Google TTS voice order (`local_service: False`),
+# matching Chrome's network speech synthesis extension manifest (`Google Deutsch`
+# first, `Google US English` second, etc.). Normalized lowercase with regular spaces.
+CANONICAL_GOOGLE_REMOTE_VOICES: tuple[str, ...] = (
+    "google deutsch",
+    "google us english",
+    "google uk english female",
+    "google uk english male",
+    "google español",
+    "google español de estados unidos",
+    "google français",
+    "google हिन्दी",
+    "google bahasa indonesia",
+    "google italiano",
+    "google 日本語",
+    "google 한국의",
+    "google nederlands",
+    "google polski",
+    "google português do brasil",
+    "google русский",
+    "google 普通话（中国大陆）",
+    "google 粤語（香港）",
+    "google 國語（臺灣）",
+)
+
+_CANONICAL_GOOGLE_REMOTE_RANK: dict[str, int] = {
+    name: idx for idx, name in enumerate(CANONICAL_GOOGLE_REMOTE_VOICES)
+}
+
+
+def _canonical_google_remote_rank(v: object) -> int:
+    if not isinstance(v, dict):
+        return len(CANONICAL_GOOGLE_REMOTE_VOICES)
+    raw = v.get("name")
+    if not isinstance(raw, str):
+        return len(CANONICAL_GOOGLE_REMOTE_VOICES)
+    norm = " ".join(raw.replace("\u00a0", " ").strip().split()).lower()
+    return _CANONICAL_GOOGLE_REMOTE_RANK.get(norm, len(CANONICAL_GOOGLE_REMOTE_VOICES))
+
+
+def _normalize_os_name(platform: str) -> str:
+    p = (platform or "").strip().lower()
+    if p.startswith("android") or p.startswith("linux arm"):
+        return "Android"
+    if p.startswith("linux") or p.startswith("x11"):
+        return "Linux"
+    if p.startswith("win"):
+        return "Windows"
+    if p.startswith("mac") or p in ("darwin", "osx"):
+        return "macOS"
+    return ""
+
+
+def _current_host_os() -> str:
+    if sys.platform == "win32":
+        return "Windows"
+    if sys.platform == "darwin":
+        return "macOS"
+    if sys.platform.startswith("linux"):
+        return "Linux"
+    return ""
+
+
+def profile_os_name(cfg: dict) -> str:
+    """Normalized OS name claimed by `cfg` (`"Windows" | "macOS" | "Linux" | "Android" | ""`)."""
+    if _claims_mobile(cfg):
+        return "Android"
+    nav = cfg.get("navigator") if isinstance(cfg.get("navigator"), dict) else {}
+    plat = nav.get("platform")
+    if isinstance(plat, str):
+        norm = _normalize_os_name(plat)
+        if norm:
+            return norm
+    ch = cfg.get("client_hints") if isinstance(cfg.get("client_hints"), dict) else {}
+    ch_plat = ch.get("platform")
+    if isinstance(ch_plat, str):
+        norm = _normalize_os_name(ch_plat)
+        if norm:
+            return norm
+    ua = str(nav.get("user_agent") or "").lower()
+    if "windows nt" in ua:
+        return "Windows"
+    if "macintosh" in ua:
+        return "macOS"
+    if "x11; linux" in ua:
+        return "Linux"
+    return ""
+
+
+def align_speech_default_voice(cfg: dict, *, host_os: Optional[str] = None) -> bool:
     """Align `speech.voices` with `navigator.language`:
     - Reorders the matched voice to **index 0** (ShardX `chrome.dll` ignores
       JSON `is_default` and unconditionally sets `default = (index == 0)`) and
       updates `is_default` (`True` at index 0, `False` on others).
     - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
       `en-US` -> any `en-*`.
+    - When `voices[0]["local_service"] is True`:
+      - Same-OS (`profile_os == host_os`): keeps/restores canonical Chrome remote
+        Google voice order (`Google Deutsch` first, `Google US English` second, …)
+        among `local_service: False` voices.
+      - Cross-OS (`profile_os != host_os`): promotes the locale-matched remote
+        voice to the first `local_service: False` slot so hosts that drop
+        cross-OS local voices never fall back to `Google Deutsch` as default (#81).
     - On Android / mobile profiles where `speech.voices` is absent or empty,
       seeds the full 60-entry `ANDROID_TTS_VOICES` catalog and reorders the
       matched locale to index 0 so the engine never falls back to `as_IN`."""
@@ -548,7 +644,17 @@ def align_speech_default_voice(cfg: dict) -> bool:
             return idx
         return next((i for i, v in enumerate(voices) if pred(v) and _primary_language(voice_lang(v)) == "en"), None)
 
-    target_idx = find_match(lambda _v: True)
+    profile_os = profile_os_name(cfg)
+    norm_host_os = _normalize_os_name(host_os) if host_os is not None else _current_host_os()
+    same_os_desktop = (not _claims_mobile(cfg)) and bool(profile_os and norm_host_os and profile_os == norm_host_os)
+    has_local = any(is_local(v) is True for v in voices)
+
+    if same_os_desktop and has_local:
+        target_idx = find_match(lambda v: is_local(v) is True)
+        if target_idx is None:
+            target_idx = next((i for i, v in enumerate(voices) if is_local(v) is True), None)
+    else:
+        target_idx = find_match(lambda _v: True)
     if target_idx is None:
         return populated
 
@@ -564,11 +670,28 @@ def align_speech_default_voice(cfg: dict) -> bool:
         voices.insert(0, picked)
         changed = True
 
-    # On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
-    # voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
-    # Promote the locale-matching remote voice to the first `local_service: false` slot so
-    # `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
-    if is_local(voices[0]) is True:
+    if same_os_desktop:
+        # Same-OS desktop profiles preserve local voices natively; unconditionally
+        # keep/restore canonical Chrome remote Google voice order (`Google Deutsch`
+        # first, `Google US English` second, ...) among `local_service: False`
+        # voices at `i > 0` (#110 Issue 4C).
+        remote_indices = [i for i in range(1, len(voices)) if is_local(voices[i]) is False]
+        if len(remote_indices) > 1:
+            tagged = [
+                (pos, _canonical_google_remote_rank(voices[idx]), voices[idx])
+                for pos, idx in enumerate(remote_indices)
+            ]
+            tagged.sort(key=lambda item: (item[1], item[0]))
+            if any(item[0] != pos for pos, item in enumerate(tagged)):
+                for pos, idx in enumerate(remote_indices):
+                    voices[idx] = tagged[pos][2]
+                changed = True
+    elif is_local(voices[0]) is True:
+        # On cross-OS profiles (e.g. macOS on Windows hosts), ShardX hides/drops
+        # `local_service: true` voices and assigns `default = (index == 0)` to the
+        # first `local_service: false` voice. Promote the locale-matching remote voice
+        # to the first `local_service: false` slot so `Google Deutsch [de-DE]` never
+        # leaks as default on non-German profiles (#81).
         first_remote_idx = next((i for i, v in enumerate(voices) if is_local(v) is False), None)
         if first_remote_idx is not None and first_remote_idx > 0:
             remote_match_idx = find_match(lambda v: is_local(v) is False)

@@ -85,7 +85,10 @@ test("see only: nothing starts or changes, each way says why, and the form opens
   await expect(item(page, /^Clone/)).toContainText("Needs Create in “Ads”. Ask the team’s admin.");
   await expect(item(page, /^Delete/)).toContainText("Needs Delete on this profile. Ask the team’s admin.");
   await expect(item(page, /^Pin/)).toHaveCount(0);
-  await expect(item(page, /cookies/i)).toHaveCount(0);
+  for (const name of [/^Export cookies/, /^Import cookies/]) {
+    await expect(item(page, name)).toHaveAttribute("aria-disabled", "true");
+    await expect(item(page, name)).toContainText("Needs Cookies on this profile. Ask the team’s admin.");
+  }
   await expect(item(page, /^Move to Trash/)).toHaveCount(0);
   await page.keyboard.press("Escape");
 

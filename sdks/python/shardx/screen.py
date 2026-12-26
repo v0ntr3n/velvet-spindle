@@ -98,7 +98,7 @@ def fill_window_from_screen(config: dict) -> bool:
 def real_screen_window_size(config: dict) -> Optional[Tuple[int, int]]:
     """Fitted landscape window size for `--window-size=W,H` when `--shardx-real-screen`
     is passed. Uses `window.outer_width`/`outer_height`, falling back to
-    `screen.avail_width` x `screen.avail_height - 1`."""
+    `screen.avail_width` x `screen.avail_height - 2` (`_DESKTOP_OUTER_HEIGHT_MARGIN`)."""
     win = config.get("window")
     if isinstance(win, dict):
         ow, oh = _int(win.get("outer_width")), _int(win.get("outer_height"))

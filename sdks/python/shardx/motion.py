@@ -23,7 +23,44 @@ pointer command, and one that does not refuses every finger command.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import asyncio
+import inspect
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return min(max(v, lo), hi)
+
+
+def _pick_off_target(
+    target_x: Optional[float],
+    target_y: Optional[float],
+    vw: float,
+    vh: float,
+) -> Tuple[float, float]:
+    w = float(vw) if math.isfinite(vw) and vw > 0.0 else 1280.0
+    h = float(vh) if math.isfinite(vh) and vh > 0.0 else 800.0
+    max_x = max(w - 1.0, 1.0)
+    max_y = max(h - 1.0, 1.0)
+
+    def clamp_pt(px: float, py: float) -> Tuple[float, float]:
+        return (_clamp(px, 1.0, max_x), _clamp(py, 1.0, max_y))
+
+    ox1 = clamp_pt(w * 0.12, h * 0.12)
+    if target_x is None or target_y is None or not (math.isfinite(target_x) and math.isfinite(target_y)):
+        return ox1
+
+    def dist_ok(pt: Tuple[float, float]) -> bool:
+        return math.hypot(target_x - pt[0], target_y - pt[1]) >= 40.0
+
+    if dist_ok(ox1):
+        return ox1
+    ox2 = clamp_pt(w * 0.85, h * 0.85)
+    if dist_ok(ox2):
+        return ox2
+    corners = ((1.0, 1.0), (max_x, 1.0), (1.0, max_y), (max_x, max_y))
+    return max(corners, key=lambda c: math.hypot(target_x - c[0], target_y - c[1]))
 
 
 class Motion:
@@ -31,6 +68,8 @@ class Motion:
 
     def __init__(self, session: Any) -> None:
         self._session = session
+        self._pointer_pos: Optional[Tuple[float, float]] = None
+        self._pointer_lock: Optional[asyncio.Lock] = None
 
     @classmethod
     async def attach(cls, page: Any) -> "Motion":
@@ -50,10 +89,75 @@ class Motion:
             )
         return cls(await page.new_cdp_session())
 
+    @classmethod
+    def from_cdp(cls, cdp: Any) -> "Motion":
+        """Wrap an existing CDP transport such as ``StealthCdp`` or a ``CDPSession``."""
+        return cls(cdp)
+
     async def _call(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        return await self._session.send(method, params or {}) or {}
+        res = self._session.send(method, params or {})
+        if inspect.isawaitable(res):
+            res = await res
+        return res or {}
+
+    def _get_pointer_lock(self) -> asyncio.Lock:
+        if self._pointer_lock is None:
+            self._pointer_lock = asyncio.Lock()
+        return self._pointer_lock
+
+    async def _viewport_dimensions(self) -> Tuple[float, float]:
+        try:
+            m = await self._call("Page.getLayoutMetrics", {})
+            if isinstance(m, dict):
+                v = (
+                    m.get("cssVisualViewport")
+                    or m.get("visualViewport")
+                    or m.get("cssLayoutViewport")
+                    or m.get("layoutViewport")
+                )
+                if isinstance(v, dict):
+                    vw = float(v.get("clientWidth") or 0.0)
+                    vh = float(v.get("clientHeight") or 0.0)
+                    if math.isfinite(vw) and vw > 0.0 and math.isfinite(vh) and vh > 0.0:
+                        return (vw, vh)
+        except Exception:
+            pass
+        return (1280.0, 800.0)
+
+    async def _ensure_pointer_locked(
+        self,
+        off_target: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[float, float]:
+        if self._pointer_pos is not None:
+            return self._pointer_pos
+        vw, vh = await self._viewport_dimensions()
+        tx = off_target[0] if off_target is not None else None
+        ty = off_target[1] if off_target is not None else None
+        ox, oy = _pick_off_target(tx, ty, vw, vh)
+        await self._call("Motion.createPointer", {"x": ox, "y": oy})
+        self._pointer_pos = (ox, oy)
+        return (ox, oy)
 
     # ---- pointer ----
+
+    @property
+    def pointer_pos(self) -> Optional[Tuple[float, float]]:
+        """Currently tracked pointer coordinates ``(x, y)`` for this instance, or ``None``."""
+        return self._pointer_pos
+
+    async def ensure_pointer(
+        self,
+        off_target: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[float, float]:
+        """Ensure the per-instance ``Motion`` pointer exists (one-time ``Motion.createPointer``).
+
+        When uninitialized, picks an off-target position inside the viewport
+        (>= 40px from ``off_target``, or near the viewport origin if omitted).
+        Subsequent calls reuse the existing pointer without sending another
+        ``Motion.createPointer``.
+        """
+        async with self._get_pointer_lock():
+            return await self._ensure_pointer_locked(off_target)
 
     async def create_pointer(
         self,
@@ -69,15 +173,22 @@ class Motion:
             p["paceScale"] = pace_scale
         if seed is not None:
             p["seed"] = seed
-        await self._call("Motion.createPointer", p)
+        async with self._get_pointer_lock():
+            await self._call("Motion.createPointer", p)
+            self._pointer_pos = (float(x), float(y))
 
     async def glide_to(self, x: float, y: float, target_width: Optional[float] = None) -> float:
-        """Move along a human trajectory. ``target_width`` is the element's real
-        width; it feeds Fitts's law, so a small target genuinely takes longer."""
+        """Move along a human trajectory, creating the pointer once off-target if uninitialized.
+        ``target_width`` is the element's real width; it feeds Fitts's law, so a small target
+        genuinely takes longer."""
         p: Dict[str, Any] = {"x": x, "y": y}
         if target_width is not None:
             p["targetWidth"] = target_width
-        return (await self._call("Motion.glideTo", p)).get("durationMs", 0.0)
+        async with self._get_pointer_lock():
+            await self._ensure_pointer_locked((float(x), float(y)))
+            dur = (await self._call("Motion.glideTo", p)).get("durationMs", 0.0)
+            self._pointer_pos = (float(x), float(y))
+            return dur
 
     async def tap(self, button: str = "left", click_count: int = 1) -> float:
         """Press and release where the pointer already is."""
@@ -91,11 +202,16 @@ class Motion:
         target_width: Optional[float] = None,
         button: str = "left",
     ) -> float:
-        """Press here, travel with the button held, release there."""
+        """Press here, travel with the button held, release there (creates pointer
+        once off-target if uninitialized)."""
         p: Dict[str, Any] = {"x": x, "y": y, "button": button}
         if target_width is not None:
             p["targetWidth"] = target_width
-        return (await self._call("Motion.dragTo", p)).get("durationMs", 0.0)
+        async with self._get_pointer_lock():
+            await self._ensure_pointer_locked((float(x), float(y)))
+            dur = (await self._call("Motion.dragTo", p)).get("durationMs", 0.0)
+            self._pointer_pos = (float(x), float(y))
+            return dur
 
     async def wheel(self, delta_y: float, delta_x: Optional[float] = None) -> float:
         """Scroll under the pointer with the device the profile's platform
@@ -121,7 +237,9 @@ class Motion:
         return (await self._call("Motion.pressKey", p)).get("durationMs", 0.0)
 
     async def destroy_pointer(self) -> None:
-        await self._call("Motion.destroyPointer")
+        async with self._get_pointer_lock():
+            await self._call("Motion.destroyPointer")
+            self._pointer_pos = None
 
     # ---- touch (phone profiles only) ----
     #
@@ -209,7 +327,12 @@ class Motion:
         return await self._call("Motion.setOrientation", p)
 
     async def detach(self) -> None:
+        detach_fn = getattr(self._session, "detach", None)
+        if not callable(detach_fn):
+            return
         try:
-            await self._session.detach()
+            res = detach_fn()
+            if inspect.isawaitable(res):
+                await res
         except Exception:
             pass

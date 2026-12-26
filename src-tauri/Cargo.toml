@@ -144,5 +144,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",    # free disk space before an engine update unpacks
     "Wdk_System_Threading",        # a process's command line: browser or helper
     "Win32_UI_WindowsAndMessaging", # Stop's WM_CLOSE to a browser's windows, shown or not
+    "Win32_UI_Input_KeyboardAndMouse", # SendInput, KEYEVENTF_SCANCODE, MapVirtualKeyW, VkKeyScanW
+    "Win32_Graphics_Gdi",          # ClientToScreen
 ] }
 

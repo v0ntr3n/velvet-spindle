@@ -21,11 +21,14 @@ import {
   Runtime,
   ShardX,
   alignSpeechDefaultVoice,
+  buildLaunchArgs,
   claimsWindows10,
   defaultScreenModeFor,
   engineConfig,
   geoCheckVia,
   hostLocaleFrom,
+  hostScreenScale,
+  hostScreenSize,
   isReachableRelayIp,
   normalizePlatform,
   prewarmGpuShaderCache,
@@ -337,4 +340,283 @@ test("fail-soft Widevine launcher auto-staging and GPU shader cache pre-warm", (
   assert.equal(readFileSync(join(udd, "Default", "DawnWebGPUCache", "blob.bin"), "utf8"), "shader-1");
   assert.equal(readFileSync(join(udd, "GPUPersistentCache", "existing.bin"), "utf8"), "keep-me");
   assert.equal(existsSync(join(udd, "GPUPersistentCache", "blob.bin")), false);
+});
+
+test("buildLaunchArgs never emits --shardx-webrtc-public-ip in tcp_only proxy launches", () => {
+  const win = new Profile({ navigator: { platform: "Windows" } }, "webrtc-1");
+  const args = buildLaunchArgs({
+    profile: win,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { webrtc: "tcp_only", webrtcPublicIp: "203.0.113.42" },
+    useRealScreen: false,
+    useRealGpu: false,
+    proxyArg: "socks5://127.0.0.1:1080",
+    quicEnabled: false,
+    webrtcMode: "tcp_only",
+    webrtcPublicIp: "203.0.113.42",
+  });
+  assert.ok(args.includes("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+  assert.ok(args.includes("--shardx-webrtc-policy=tcp_only"));
+  assert.ok(args.includes("--disable-quic"));
+  assert.equal(args.some((a) => a.startsWith("--shardx-webrtc-public-ip")), false);
+});
+
+test("buildLaunchArgs emits --force-device-scale-factor for integer/fractional DPR and honors extraArgs override", () => {
+  const cases = [
+    [1, "--force-device-scale-factor=1"],
+    [2, "--force-device-scale-factor=2"],
+    [1.25, "--force-device-scale-factor=1.25"],
+    [2.8125, "--force-device-scale-factor=2.8125"],
+  ];
+  for (const [dpr, expected] of cases) {
+    const p = new Profile({
+      navigator: { platform: "Windows" },
+      screen: { width: 1920, height: 1080, device_pixel_ratio: dpr },
+    }, `dpr-${dpr}`);
+    const args = buildLaunchArgs({
+      profile: p,
+      fpFile: "/tmp/fp.json",
+      udd: "/tmp/udd",
+      opts: {},
+      useRealScreen: false,
+      useRealGpu: false,
+      webrtcMode: "auto",
+    });
+    assert.ok(args.includes(expected), `expected ${expected} in ${args.join(" ")}`);
+  }
+
+  // Non-positive, non-finite, or missing DPR omits the flag.
+  for (const bad of [0, -1.25, Number.NaN, Number.POSITIVE_INFINITY, undefined]) {
+    const p = new Profile({
+      navigator: { platform: "Windows" },
+      screen: bad === undefined ? { width: 1920, height: 1080 } : { width: 1920, height: 1080, device_pixel_ratio: bad },
+    }, "dpr-bad");
+    const args = buildLaunchArgs({
+      profile: p,
+      fpFile: "/tmp/fp.json",
+      udd: "/tmp/udd",
+      opts: {},
+      useRealScreen: false,
+      useRealGpu: false,
+      webrtcMode: "auto",
+    });
+    assert.equal(args.some((a) => a.startsWith("--force-device-scale-factor")), false);
+  }
+
+  // Explicit extraArgs override prevents duplicate emission (both `=value` and separate-arg forms).
+  const p = new Profile({
+    navigator: { platform: "macOS" },
+    screen: { width: 1710, height: 1112, device_pixel_ratio: 2 },
+  }, "dpr-override");
+  for (const extraArgs of [["--force-device-scale-factor=1.5"], ["--force-device-scale-factor", "1.5"]]) {
+    const args = buildLaunchArgs({
+      profile: p,
+      fpFile: "/tmp/fp.json",
+      udd: "/tmp/udd",
+      opts: { extraArgs },
+      useRealScreen: false,
+      useRealGpu: false,
+      webrtcMode: "auto",
+    });
+    assert.equal(
+      args.filter((a) => a === "--force-device-scale-factor" || a.startsWith("--force-device-scale-factor=")).length,
+      1,
+    );
+    assert.equal(args.includes("--force-device-scale-factor=2"), false);
+  }
+});
+
+test("engineConfig omits media_devices on same-OS desktop unless customized, and keeps it on cross-OS/mobile", () => {
+  const md = { audio_input_count: 1, audio_output_count: 1, video_input_count: 1 };
+
+  // Same-OS desktop without _meta.media_devices_custom omits media_devices (source stays intact).
+  const winSame = {
+    navigator: { platform: "Win32" },
+    media_devices: { ...md },
+  };
+  const winOut = engineConfig(winSame, "Windows");
+  assert.equal("media_devices" in winOut, false);
+  assert.deepEqual(winSame.media_devices, md, "source config must not be mutated");
+
+  // Same-OS desktop with _meta.media_devices_custom === true preserves media_devices.
+  const winCustom = {
+    _meta: { media_devices_custom: true },
+    navigator: { platform: "Windows" },
+    media_devices: { ...md },
+  };
+  const winCustomOut = engineConfig(winCustom, "Windows");
+  assert.equal("_meta" in winCustomOut, false);
+  assert.deepEqual(winCustomOut.media_devices, md);
+
+  // Cross-OS desktop preserves media_devices.
+  const macOnWin = {
+    navigator: { platform: "MacIntel" },
+    media_devices: { ...md },
+  };
+  assert.deepEqual(engineConfig(macOnWin, "Windows").media_devices, md);
+  assert.equal("media_devices" in engineConfig(macOnWin, "macOS"), false);
+
+  // Mobile/Android profile preserves media_devices even on Linux/Windows hosts.
+  const android = {
+    navigator: { platform: "Linux armv81", user_agent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" },
+    client_hints: { mobile: true, platform: "Android" },
+    media_devices: { ...md },
+  };
+  assert.deepEqual(engineConfig(android, "Linux").media_devices, md);
+  assert.deepEqual(engineConfig(android, "Windows").media_devices, md);
+});
+
+test("hostScreenSize and hostScreenScale return DPI-aware CSS dimensions on Windows", () => {
+  if (process.platform !== "win32") return;
+  const size = hostScreenSize();
+  const scale = hostScreenScale();
+  assert.ok(size !== null && size[0] > 0 && size[1] > 0, `unexpected hostScreenSize: ${JSON.stringify(size)}`);
+  assert.ok(scale !== null && Number.isFinite(scale) && scale > 0, `unexpected hostScreenScale: ${scale}`);
+});
+
+test("buildLaunchArgs wires busPort, busToken, and syncProfile with port bounds validation", () => {
+  const p = new Profile({ navigator: { platform: "Windows" } }, "prof-123");
+  const full = buildLaunchArgs({
+    profile: p,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { busPort: 41234, busToken: "secret-tok", syncProfile: "sync-alias" },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+  });
+  assert.ok(full.includes("--shardx-bus=127.0.0.1:41234"));
+  assert.ok(full.includes("--shardx-bus-token=secret-tok"));
+  assert.ok(full.includes("--shardx-sync-profile=sync-alias"));
+
+  // Empty/omitted busToken and syncProfile fall back to "" and profile.id.
+  const defaults = buildLaunchArgs({
+    profile: p,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { busPort: 65535, syncProfile: "" },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+  });
+  assert.ok(defaults.includes("--shardx-bus=127.0.0.1:65535"));
+  assert.ok(defaults.includes("--shardx-bus-token="));
+  assert.ok(defaults.includes("--shardx-sync-profile=prof-123"));
+
+  // Invalid or out-of-range busPort omits all --shardx-bus* flags.
+  for (const badPort of [0, -1, 65536, 1.5, Number.NaN, undefined]) {
+    const args = buildLaunchArgs({
+      profile: p,
+      fpFile: "/tmp/fp.json",
+      udd: "/tmp/udd",
+      opts: { busPort: badPort, busToken: "tok", syncProfile: "sp" },
+      useRealScreen: false,
+      useRealGpu: false,
+      webrtcMode: "auto",
+    });
+    assert.equal(args.some((a) => a.startsWith("--shardx-bus")), false, String(badPort));
+    assert.equal(args.some((a) => a.startsWith("--shardx-sync-profile")), false, String(badPort));
+  }
+});
+
+test("engineConfig and sanitizeFingerprintConfig parity: media_devices_custom, ui_language, and speech.voices edge cases", () => {
+  const md = { audio_input_count: 2, audio_output_count: 1, video_input_count: 1 };
+
+  // Non-boolean truthy string or false _meta.media_devices_custom must NOT preserve media_devices on same-OS desktop.
+  for (const val of [false, "true", 1, null]) {
+    const out = engineConfig({
+      _meta: { media_devices_custom: val },
+      ui_language: "PROFILE",
+      navigator: { platform: "Win32", language: "en-US" },
+      media_devices: { ...md },
+    }, "Windows");
+    assert.equal("media_devices" in out, false, `val=${String(val)}`);
+    assert.equal("ui_language" in out, false, "case-sensitive ui_language !== 'profile'");
+    assert.equal("_meta" in out, false);
+  }
+
+  // client_hints.mobile: true alone marks mobile and preserves media_devices on any host.
+  const tablet = engineConfig({
+    client_hints: { mobile: true },
+    ui_language: "profile",
+    navigator: { language: "auto" },
+    media_devices: { ...md },
+    speech: { voices: [] },
+  }, "Linux");
+  assert.deepEqual(tablet.media_devices, md);
+  assert.equal(tablet.ui_language, "profile");
+  assert.equal(tablet.navigator.language, "auto");
+  assert.equal(tablet.speech.voices.length, 60);
+  assert.equal(tablet.speech.voices[0].lang, "en-US");
+  assert.equal(tablet.speech.voices[0].is_default, true);
+
+  // Idempotency + legacy BCP-47 + duplicate is_default cleanup via engineConfig.
+  const legacySpeech = {
+    navigator: { platform: "Win32", language: "iw-IL" },
+    speech: {
+      voices: [
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: true },
+        { name: "Hebrew Voice", lang: "he-IL", local_service: true, is_default: true },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      ],
+    },
+  };
+  const aligned = engineConfig(legacySpeech, "Windows");
+  assert.equal(aligned.speech.voices[0].lang, "he-IL");
+  assert.equal(aligned.speech.voices[0].is_default, true);
+  assert.equal(aligned.speech.voices[1].is_default, false);
+  assert.equal(aligned.speech.voices[2].is_default, false);
+  assert.deepEqual(engineConfig(aligned, "Windows"), aligned);
+});
+
+test("buildLaunchArgs parity across all 7 required flags", () => {
+  const win = new Profile({
+    navigator: { platform: "Windows" },
+    screen: { device_pixel_ratio: 1.25 },
+  }, "prof-r29");
+  const args = buildLaunchArgs({
+    profile: win,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: {
+      busPort: 9123,
+      busToken: "tok-9123",
+      syncProfile: "sync-9123",
+      extraArgs: ["--disable-features=TranslateUI"],
+    },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+    x11: true,
+  });
+  assert.ok(args.includes("--no-first-run"));
+  assert.ok(args.includes("--shardx-bus=127.0.0.1:9123"));
+  assert.ok(args.includes("--shardx-bus-token=tok-9123"));
+  assert.ok(args.includes("--shardx-sync-profile=sync-9123"));
+  assert.ok(args.includes("--force-device-scale-factor=1.25"));
+  assert.ok(args.includes("--ozone-platform=x11"));
+  assert.equal(args.at(-1), "--disable-features=TranslateUI,WebGPUService");
+
+  // extraArgs --ozone-platform overrides x11 default; WebGPU limits skip WebGPUService.
+  const webgpuProf = new Profile({
+    navigator: { platform: "Windows" },
+    webgpu: { limits: { maxBufferSize: 1024 } },
+    screen: { device_pixel_ratio: 2.0 },
+  }, "prof-wgpu");
+  const args2 = buildLaunchArgs({
+    profile: webgpuProf,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { extraArgs: ["--ozone-platform=wayland"] },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+    x11: true,
+  });
+  assert.ok(args2.includes("--no-first-run"));
+  assert.ok(args2.includes("--force-device-scale-factor=2"));
+  assert.equal(args2.includes("--ozone-platform=x11"), false);
+  assert.ok(args2.includes("--ozone-platform=wayland"));
+  assert.equal(args2.some((a) => a.includes("WebGPUService")), false);
 });

@@ -13,5 +13,5 @@ test("after the first-run download, the Template row lists the fingerprint libra
   await expect(form.getByRole("textbox", { name: "Name" })).toHaveValue(/./);
   await form.getByRole("tab", { name: "Fingerprint" }).click();
   await form.getByRole("combobox", { name: "Fingerprint", exact: true }).click();
-  await expect(page.getByRole("option", { name: /^macOS 14, Apple M1/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /^(?:macOS 14, Apple M1|Windows 11, NVIDIA RTX 3060)/ })).toBeVisible();
 });

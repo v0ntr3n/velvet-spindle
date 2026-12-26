@@ -254,8 +254,8 @@ async with sdk.session(profile) as browser:
     # Motion acts on a page's widget, so it attaches to a page.
     motion = await Motion.attach(page)
 
-    # desktop profile
-    await motion.create_pointer(20, 20)
+    # desktop profile (or let glide_to/ensure_pointer initialize off-target once)
+    await motion.ensure_pointer((640, 360))
     await motion.glide_to(640, 360, target_width=220)   # the field's real width
     await motion.tap()
     await motion.enter_text("hello there")
@@ -399,18 +399,47 @@ async with sdk.session(
     ...
 ```
 
-## Advanced: raw launch without patchright
+## Advanced: raw launch & `StealthCdp` without patchright
 
-If you'd rather drive the browser with a different CDP client (raw
-`pychrome`, `pyppeteer`, your own WebSocket), skip `session()` and use
-`launch()` directly:
+`import shardx`, `StealthCdp`, and `Motion.from_cdp` work cleanly even when
+`patchright` is not installed. Launch with `cdp=True` and drive the engine
+with `StealthCdp` (enables only `Page` persistently — zero `Runtime.enable`,
+zero persistent `DOM.enable`):
 
 ```python
+from shardx import ShardX, StealthCdp, Motion
+
+sdk = ShardX()
 profile = sdk.create_profile("win-rtx4060")
 sess = sdk.launch(profile, proxy="socks5://...", cdp=True)
-print(sess.cdp_url)        # ws://127.0.0.1:54113/devtools/browser/c0a3…
-# … drive it yourself …
-sess.stop()
+try:
+    with StealthCdp.connect(sess.cdp_url) as cdp:
+        cdp.navigate("https://example.com")
+        cdp.wait_for_load()  # waits purely on Page.* events (zero Runtime.enable)
+
+        # Multi-step DOM queries share one DOM.enable -> query -> DOM.disable scope:
+        with cdp.dom():
+            doc = cdp.send("DOM.getDocument", {})
+
+        motion = Motion.from_cdp(cdp)
+        await motion.ensure_pointer((320, 240))  # one-time off-target createPointer
+        await motion.glide_to(320, 240, target_width=120)
+        await motion.tap()
+finally:
+    sess.stop()
+```
+
+`launch()` / `session()` also accept sync-bus options for attaching the engine
+to a local ShardX control bus:
+
+```python
+sess = sdk.launch(
+    profile,
+    cdp=True,
+    bus_port=41234,           # emits --shardx-bus=127.0.0.1:41234
+    bus_token="secret-token", # emits --shardx-bus-token=secret-token
+    sync_profile=profile.id,  # emits --shardx-sync-profile=<id> (defaults to profile.id)
+)
 ```
 
 `launch()` does the same pre-launch pipeline (auto-resolve, screen

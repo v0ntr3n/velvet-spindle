@@ -20,12 +20,13 @@ import { connect } from "node:net";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-import { alignSpeechDefaultVoice, hasAutoFields, resolveAutoFields } from "./autoResolve.js";
-import { geoCheckVia, type GeoInfo } from "./geo.js";
-import { Profile, userDataDir, adoptLibraryFields, applyAppleWebGpuFeatures, applyChromeBrand, applyEngineVersion, applyRealGpu } from "./profile.js";
+import { alignSpeechDefaultVoice, hasAutoFields, profileOsName, resolveAutoFields } from "./autoResolve.js";
+import { type GeoInfo } from "./geo.js";
+import { hostOsName } from "./host.js";
+import { Profile, userDataDir, adoptLibraryFields, applyAppleWebGpuFeatures, applyChromeBrand, applyEngineVersion, applyRealGpu, configClaimsMobile } from "./profile.js";
 import { checksProxyRoots } from "./engineCaps.js";
 import { parseProxy, probeProxy, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach, type ParsedProxy } from "./proxy.js";
-import { settlePlatformVersion } from "./randomize.js";
+import { normalizePlatform, settlePlatformVersion } from "./randomize.js";
 import { defaultLauncherConfigDir, waitProfileReleased, type Runtime } from "./runtime.js";
 import { sanitizeFingerprintConfig } from "./sanitize.js";
 import { applyScreenStrategy, defaultScreenModeFor, realScreenWindowSize, type ScreenStrategy } from "./screen.js";
@@ -104,17 +105,33 @@ function applyNoiseSeeds(config: Record<string, unknown>, id: string): void {
 
 /**
  * The profile config as the engine reads it, mirroring `engine_config()` in
- * `src-tauri/src/launch.rs`: strips `_meta`, strips `ui_language` unless
- * explicitly `"profile"`, and runs `sanitizeFingerprintConfig()`. Returns a
- * deep clone without mutating `config`.
+ * `src-tauri/src/launch.rs`: strips `_meta`, omits `media_devices` on same-OS
+ * desktop launches unless `_meta.media_devices_custom === true` (so Chromium
+ * uses native OS enumeration), strips `ui_language` unless explicitly
+ * `"profile"`, and runs `sanitizeFingerprintConfig()`. Returns a deep clone
+ * without mutating `config`.
  */
-export function engineConfig(config: Record<string, unknown>): Record<string, unknown> {
+export function engineConfig(
+  config: Record<string, unknown>,
+  hostOs: string = hostOsName(),
+): Record<string, unknown> {
   const raw = JSON.parse(JSON.stringify(config)) as Record<string, unknown>;
+  const meta = raw["_meta"];
+  const mediaDevicesCustom = Boolean(
+    meta && typeof meta === "object" && !Array.isArray(meta)
+    && (meta as Record<string, unknown>)["media_devices_custom"] === true,
+  );
   delete raw["_meta"];
+  const profileOs = profileOsName(raw);
+  const normHostOs = normalizePlatform(hostOs);
+  const isMobile = configClaimsMobile(raw) || profileOs === "Android";
+  if (!isMobile && profileOs && normHostOs && profileOs === normHostOs && !mediaDevicesCustom) {
+    delete raw["media_devices"];
+  }
   if (raw["ui_language"] !== "profile") {
     delete raw["ui_language"];
   }
-  sanitizeFingerprintConfig(raw);
+  sanitizeFingerprintConfig(raw, hostOs);
   return raw;
 }
 
@@ -227,6 +244,7 @@ export interface LaunchOptions {
   realGpu?: boolean;
   env?: Record<string, string>;
   webrtc?: WebRtcMode;
+  /** @deprecated Ignored — `--shardx-webrtc-public-ip` is no longer emitted because it causes fabricated `srflx` candidates for `.invalid` STUN hosts. */
   webrtcPublicIp?: string;
   /** Override the UDP-probe auto-decision. */
   quic?: boolean;
@@ -240,6 +258,12 @@ export interface LaunchOptions {
   probeTimeoutMs?: number;
   /** Custom user-data-dir root. Defaults to ./shardx-profiles/<id>/. */
   userDataDir?: string;
+  /** Loopback sync-bus port (`1..=65535`) emitted as `--shardx-bus=127.0.0.1:<port>`. */
+  busPort?: number;
+  /** Shared secret token emitted as `--shardx-bus-token=<token>` when `busPort` is set. */
+  busToken?: string;
+  /** Sync profile identifier emitted as `--shardx-sync-profile=<id>` when `busPort` is set (defaults to `profile.id`). */
+  syncProfile?: string;
 }
 
 export interface BuildLaunchArgsInput {
@@ -281,6 +305,17 @@ function mergeDisableFeature(argv: string[], feature: string): void {
   argv[idx] = `--disable-features=${existing.join(",")}`;
 }
 
+/** Format `screen.device_pixel_ratio` cleanly (e.g. `1`, `1.25`, `2`, `2.8125`) when finite and > 0. */
+function formatDeviceScaleFactor(config: Record<string, unknown>): string | null {
+  const scr = config["screen"];
+  if (!scr || typeof scr !== "object" || Array.isArray(scr)) return null;
+  const raw = (scr as Record<string, unknown>)["device_pixel_ratio"];
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return null;
+  const s = raw.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  if (!s || s === "0" || s === "-0") return String(raw);
+  return s;
+}
+
 /** Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`. */
 export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
   const { profile, fpFile, udd, opts, useRealScreen, useRealGpu } = input;
@@ -311,6 +346,12 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
       if (winSize) argv.push(`--window-size=${winSize[0]},${winSize[1]}`);
     }
   }
+  // Keep JS devicePixelRatio, ResizeObserver devicePixelContentBoxSize, and
+  // HTTP Accept-CH: DPR / Sec-CH-DPR consistent with the profile's DPR.
+  if (!extra.some((a) => a === "--force-device-scale-factor" || a.startsWith("--force-device-scale-factor="))) {
+    const dpr = formatDeviceScaleFactor(profile.config);
+    if (dpr) argv.push(`--force-device-scale-factor=${dpr}`);
+  }
   if (input.proxyArg) {
     argv.push(`--proxy-server=${input.proxyArg}`);
     if (input.proxyTlsFlags?.length) argv.push(...input.proxyTlsFlags);
@@ -326,7 +367,6 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
       "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
       "--shardx-webrtc-policy=tcp_only",
     );
-    if (input.webrtcPublicIp) argv.push(`--shardx-webrtc-public-ip=${input.webrtcPublicIp}`);
   }
   if (opts.cdp) {
     // Gates the Motion domain, which every synthesised click and keystroke
@@ -337,6 +377,11 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
     // omitted so web pages cannot connect cross-origin to the ephemeral CDP port
     // while local CDP clients (no Origin header) still connect cleanly.
     argv.push("--remote-debugging-port=0", "--shardx-automation");
+  }
+  if (typeof opts.busPort === "number" && Number.isInteger(opts.busPort) && opts.busPort >= 1 && opts.busPort <= 65535) {
+    argv.push(`--shardx-bus=127.0.0.1:${opts.busPort}`);
+    argv.push(`--shardx-bus-token=${opts.busToken ?? ""}`);
+    argv.push(`--shardx-sync-profile=${opts.syncProfile && opts.syncProfile.length > 0 ? opts.syncProfile : profile.id}`);
   }
   if (opts.headless) {
     argv.push("--headless=new");
@@ -527,19 +572,6 @@ export class Browser {
       join(defaultLauncherConfigDir(), "gpu-shader-cache"),
     ]);
 
-    let webrtcPublicIp: string | undefined;
-    if (webrtcMode === "tcp_only") {
-      // Engine spoofs the public side of ICE candidates with this IP.
-      // Match the launcher: ALWAYS resolve when proxy is bound — relying
-      // on `geo` from auto-resolve only works when the profile has auto
-      // sentinels, otherwise the engine falls back to the host IP.
-      let ip = opts.webrtcPublicIp ?? geo?.ip;
-      if (!ip && route) {
-        try { ip = (await geoCheckVia(route)).ip || undefined; } catch { /* leave undefined */ }
-      }
-      webrtcPublicIp = ip;
-    }
-
     const spawnEnv = buildBrowserEnv(profile.config, process.env, opts.env);
     const x11 = process.platform === "linux" && Boolean(spawnEnv["DISPLAY"]);
     const cdpMarker = join(udd, "DevToolsActivePort");
@@ -556,7 +588,6 @@ export class Browser {
       proxyTlsFlags: parsed && useTls ? proxyTlsArgs(this.runtime.proxyTlsStickyPath) : undefined,
       quicEnabled,
       webrtcMode,
-      webrtcPublicIp,
       x11,
     });
 

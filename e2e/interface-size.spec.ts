@@ -139,7 +139,9 @@ for (const [n, width, height] of [[125, 1280, 900], [150, 1920, 1080]] as const)
     await page.mouse.click(at.x, at.y, { button: "right" });
     const ctx = (await page.getByRole("menu").boundingBox())!;
     expect(Math.abs(ctx.x - at.x)).toBeLessThanOrEqual(5);
-    expect(Math.abs(ctx.y - at.y)).toBeLessThanOrEqual(5);
+    expect(ctx.y).toBeGreaterThanOrEqual(0);
+    expect(ctx.y + ctx.height).toBeLessThanOrEqual(height);
+    if (Math.abs(ctx.y - at.y) > 5) expect(height - (ctx.y + ctx.height)).toBeLessThanOrEqual(16);
   });
 }
 

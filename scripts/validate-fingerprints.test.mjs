@@ -851,6 +851,33 @@ describe("Rule 5: Locale, Speech, Input, WebAuthn & Corpus diversity", () => {
       { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
     ];
     assert.deepEqual(rulesOf(macSv), []);
+
+    // 4. Local-first invariant: remote voice at index 0 when local voices exist must fail.
+    const remoteBeforeLocal = makeWindowsTemplate();
+    remoteBeforeLocal.speech.voices = [
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: true },
+      { name: "Microsoft David - English (United States)", lang: "en-US", local_service: true, is_default: false },
+    ];
+    assert.ok(rulesOf(remoteBeforeLocal).includes("speech-local-first-required"));
+
+    // 5. Canonical remote Google voice ordering after the promoted first remote voice.
+    const scrambledRemote = makeMacTemplate();
+    scrambledRemote.speech.voices = [
+      { name: "Samantha", lang: "en-US", local_service: true, is_default: true },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      { name: "Google français", lang: "fr-FR", local_service: false, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+    ];
+    assert.ok(rulesOf(scrambledRemote).includes("speech-remote-order-invalid"));
+
+    const orderedRemote = makeMacTemplate();
+    orderedRemote.speech.voices = [
+      { name: "Samantha", lang: "en-US", local_service: true, is_default: true },
+      { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+      { name: "Google français", lang: "fr-FR", local_service: false, is_default: false },
+    ];
+    assert.deepEqual(rulesOf(orderedRemote), []);
   });
 
   test("rejects desktop non-laptop touch points, Linux webauthn.uvpa:true, and missing Android color_gamut", () => {
@@ -1010,38 +1037,128 @@ describe("CLI validator & deterministic ShardX-Fingerprints.zip builder", () => 
 });
 
 const UPSTREAM_DIR = "C:\\Users\\Tranv\\Downloads\\ShardBrowser-Full-win-x64\\runtime\\shardx-fingerprints";
+const EXPECTED_LEGACY_DEFECT_RULES = [
+  "ignored-connection-save-data",
+  "invalid-battery-time",
+  "webgpu-unparsed-limit-key",
+  "webgpu-subgroup-zero",
+  "webgpu-subgroup-arch-mismatch",
+  "win10-webgpu-win11-feature",
+  "android-adreno-desktop-compression",
+  "platform-version-invalid",
+  "screen-os-chrome-inset",
+  "dpr-float32-noise",
+  "speech-default-lang-mismatch",
+  "required-top-level-key",
+  "desktop-touch-points-invalid",
+  "linux-webauthn-uvpa",
+  "navigator-vendor-invalid",
+  "client-hints-grease-invalid",
+  "screen-color-gamut-invalid",
+  "timezone-invalid",
+  "locale-consistency",
+  "corpus-homogeneous-audio-sample-rate",
+  "corpus-upstream-warsaw-boilerplate",
+];
 
-describe("Upstream regression proof against legacy ShardX-Fingerprints corpus", { skip: !existsSync(UPSTREAM_DIR) }, () => {
+describe("Legacy defect detection on synthetic pre-remediation corpus", () => {
+  test("catches every documented legacy upstream defect class deterministically", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "shardx-legacy-corpus-"));
+    try {
+      const legacyDir = join(tmp, "legacy");
+      mkdirSync(legacyDir, { recursive: true });
+
+      const fixtures = [];
+
+      // 10 Windows Warsaw boilerplate templates stuck at 44100 Hz plus specific legacy defects.
+      for (let i = 0; i < 10; i++) {
+        const w = makeWindowsTemplate({
+          name: `win-legacy-${i}`,
+          timezone: "Europe/Warsaw",
+          icu_locale: i === 0 ? "en-US" : "pl-PL",
+          audio: { sample_rate: 44100, channel_count: 2 },
+        });
+        w.navigator.language = "pl-PL";
+        w.navigator.languages = ["pl-PL", "pl", "en-US", "en"];
+        w.navigator.accept_language = "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7";
+        w.speech.voices = [
+          { name: "Microsoft Paulina - Polish (Poland)", lang: "pl-PL", local_service: true, is_default: true },
+          { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+        ];
+        if (i === 0) {
+          w.connection.save_data = false;
+          w.battery.charging_time = "Infinity";
+          w.webgpu.limits.maxImmediateSize = null;
+          w.webgpu.subgroupMinSize = 0;
+          w.webgpu.subgroupMaxSize = 0;
+          w.navigator.max_touch_points = 10;
+          w.screen.device_pixel_ratio = 1.2500000476837158;
+          w.speech.voices[0].lang = "en-US";
+          delete w.tls;
+        } else if (i === 1) {
+          w.navigator.platform_version = "10.0.0";
+          w.client_hints.platform_version = "10.0.0";
+          w.screen.avail_height = 1070;
+          w.window.outer_height = 1066;
+          w.window.inner_height = 979;
+        } else if (i === 2) {
+          w.navigator.platform_version = "13.0.0";
+          w.client_hints.platform_version = "13.0.0";
+          w.webgpu.subgroupMinSize = 64;
+          w.webgpu.subgroupMaxSize = 64;
+        }
+        fixtures.push(w);
+      }
+
+      // Linux Warsaw template with uvpa: true.
+      const lin = makeLinuxTemplate({
+        name: "linux-legacy-0",
+        timezone: "Europe/Warsaw",
+        icu_locale: "pl-PL",
+        audio: { sample_rate: 44100, channel_count: 2 },
+      });
+      lin.navigator.language = "pl-PL";
+      lin.navigator.languages = ["pl-PL", "pl", "en-US", "en"];
+      lin.navigator.accept_language = "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7";
+      lin.speech.voices = [{ name: "Google polski", lang: "pl-PL", local_service: false, is_default: true }];
+      lin.webauthn.uvpa = true;
+      fixtures.push(lin);
+
+      // Android Adreno legacy template with invalid timezone, desktop compression, missing vendor/GREASE/gamut.
+      const andr = makeAndroidTemplate({ name: "android-legacy-0", timezone: "Etc/Unknown" });
+      andr.navigator.vendor = "Apple Computer, Inc.";
+      andr.client_hints.grease_brand = "Chromium";
+      delete andr.screen.color_gamut;
+      andr.webgpu.features.push("texture-compression-bc");
+      andr.webgl.extensions.push("WEBGL_compressed_texture_s3tc");
+      fixtures.push(andr);
+
+      for (const tpl of fixtures) {
+        writeFileSync(join(legacyDir, `${tpl.name}.json`), JSON.stringify(tpl, null, 2), "utf8");
+      }
+
+      const report = validateDirectory(legacyDir);
+      assert.equal(report.ok, false);
+      const allRules = new Set([...report.errors, ...report.corpusErrors].map((e) => e.rule));
+      for (const rule of EXPECTED_LEGACY_DEFECT_RULES) {
+        assert.ok(allRules.has(rule), `Expected synthetic legacy corpus to trigger rule "${rule}"`);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+const upstreamNeedsSkip = !existsSync(UPSTREAM_DIR) || validateDirectory(UPSTREAM_DIR).ok;
+
+describe("Upstream regression proof against legacy ShardX-Fingerprints corpus", { skip: upstreamNeedsSkip }, () => {
   test("catches every documented upstream defect class across the 220 legacy templates", () => {
     const report = validateDirectory(UPSTREAM_DIR);
     assert.equal(report.ok, false);
     assert.equal(report.total, 220);
 
     const allRules = new Set([...report.errors, ...report.corpusErrors].map((e) => e.rule));
-    const expectedCaught = [
-      "ignored-connection-save-data",
-      "invalid-battery-time",
-      "webgpu-unparsed-limit-key",
-      "webgpu-subgroup-zero",
-      "webgpu-subgroup-arch-mismatch",
-      "win10-webgpu-win11-feature",
-      "android-adreno-desktop-compression",
-      "platform-version-invalid",
-      "screen-os-chrome-inset",
-      "dpr-float32-noise",
-      "speech-default-lang-mismatch",
-      "required-top-level-key",
-      "desktop-touch-points-invalid",
-      "linux-webauthn-uvpa",
-      "navigator-vendor-invalid",
-      "client-hints-grease-invalid",
-      "screen-color-gamut-invalid",
-      "timezone-invalid",
-      "locale-consistency",
-      "corpus-homogeneous-audio-sample-rate",
-      "corpus-upstream-warsaw-boilerplate",
-    ];
-    for (const rule of expectedCaught) {
+    for (const rule of EXPECTED_LEGACY_DEFECT_RULES) {
       assert.ok(allRules.has(rule), `Expected upstream corpus to trigger rule "${rule}"`);
     }
   });

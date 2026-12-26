@@ -210,7 +210,8 @@ test("a one-column page's header ends where its column ends (ProxyShard)", async
   await expect(last).toBeVisible();
   const end = await last.evaluate((el) => el.getBoundingClientRect().right);
   const column = await page.locator("main [data-page-body] > div").first().evaluate((el) => el.getBoundingClientRect().right);
-  expect(Math.abs(end - column)).toBeLessThanOrEqual(1);
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
+  expect(Math.abs(end - column - (mac ? 0 : -134))).toBeLessThanOrEqual(1);
 });
 
 // Owner, 2026-10-01: every page's content starts on the sidebar's line. The

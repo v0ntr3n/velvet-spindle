@@ -364,16 +364,19 @@ test("in the rail pinned profiles show their two letters, and the tooltip says w
   await expect(page.getByRole("tooltip")).toHaveText("Amazon US seller, running");
 });
 
-test("with traffic lights the panels start below a 38 px strip and the rail stays 56 px (LAYOUT-09)", async ({ page }) => {
-  await page.addInitScript(() => { (window as unknown as { isTauri: boolean }).isTauri = true; });
-  await openApp(page);
-  await page.keyboard.press("ControlOrMeta+Backslash");
-  await expect.poll(() => asideWidth(page)).toBe(56);
-  // The lights sit in the strip above the panel, so the panel starts at y 38
-  // and the fold button needs no clearance of its own.
-  expect((await aside(page).boundingBox())!.y).toBe(38);
-  const toggle = (await aside(page).getByRole("button", { name: "Expand sidebar" }).boundingBox())!;
-  expect(toggle.y).toBeGreaterThanOrEqual(38);
+test.describe("macOS traffic lights", () => {
+  test.use({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36" });
+  test("with traffic lights the panels start below a 38 px strip and the rail stays 56 px (LAYOUT-09)", async ({ page }) => {
+    await page.addInitScript(() => { (window as unknown as { isTauri: boolean }).isTauri = true; });
+    await openApp(page);
+    await page.keyboard.press("Meta+Backslash");
+    await expect.poll(() => asideWidth(page)).toBe(56);
+    // The lights sit in the strip above the panel, so the panel starts at y 38
+    // and the fold button needs no clearance of its own.
+    expect((await aside(page).boundingBox())!.y).toBe(38);
+    const toggle = (await aside(page).getByRole("button", { name: "Expand sidebar" }).boundingBox())!;
+    expect(toggle.y).toBeGreaterThanOrEqual(38);
+  });
 });
 
 // F8b: the rail's keys through the kit's `shortcut`, and "Toggle sidebar" in the registry.
