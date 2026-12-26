@@ -46,6 +46,7 @@ mod proxy;
 pub mod proxy_tls;
 mod randomize;
 mod runtime;
+mod sanitize;
 mod screen;
 mod widevine;
 
@@ -59,7 +60,7 @@ use serde_json::Value;
 
 pub use auto_resolve::{
     align_speech_default_voice, has_auto_fields, host_locale_from, resolve_auto_fields,
-    windows_tz_to_iana,
+    windows_tz_to_iana, ANDROID_TTS_VOICES,
 };
 pub use browser::{
     build_browser_env, build_launch_args, engine_config, prewarm_gpu_shader_cache,
@@ -95,6 +96,11 @@ pub use randomize::{
 pub use runtime::{
     default_cache_dir, default_launcher_config_dir, host_spec, Archive, HostSpec, ProgressCb,
     Runtime, CHROMIUM_VERSION, PUB_BASE,
+};
+pub use sanitize::{
+    sanitize_fingerprint_config, windows_min_taskbar_height, ADRENO_DESKTOP_WEBGL_EXTENSIONS,
+    ADRENO_DESKTOP_WEBGPU_PREFIX, ANDROID_GREASE_BRAND, ANDROID_GREASE_FULL_VERSION,
+    ANDROID_GREASE_VERSION, DESKTOP_OUTER_HEIGHT_MARGIN,
 };
 pub use widevine::seed_widevine_from_launcher;
 pub use screen::{

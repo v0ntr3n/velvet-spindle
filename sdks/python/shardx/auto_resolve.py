@@ -387,7 +387,13 @@ def _host_locale() -> str:
 
 
 def _norm_bcp47(tag: str) -> str:
-    return tag.strip().replace("_", "-").lower()
+    base = tag.strip().split("#", 1)[0].rstrip("_-")
+    normalized = base.replace("_", "-").lower()
+    parts = [p for p in normalized.split("-") if p]
+    if not parts:
+        return ""
+    head = {"iw": "he", "in": "id", "tl": "fil"}.get(parts[0], parts[0])
+    return head if len(parts) == 1 else f"{head}-{'-'.join(parts[1:])}"
 
 
 def _primary_language(tag: str) -> str:
@@ -398,76 +404,88 @@ def _claims_mobile(cfg: dict) -> bool:
     ch = cfg.get("client_hints") if isinstance(cfg.get("client_hints"), dict) else {}
     if ch.get("mobile") is True:
         return True
-    if str(ch.get("platform") or "").lower().startswith("android"):
+    if str(ch.get("platform") or "").strip().lower().startswith("android"):
         return True
     nav = cfg.get("navigator") if isinstance(cfg.get("navigator"), dict) else {}
-    return "android" in str(nav.get("user_agent") or "").lower()
+    if "android" in str(nav.get("user_agent") or "").lower():
+        return True
+    plat = str(nav.get("platform") or "").strip().lower()
+    return plat.startswith("android") or plat.startswith("linux arm")
 
 
-_ANDROID_VOICE_DISPLAY: dict[str, str] = {
-    "en-us": "English United States",
-    "en-gb": "English United Kingdom",
-    "en-au": "English Australia",
-    "en-ca": "English Canada",
-    "en-in": "English India",
-    "de-de": "German Germany",
-    "de-at": "German Austria",
-    "de-ch": "German Switzerland",
-    "fr-fr": "French France",
-    "fr-ca": "French Canada",
-    "es-es": "Spanish Spain",
-    "es-419": "Spanish United States",
-    "it-it": "Italian Italy",
-    "nl-nl": "Dutch Netherlands",
-    "pl-pl": "Polish Poland",
-    "pt-br": "Portuguese Brazil",
-    "pt-pt": "Portuguese Portugal",
-    "ru-ru": "Russian Russia",
-    "uk-ua": "Ukrainian Ukraine",
-    "tr-tr": "Turkish Turkey",
-    "vi-vn": "Vietnamese Vietnam",
-    "th-th": "Thai Thailand",
-    "id-id": "Indonesian Indonesia",
-    "ms-my": "Malay Malaysia",
-    "fil-ph": "Filipino Philippines",
-    "ja-jp": "Japanese Japan",
-    "ko-kr": "Korean South Korea",
-    "zh-cn": "Chinese China",
-    "zh-tw": "Chinese Taiwan",
-    "zh-hk": "Chinese Hong Kong",
-    "ar": "Arabic",
-    "hi-in": "Hindi India",
-    "sv-se": "Swedish Sweden",
-    "nb-no": "Norwegian Norway",
-    "da-dk": "Danish Denmark",
-    "fi-fi": "Finnish Finland",
-    "cs-cz": "Czech Czechia",
-    "ro-ro": "Romanian Romania",
-    "hu-hu": "Hungarian Hungary",
-    "el-gr": "Greek Greece",
-    "he-il": "Hebrew Israel",
-}
-
-_ANDROID_SECONDARY_VOICES: tuple[tuple[str, str], ...] = (
-    ("en-US", "English United States"),
-    ("en-GB", "English United Kingdom"),
-    ("de-DE", "German Germany"),
-    ("fr-FR", "French France"),
-    ("es-ES", "Spanish Spain"),
+# Full 60-entry Android Google TTS voice catalog matching `ANDROID_TTS_VOICES`
+# in `src-tauri/src/launch.rs` (prevents ShardX's engine from synthesizing its
+# alphabetical fallback table starting with `as_IN`). `en-US` leads `en-*` so
+# primary-language and fallback matches pick `en-US`.
+ANDROID_TTS_VOICES: tuple[tuple[str, str], ...] = (
+    ("English United States", "en-US"),
+    ("English United Kingdom", "en-GB"),
+    ("English Australia", "en-AU"),
+    ("English India", "en-IN"),
+    ("English Nigeria", "en-NG"),
+    ("Arabic", "ar"),
+    ("Belarusian Belarus", "be-BY"),
+    ("Bulgarian Bulgaria", "bg-BG"),
+    ("Bengali Bangladesh", "bn-BD"),
+    ("Bengali India", "bn-IN"),
+    ("Catalan Spain", "ca-ES"),
+    ("Czech Czechia", "cs-CZ"),
+    ("Welsh United Kingdom", "cy-GB"),
+    ("Danish Denmark", "da-DK"),
+    ("German Germany", "de-DE"),
+    ("Greek Greece", "el-GR"),
+    ("Spanish United States", "es-US"),
+    ("Spanish Spain", "es-ES"),
+    ("Estonian Estonia", "et-EE"),
+    ("Persian Iran", "fa-IR"),
+    ("Finnish Finland", "fi-FI"),
+    ("Filipino Philippines", "fil-PH"),
+    ("French France", "fr-FR"),
+    ("French Canada", "fr-CA"),
+    ("Hebrew Israel", "he-IL"),
+    ("Hindi India", "hi-IN"),
+    ("Croatian Croatia", "hr-HR"),
+    ("Hungarian Hungary", "hu-HU"),
+    ("Indonesian Indonesia", "id-ID"),
+    ("Icelandic Iceland", "is-IS"),
+    ("Italian Italy", "it-IT"),
+    ("Japanese Japan", "ja-JP"),
+    ("Korean South Korea", "ko-KR"),
+    ("Lithuanian Lithuania", "lt-LT"),
+    ("Latvian Latvia", "lv-LV"),
+    ("Malay Malaysia", "ms-MY"),
+    ("Norwegian Bokmål Norway", "nb-NO"),
+    ("Dutch Netherlands", "nl-NL"),
+    ("Dutch Belgium", "nl-BE"),
+    ("Polish Poland", "pl-PL"),
+    ("Portuguese Brazil", "pt-BR"),
+    ("Portuguese Portugal", "pt-PT"),
+    ("Romanian Romania", "ro-RO"),
+    ("Russian Russia", "ru-RU"),
+    ("Slovak Slovakia", "sk-SK"),
+    ("Slovenian Slovenia", "sl-SI"),
+    ("Albanian Albania", "sq-AL"),
+    ("Serbian Serbia", "sr-RS"),
+    ("Swedish Sweden", "sv-SE"),
+    ("Swahili Kenya", "sw-KE"),
+    ("Tamil India", "ta-IN"),
+    ("Telugu India", "te-IN"),
+    ("Thai Thailand", "th-TH"),
+    ("Turkish Turkey", "tr-TR"),
+    ("Ukrainian Ukraine", "uk-UA"),
+    ("Urdu Pakistan", "ur-PK"),
+    ("Vietnamese Vietnam", "vi-VN"),
+    ("Chinese China", "zh-CN"),
+    ("Chinese Hong Kong", "zh-HK"),
+    ("Chinese Taiwan", "zh-TW"),
 )
 
 
-def _build_android_voices(locale: str) -> list[dict]:
-    norm = _norm_bcp47(locale)
-    name = _ANDROID_VOICE_DISPLAY.get(norm, f"Android Speech ({locale})")
-    voices: list[dict] = [
-        {"name": name, "lang": locale, "local_service": True, "is_default": True},
+def _seed_android_voices() -> list[dict]:
+    return [
+        {"name": name, "lang": lang, "local_service": True, "is_default": False}
+        for name, lang in ANDROID_TTS_VOICES
     ]
-    for lang, label in _ANDROID_SECONDARY_VOICES:
-        if _norm_bcp47(lang) == norm:
-            continue
-        voices.append({"name": label, "lang": lang, "local_service": True, "is_default": False})
-    return voices
 
 
 def align_speech_default_voice(cfg: dict) -> bool:
@@ -478,8 +496,8 @@ def align_speech_default_voice(cfg: dict) -> bool:
     - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
       `en-US` -> any `en-*`.
     - On Android / mobile profiles where `speech.voices` is absent or empty,
-      populates a locale-matched `speech.voices` list so the engine never falls
-      back to its alphabetical `as_IN` default."""
+      seeds the full 60-entry `ANDROID_TTS_VOICES` catalog and reorders the
+      matched locale to index 0 so the engine never falls back to `as_IN`."""
     nav = cfg.get("navigator") if isinstance(cfg.get("navigator"), dict) else {}
     raw_lang = nav.get("language")
     if not isinstance(raw_lang, str):
@@ -492,6 +510,7 @@ def align_speech_default_voice(cfg: dict) -> bool:
     if not target_primary:
         return False
 
+    populated = False
     speech = cfg.get("speech")
     voices = speech.get("voices") if isinstance(speech, dict) and isinstance(speech.get("voices"), list) else None
 
@@ -501,8 +520,9 @@ def align_speech_default_voice(cfg: dict) -> bool:
         if not isinstance(speech, dict):
             speech = {}
             cfg["speech"] = speech
-        speech["voices"] = _build_android_voices(locale)
-        return True
+        voices = _seed_android_voices()
+        speech["voices"] = voices
+        populated = True
 
     def voice_lang(v: object) -> str:
         if not isinstance(v, dict):
@@ -518,7 +538,7 @@ def align_speech_default_voice(cfg: dict) -> bool:
     if target_idx is None:
         target_idx = next((i for i, v in enumerate(voices) if _primary_language(voice_lang(v)) == "en"), None)
     if target_idx is None:
-        return False
+        return populated
 
     already_aligned = (
         target_idx == 0
@@ -527,7 +547,7 @@ def align_speech_default_voice(cfg: dict) -> bool:
         and all(not (isinstance(v, dict) and v.get("is_default") is True) for v in voices[1:])
     )
     if already_aligned:
-        return False
+        return populated
 
     if target_idx != 0:
         picked = voices.pop(target_idx)

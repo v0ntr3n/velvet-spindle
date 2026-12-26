@@ -52,7 +52,7 @@ def _load(name):
 
 for _m in (
     "host", "languages", "proxy_tls", "engine_caps", "proxy", "geo",
-    "auto_resolve", "randomize", "runtime", "profile", "screen", "widevine",
+    "auto_resolve", "randomize", "runtime", "profile", "sanitize", "screen", "widevine",
     "motion", "stealth_cdp", "browser",
 ):
     _load(_m)

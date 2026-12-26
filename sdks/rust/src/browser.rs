@@ -15,6 +15,7 @@ use crate::geo::{geo_check_via, GeoInfo};
 use crate::profile::{apply_real_gpu, user_data_dir, Profile};
 use crate::proxy::{parse_proxy, probe_proxy, proxy_tls_args, proxy_to_arg_tls, ParsedProxy, UdpReach};
 use crate::runtime::{default_launcher_config_dir, Runtime};
+use crate::sanitize::sanitize_fingerprint_config;
 use crate::screen::{apply_screen_strategy, default_screen_mode_for, real_screen_window_size, ScreenStrategy};
 
 /// Whether `tz` is a valid concrete IANA timezone safe for child process `TZ` env.
@@ -123,8 +124,9 @@ fn apply_noise_seeds(config: &mut serde_json::Value, id: &str) {
 }
 
 /// The profile config as the engine reads it, mirroring `engine_config()` in
-/// `src-tauri/src/launch.rs`: strips `_meta`, and strips `ui_language` unless
-/// explicitly `"profile"`. Returns a cloned `Value` without mutating `config`.
+/// `src-tauri/src/launch.rs`: strips `_meta`, strips `ui_language` unless
+/// explicitly `"profile"`, and runs [`sanitize_fingerprint_config`]. Returns a
+/// cloned `Value` without mutating `config`.
 pub fn engine_config(config: &serde_json::Value) -> serde_json::Value {
     let mut raw = config.clone();
     if let Some(obj) = raw.as_object_mut() {
@@ -133,6 +135,7 @@ pub fn engine_config(config: &serde_json::Value) -> serde_json::Value {
             obj.remove("ui_language");
         }
     }
+    sanitize_fingerprint_config(&mut raw);
     raw
 }
 
@@ -644,6 +647,7 @@ impl Browser {
         }
         align_speech_default_voice(&mut profile.config);
         apply_noise_seeds(&mut profile.config, &profile.id);
+        sanitize_fingerprint_config(&mut profile.config);
         let fp_file = udd.join("fingerprint.json");
         std::fs::write(&fp_file, serde_json::to_string(&engine_config(&profile.config))?)?;
 

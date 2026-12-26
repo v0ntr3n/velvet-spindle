@@ -394,87 +394,123 @@ fn host_locale() -> String {
 }
 
 fn norm_bcp47(tag: &str) -> String {
-    tag.trim().replace('_', "-").to_ascii_lowercase()
+    let base = tag
+        .trim()
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['_', '-']);
+    let normalized = base.replace('_', "-").to_ascii_lowercase();
+    let mut parts = normalized.split('-').filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mapped = match first {
+        "iw" => "he",
+        "in" => "id",
+        "tl" => "fil",
+        other => other,
+    };
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        mapped.to_string()
+    } else {
+        format!("{mapped}-{}", rest.join("-"))
+    }
 }
 
 fn primary_language(tag: &str) -> String {
     norm_bcp47(tag).split('-').next().unwrap_or("").to_string()
 }
 
-fn android_voice_display(norm: &str, raw: &str) -> String {
-    match norm {
-        "en-us" => "English United States".into(),
-        "en-gb" => "English United Kingdom".into(),
-        "en-au" => "English Australia".into(),
-        "en-ca" => "English Canada".into(),
-        "en-in" => "English India".into(),
-        "de-de" => "German Germany".into(),
-        "de-at" => "German Austria".into(),
-        "de-ch" => "German Switzerland".into(),
-        "fr-fr" => "French France".into(),
-        "fr-ca" => "French Canada".into(),
-        "es-es" => "Spanish Spain".into(),
-        "es-419" => "Spanish United States".into(),
-        "it-it" => "Italian Italy".into(),
-        "nl-nl" => "Dutch Netherlands".into(),
-        "pl-pl" => "Polish Poland".into(),
-        "pt-br" => "Portuguese Brazil".into(),
-        "pt-pt" => "Portuguese Portugal".into(),
-        "ru-ru" => "Russian Russia".into(),
-        "uk-ua" => "Ukrainian Ukraine".into(),
-        "tr-tr" => "Turkish Turkey".into(),
-        "vi-vn" => "Vietnamese Vietnam".into(),
-        "th-th" => "Thai Thailand".into(),
-        "id-id" => "Indonesian Indonesia".into(),
-        "ms-my" => "Malay Malaysia".into(),
-        "fil-ph" => "Filipino Philippines".into(),
-        "ja-jp" => "Japanese Japan".into(),
-        "ko-kr" => "Korean South Korea".into(),
-        "zh-cn" => "Chinese China".into(),
-        "zh-tw" => "Chinese Taiwan".into(),
-        "zh-hk" => "Chinese Hong Kong".into(),
-        "ar" => "Arabic".into(),
-        "hi-in" => "Hindi India".into(),
-        "sv-se" => "Swedish Sweden".into(),
-        "nb-no" => "Norwegian Norway".into(),
-        "da-dk" => "Danish Denmark".into(),
-        "fi-fi" => "Finnish Finland".into(),
-        "cs-cz" => "Czech Czechia".into(),
-        "ro-ro" => "Romanian Romania".into(),
-        "hu-hu" => "Hungarian Hungary".into(),
-        "el-gr" => "Greek Greece".into(),
-        "he-il" => "Hebrew Israel".into(),
-        _ => format!("Android Speech ({raw})"),
-    }
+/// Full 60-entry Android Google TTS voice catalog matching `ANDROID_TTS_VOICES`
+/// in `src-tauri/src/launch.rs` (prevents ShardX's engine from synthesizing its
+/// alphabetical fallback table starting with `as_IN`). `en-US` leads `en-*` so
+/// primary-language and fallback matches pick `en-US`.
+pub const ANDROID_TTS_VOICES: &[(&str, &str)] = &[
+    ("English United States", "en-US"),
+    ("English United Kingdom", "en-GB"),
+    ("English Australia", "en-AU"),
+    ("English India", "en-IN"),
+    ("English Nigeria", "en-NG"),
+    ("Arabic", "ar"),
+    ("Belarusian Belarus", "be-BY"),
+    ("Bulgarian Bulgaria", "bg-BG"),
+    ("Bengali Bangladesh", "bn-BD"),
+    ("Bengali India", "bn-IN"),
+    ("Catalan Spain", "ca-ES"),
+    ("Czech Czechia", "cs-CZ"),
+    ("Welsh United Kingdom", "cy-GB"),
+    ("Danish Denmark", "da-DK"),
+    ("German Germany", "de-DE"),
+    ("Greek Greece", "el-GR"),
+    ("Spanish United States", "es-US"),
+    ("Spanish Spain", "es-ES"),
+    ("Estonian Estonia", "et-EE"),
+    ("Persian Iran", "fa-IR"),
+    ("Finnish Finland", "fi-FI"),
+    ("Filipino Philippines", "fil-PH"),
+    ("French France", "fr-FR"),
+    ("French Canada", "fr-CA"),
+    ("Hebrew Israel", "he-IL"),
+    ("Hindi India", "hi-IN"),
+    ("Croatian Croatia", "hr-HR"),
+    ("Hungarian Hungary", "hu-HU"),
+    ("Indonesian Indonesia", "id-ID"),
+    ("Icelandic Iceland", "is-IS"),
+    ("Italian Italy", "it-IT"),
+    ("Japanese Japan", "ja-JP"),
+    ("Korean South Korea", "ko-KR"),
+    ("Lithuanian Lithuania", "lt-LT"),
+    ("Latvian Latvia", "lv-LV"),
+    ("Malay Malaysia", "ms-MY"),
+    ("Norwegian Bokmål Norway", "nb-NO"),
+    ("Dutch Netherlands", "nl-NL"),
+    ("Dutch Belgium", "nl-BE"),
+    ("Polish Poland", "pl-PL"),
+    ("Portuguese Brazil", "pt-BR"),
+    ("Portuguese Portugal", "pt-PT"),
+    ("Romanian Romania", "ro-RO"),
+    ("Russian Russia", "ru-RU"),
+    ("Slovak Slovakia", "sk-SK"),
+    ("Slovenian Slovenia", "sl-SI"),
+    ("Albanian Albania", "sq-AL"),
+    ("Serbian Serbia", "sr-RS"),
+    ("Swedish Sweden", "sv-SE"),
+    ("Swahili Kenya", "sw-KE"),
+    ("Tamil India", "ta-IN"),
+    ("Telugu India", "te-IN"),
+    ("Thai Thailand", "th-TH"),
+    ("Turkish Turkey", "tr-TR"),
+    ("Ukrainian Ukraine", "uk-UA"),
+    ("Urdu Pakistan", "ur-PK"),
+    ("Vietnamese Vietnam", "vi-VN"),
+    ("Chinese China", "zh-CN"),
+    ("Chinese Hong Kong", "zh-HK"),
+    ("Chinese Taiwan", "zh-TW"),
+];
+
+fn seed_android_voices() -> Vec<Value> {
+    ANDROID_TTS_VOICES
+        .iter()
+        .map(|&(name, lang)| {
+            json!({
+                "name": name,
+                "lang": lang,
+                "local_service": true,
+                "is_default": false,
+            })
+        })
+        .collect()
 }
 
-fn build_android_voices(locale: &str) -> Vec<Value> {
-    let norm = norm_bcp47(locale);
-    let mut voices = vec![json!({
-        "name": android_voice_display(&norm, locale),
-        "lang": locale,
-        "local_service": true,
-        "is_default": true,
-    })];
-    const SECONDARY: &[(&str, &str)] = &[
-        ("en-US", "English United States"),
-        ("en-GB", "English United Kingdom"),
-        ("de-DE", "German Germany"),
-        ("fr-FR", "French France"),
-        ("es-ES", "Spanish Spain"),
-    ];
-    for &(lang, label) in SECONDARY {
-        if norm_bcp47(lang) == norm {
-            continue;
-        }
-        voices.push(json!({
-            "name": label,
-            "lang": lang,
-            "local_service": true,
-            "is_default": false,
-        }));
+fn claims_android_or_mobile(cfg: &Value) -> bool {
+    if crate::profile::config_claims_mobile(cfg) {
+        return true;
     }
-    voices
+    cfg.pointer("/navigator/platform")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| crate::randomize::normalize_platform(p) == "Android")
 }
 
 /// Align `speech.voices` with `navigator.language`:
@@ -484,8 +520,8 @@ fn build_android_voices(locale: &str) -> Vec<Value> {
 /// - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
 ///   `en-US` -> any `en-*`.
 /// - On Android / mobile profiles where `speech.voices` is absent or empty,
-///   populates a locale-matched `speech.voices` array so the engine never falls
-///   back to its alphabetical `as_IN` default.
+///   seeds the full 60-entry [`ANDROID_TTS_VOICES`] catalog and reorders the
+///   matched locale to index `0` so the engine never falls back to `as_IN`.
 pub fn align_speech_default_voice(cfg: &mut Value) -> bool {
     let Some(locale) = cfg
         .pointer("/navigator/language")
@@ -502,28 +538,33 @@ pub fn align_speech_default_voice(cfg: &mut Value) -> bool {
         return false;
     }
 
+    let mut populated = false;
     let has_voices = cfg
         .pointer("/speech/voices")
         .and_then(|v| v.as_array())
         .is_some_and(|a| !a.is_empty());
 
     if !has_voices {
-        if !crate::profile::config_claims_mobile(cfg) {
+        if !claims_android_or_mobile(cfg) {
             return false;
         }
         if !cfg.get("speech").is_some_and(|v| v.is_object()) {
             cfg["speech"] = json!({});
         }
         if let Some(speech) = cfg.get_mut("speech").and_then(|v| v.as_object_mut()) {
-            speech.insert("voices".into(), Value::Array(build_android_voices(&locale)));
-            return true;
+            speech.insert("voices".into(), Value::Array(seed_android_voices()));
+            populated = true;
+        } else {
+            return false;
         }
-        return false;
     }
 
     let Some(voices) = cfg.pointer_mut("/speech/voices").and_then(|v| v.as_array_mut()) else {
-        return false;
+        return populated;
     };
+    if voices.is_empty() {
+        return populated;
+    }
     fn voice_lang(v: &Value) -> &str {
         v.get("lang").and_then(|l| l.as_str()).unwrap_or("")
     }
@@ -534,7 +575,7 @@ pub fn align_speech_default_voice(cfg: &mut Value) -> bool {
         .or_else(|| voices.iter().position(|v| norm_bcp47(voice_lang(v)) == "en-us"))
         .or_else(|| voices.iter().position(|v| primary_language(voice_lang(v)) == "en"));
     let Some(target_idx) = target_idx else {
-        return false;
+        return populated;
     };
 
     let already_aligned = target_idx == 0
@@ -543,7 +584,7 @@ pub fn align_speech_default_voice(cfg: &mut Value) -> bool {
             .iter()
             .all(|v| v.get("is_default").and_then(|d| d.as_bool()) != Some(true));
     if already_aligned {
-        return false;
+        return populated;
     }
 
     if target_idx != 0 {

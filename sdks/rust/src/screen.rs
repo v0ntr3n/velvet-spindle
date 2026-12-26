@@ -110,7 +110,7 @@ pub fn fill_window_from_screen(cfg: &mut Value) -> bool {
     let raw_ah = as_int(scr.get("avail_height"));
     let avail_w = (if raw_aw > 0 { raw_aw } else { w }).min(w).max(1);
     let avail_h = (if raw_ah > 0 { raw_ah } else { h }).min(h).max(1);
-    let outer_h = (avail_h - 1).max(1);
+    let outer_h = (avail_h - crate::sanitize::DESKTOP_OUTER_HEIGHT_MARGIN).max(1);
     if !cfg.get("window").map(|w| w.is_object()).unwrap_or(false) {
         cfg["window"] = json!({});
     }
@@ -148,7 +148,7 @@ pub fn real_screen_window_size(cfg: &Value) -> Option<(i64, i64)> {
             h
         };
         if aw > 0 && ah > 0 {
-            return Some((aw, (ah - 1).max(1)));
+            return Some((aw, (ah - crate::sanitize::DESKTOP_OUTER_HEIGHT_MARGIN).max(1)));
         }
     }
     None
@@ -169,9 +169,11 @@ pub fn fit_window_to_screen(cfg: &mut Value) -> bool {
     let avail = |k: &str, full: i64| Some(as_int(scr.get(k))).filter(|v| *v > 0).unwrap_or(full).min(full);
     let (aw, ah) = (avail("avail_width", w), avail("avail_height", h));
     let (iw, ih) = (as_int(win.get("inner_width")), as_int(win.get("inner_height")));
-    // A side that does not fit takes the size the launcher derives for it.
+    // A side that does not fit takes the size the launcher derives for it (avail_height - 2
+    // avoids Windows 1.25x DPR +2 DIP round-trip overflow when avail_height % 4 == 0).
+    let max_oh = (ah - crate::sanitize::DESKTOP_OUTER_HEIGHT_MARGIN).max(1);
     let fit_ow = ow.min(aw);
-    let fit_oh = if oh > ah { (ah - 1).max(1) } else { oh };
+    let fit_oh = if oh > max_oh { max_oh } else { oh };
     let inner = |i: i64, outer: i64, fitted: i64| {
         if i <= 0 {
             return i;
@@ -243,6 +245,11 @@ fn use_host(cfg: &mut Value, hw: i64, hh: i64) {
         .unwrap_or("")
         .to_ascii_lowercase()
         .starts_with("win");
+    let min_win_taskbar = if claims_windows {
+        crate::sanitize::windows_min_taskbar_height(cfg)
+    } else {
+        40
+    };
     if !cfg.get("screen").map(|s| s.is_object()).unwrap_or(false) {
         cfg["screen"] = json!({});
     }
@@ -254,7 +261,7 @@ fn use_host(cfg: &mut Value, hw: i64, hh: i64) {
     let inset_w = if fp_w > 0 && fp_aw > 0 { (fp_w - fp_aw).max(0) } else { 0 };
     let mut inset_h = if fp_h > 0 && fp_ah > 0 { (fp_h - fp_ah).max(0) } else { 0 };
     if inset_h == 0 && claims_windows {
-        inset_h = 40;
+        inset_h = min_win_taskbar;
     }
     let avail_w = (hw - inset_w).max(1);
     let avail_h = (hh - inset_h).max(1);
@@ -268,10 +275,11 @@ fn use_host(cfg: &mut Value, hw: i64, hh: i64) {
         cfg["window"] = json!({});
     }
     let win = cfg["window"].as_object_mut().unwrap();
+    let outer_h = (avail_h - crate::sanitize::DESKTOP_OUTER_HEIGHT_MARGIN).max(1);
     win.insert("outer_width".into(), json!(avail_w));
-    win.insert("outer_height".into(), json!((avail_h - 1).max(1)));
+    win.insert("outer_height".into(), json!(outer_h));
     win.insert("inner_width".into(), json!(avail_w));
-    win.insert("inner_height".into(), json!((avail_h - 88).max(1)));
+    win.insert("inner_height".into(), json!((outer_h - 87).max(1)));
 }
 
 #[cfg(test)]
@@ -289,7 +297,7 @@ mod fit_tests {
             "outer_width": 2560, "outer_height": 1391, "inner_width": 2560, "inner_height": 1304, "keep_focus": true } });
         apply_screen_strategy(&mut cfg, ScreenStrategy::Profile);
         assert_eq!(cfg["window"], json!({
-            "outer_width": 1920, "outer_height": 1031, "inner_width": 1920, "inner_height": 944, "keep_focus": true }));
+            "outer_width": 1920, "outer_height": 1030, "inner_width": 1920, "inner_height": 943, "keep_focus": true }));
         assert!(!fit_window_to_screen(&mut cfg), "a fitted window stays");
     }
 
@@ -318,7 +326,7 @@ mod fit_tests {
         assert_eq!(cfg["screen"]["height"], 1080);
         assert_eq!(cfg["screen"]["avail_height"], 1032);
         assert_eq!(cfg["screen"]["device_pixel_ratio"], 1.0);
-        assert_eq!(cfg["window"]["outer_height"], 1031);
+        assert_eq!(cfg["window"]["outer_height"], 1030);
     }
 
     #[test]
@@ -362,7 +370,7 @@ mod fit_tests {
         let mut win = json!({
             "navigator": { "platform": "Windows", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
             "screen": { "width": 2048, "height": 1280, "avail_width": 2048, "avail_height": 1232, "device_pixel_ratio": 1.25 },
-            "window": { "outer_width": 2048, "outer_height": 1231, "inner_width": 2048, "inner_height": 1144 }
+            "window": { "outer_width": 2048, "outer_height": 1230, "inner_width": 2048, "inner_height": 1143 }
         });
         let before = win.clone();
         apply_screen_strategy_with_host(&mut win, ScreenStrategy::Profile, Some((1920, 1080)), Some(1.0));
@@ -390,13 +398,13 @@ mod fit_tests {
         assert!(fill_window_from_screen(&mut cfg));
         assert_eq!(
             cfg["window"],
-            json!({ "keep_focus": true, "outer_width": 1920, "outer_height": 1079, "inner_width": 1920, "inner_height": 992 })
+            json!({ "keep_focus": true, "outer_width": 1920, "outer_height": 1078, "inner_width": 1920, "inner_height": 991 })
         );
         assert!(!fill_window_from_screen(&mut cfg), "already populated window stays");
-        assert_eq!(real_screen_window_size(&cfg), Some((1920, 1079)));
+        assert_eq!(real_screen_window_size(&cfg), Some((1920, 1078)));
         assert_eq!(
             real_screen_window_size(&json!({ "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040 } })),
-            Some((1920, 1039))
+            Some((1920, 1038))
         );
         assert!(apply_screen_strategy_with_host(&mut cfg.clone(), ScreenStrategy::UseHost, Some((1920, 1080)), Some(1.0)));
         assert!(!apply_screen_strategy_with_host(&mut cfg.clone(), ScreenStrategy::UseHost, None, None));

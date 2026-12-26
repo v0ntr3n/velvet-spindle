@@ -65,6 +65,9 @@ def _int(v: Any) -> int:
         return 0
 
 
+_DESKTOP_OUTER_HEIGHT_MARGIN = 2
+
+
 def fill_window_from_screen(config: dict) -> bool:
     """Derive a desktop `window` block from `screen` when `window` is missing or
     names no positive outer dimensions — mirrors `fill_window_from_screen` in
@@ -83,7 +86,7 @@ def fill_window_from_screen(config: dict) -> bool:
     raw_aw, raw_ah = _int(scr.get("avail_width")), _int(scr.get("avail_height"))
     avail_w = max(1, min(raw_aw if raw_aw > 0 else w, w))
     avail_h = max(1, min(raw_ah if raw_ah > 0 else h, h))
-    outer_h = max(avail_h - 1, 1)
+    outer_h = max(avail_h - _DESKTOP_OUTER_HEIGHT_MARGIN, 1)
     win = existing if isinstance(existing, dict) else _win(config)
     win["outer_width"] = avail_w
     win["outer_height"] = outer_h
@@ -108,7 +111,7 @@ def real_screen_window_size(config: dict) -> Optional[Tuple[int, int]]:
         aw = min(raw_aw, w) if (raw_aw > 0 and w > 0) else (raw_aw if raw_aw > 0 else w)
         ah = min(raw_ah, h) if (raw_ah > 0 and h > 0) else (raw_ah if raw_ah > 0 else h)
         if aw > 0 and ah > 0:
-            return (aw, max(ah - 1, 1))
+            return (aw, max(ah - _DESKTOP_OUTER_HEIGHT_MARGIN, 1))
     return None
 
 
@@ -127,9 +130,11 @@ def fit_window_to_screen(config: dict) -> bool:
     aw = min(a if (a := _int(scr.get("avail_width"))) > 0 else w, w)
     ah = min(a if (a := _int(scr.get("avail_height"))) > 0 else h, h)
     iw, ih = _int(win.get("inner_width")), _int(win.get("inner_height"))
-    # A side that does not fit takes the size the launcher derives for it.
+    # A side that does not fit takes the size the launcher derives for it (avail_height - 2
+    # avoids Windows 1.25x DPR +2 DIP round-trip overflow when avail_height % 4 == 0).
+    max_oh = max(ah - _DESKTOP_OUTER_HEIGHT_MARGIN, 1)
     fit_ow = min(ow, aw)
-    fit_oh = max(ah - 1, 1) if oh > ah else oh
+    fit_oh = max_oh if oh > max_oh else oh
 
     def inner(i: int, outer: int, fitted: int) -> int:
         if i <= 0:
@@ -202,6 +207,18 @@ def _cap_to_host(config: dict, host_w: int, host_h: int) -> None:
                 win[k] = max(1, int(round(v * ratio)))
 
 
+def _windows_default_taskbar_height(config: dict) -> int:
+    ch = config.get("client_hints") if isinstance(config.get("client_hints"), dict) else {}
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    for raw in (ch.get("platform_version"), nav.get("platform_version")):
+        if isinstance(raw, str) and raw.strip():
+            head = raw.strip().split(".", 1)[0]
+            if head.isdigit():
+                return 48 if int(head) >= 13 else 40
+            break
+    return 40
+
+
 def _use_host(config: dict, host_w: int, host_h: int) -> None:
     scr = _scr(config)
     fp_w = _int(scr.get("width"))
@@ -213,7 +230,7 @@ def _use_host(config: dict, host_w: int, host_h: int) -> None:
     nav = config.get("navigator")
     platform = str(nav.get("platform") or "") if isinstance(nav, dict) else ""
     if inset_h == 0 and platform.lower().startswith("win"):
-        inset_h = 40
+        inset_h = _windows_default_taskbar_height(config)
     avail_w = max(1, host_w - inset_w)
     avail_h = max(1, host_h - inset_h)
 
@@ -223,10 +240,11 @@ def _use_host(config: dict, host_w: int, host_h: int) -> None:
     scr["avail_height"] = avail_h
 
     win = _win(config)
+    outer_h = max(1, avail_h - _DESKTOP_OUTER_HEIGHT_MARGIN)
     win["outer_width"]  = avail_w
-    win["outer_height"] = max(1, avail_h - 1)
+    win["outer_height"] = outer_h
     win["inner_width"]  = avail_w
-    win["inner_height"] = max(1, avail_h - 88)
+    win["inner_height"] = max(1, outer_h - 87)
 
 
 def default_mode_for(platform: str, mobile: bool = False) -> str:

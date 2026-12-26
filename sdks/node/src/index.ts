@@ -312,8 +312,18 @@ export { applyScreenStrategy, applyScreenStrategyWithHost, defaultScreenModeFor,
 export type { ScreenStrategy } from "./screen.js";
 export { geoCheckVia, providerChain } from "./geo.js";
 export type { GeoInfo, GeoProvider, GeoJsonFetcher } from "./geo.js";
-export { hasAutoFields, resolveAutoFields, alignSpeechDefaultVoice, hostLocaleFrom } from "./autoResolve.js";
+export { hasAutoFields, resolveAutoFields, alignSpeechDefaultVoice, hostLocaleFrom, ANDROID_TTS_VOICES } from "./autoResolve.js";
 export type { GeoLookup } from "./autoResolve.js";
+export {
+  sanitizeFingerprintConfig,
+  windowsMinTaskbarHeight,
+  DESKTOP_OUTER_HEIGHT_MARGIN,
+  ADRENO_DESKTOP_WEBGPU_PREFIX,
+  ADRENO_DESKTOP_WEBGL_EXTENSIONS,
+  ANDROID_GREASE_BRAND,
+  ANDROID_GREASE_VERSION,
+  ANDROID_GREASE_FULL_VERSION,
+} from "./sanitize.js";
 export { seedWidevineFromLauncher } from "./widevine.js";
 export { Motion } from "./motion.js";
 export type { MouseButton, ScreenAngle, OrientationResult } from "./motion.js";

@@ -18,6 +18,7 @@ spoofing flags the desktop launcher uses, plus pre-launch:
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import os
 import re
@@ -41,6 +42,7 @@ from .proxy import ParsedProxy, UdpReach, parse_proxy, probe_proxy, proxy_tls_ar
 from .randomize import settle_platform_version
 from .runtime import (Runtime, adopt_library_fields, apply_apple_webgpu_features, apply_chrome_brand,
                       apply_engine_version, default_launcher_config_dir, wait_profile_released)
+from .sanitize import sanitize_fingerprint_config
 from .screen import apply_screen_strategy, default_mode_for, real_screen_window_size
 from .widevine import ensure_widevine, harvest_widevine, install_widevine, seed_widevine_from_launcher
 
@@ -110,12 +112,14 @@ def apply_noise_seeds(config: dict, profile_id: str) -> None:
 
 def engine_config(config: dict) -> dict:
     """The profile config as the engine reads it, mirroring `engine_config()` in
-    `src-tauri/src/launch.rs`: strips `_meta`, and strips `ui_language` unless
-    explicitly `"profile"`. Returns a shallow copy without mutating `config`."""
-    raw = dict(config)
+    `src-tauri/src/launch.rs`: strips `_meta`, strips `ui_language` unless
+    explicitly `"profile"`, and runs `sanitize_fingerprint_config()`. Returns a
+    deep copy without mutating `config`."""
+    raw = copy.deepcopy(config)
     raw.pop("_meta", None)
     if raw.get("ui_language") != "profile":
         raw.pop("ui_language", None)
+    sanitize_fingerprint_config(raw)
     return raw
 
 
@@ -471,6 +475,7 @@ class Browser:
             apply_real_gpu(profile.config)
         align_speech_default_voice(profile.config)
         apply_noise_seeds(profile.config, profile.id)
+        sanitize_fingerprint_config(profile.config)
         fp_file = udd / "fingerprint.json"
         fp_file.write_text(json.dumps(engine_config(profile.config)), encoding="utf-8")
 
