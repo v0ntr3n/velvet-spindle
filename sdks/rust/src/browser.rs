@@ -805,5 +805,26 @@ mod antibot_launch_tests {
             x11: false,
         });
         assert!(disabled.iter().any(|a| a == "--disable-features=WebGPU"));
+        assert!(!disabled.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(!disabled.iter().any(|a| a == "--shardx-automation"));
+
+        let cdp_opts = LaunchOptions { cdp: true, ..Default::default() };
+        let cdp_args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &no_gpu,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &cdp_opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(cdp_args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(cdp_args.iter().any(|a| a == "--shardx-automation"));
+        assert!(!cdp_args.iter().any(|a| a == "--hide-crash-restore-bubble"));
     }
 }

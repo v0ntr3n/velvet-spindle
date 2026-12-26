@@ -139,6 +139,17 @@ paths:
         Returns a fully uniquified fingerprint for the **host** operating
         system, without persisting it. Equivalent to
         `/fingerprint/new/{platform}` with the launcher host's platform.
+      parameters:
+        - name: real_gpu
+          in: query
+          required: false
+          description: |
+            When `true`, strips `webgl` and `webgpu` and sets
+            `fingerprint._meta = { "real_gpu": true }` so the profile passes
+            through the host's real GPU.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: A uniquified, unsaved fingerprint.
@@ -173,6 +184,16 @@ paths:
           schema:
             type: string
             enum: [Windows, macOS, Linux]
+        - name: real_gpu
+          in: query
+          required: false
+          description: |
+            When `true`, strips `webgl` and `webgpu` and sets
+            `fingerprint._meta = { "real_gpu": true }` so the profile passes
+            through the host's real GPU.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: A uniquified, unsaved fingerprint.
@@ -367,21 +388,23 @@ paths:
   /profiles/{id}/start:
     post:
       tags: [Profiles]
-      summary: Launch a profile (with CDP)
+      summary: Launch a profile
       description: |
-        Spawns the ShardBrowser engine for the profile with remote-debugging
-        enabled, resolves any `auto` timezone/locale/geo from the bound
-        proxy, and returns the CDP endpoint once Chrome has written its
-        DevToolsActivePort. CDP is enabled **only** on API launches (UI
-        launches stay debugging-free for anti-detect). The call waits up to
-        30 seconds for the endpoint; if it still has none, `cdp` is `null`
-        and `cdp_error` says what happened and where to read the port
-        yourself. Works for both regular and temporary profiles.
+        Spawns the ShardBrowser engine for the profile (with remote-debugging
+        enabled by default), resolves any `auto` timezone/locale/geo from the
+        bound proxy, and returns the CDP endpoint once Chrome has written its
+        DevToolsActivePort. Pass `cdp: false` to launch without remote debugging
+        or `--shardx-automation` (the same debugging-free path as UI launches),
+        which returns `cdp: null` and `cdp_error: null`. When `cdp` is `true`
+        (default), the call waits up to 30 seconds for the endpoint; if it still
+        has none, `cdp` is `null` and `cdp_error` says what happened and where
+        to read the port yourself. Works for both regular and temporary
+        profiles.
       parameters:
         - $ref: "#/components/parameters/ProfileId"
       requestBody:
         required: false
-        description: Optional. Empty body launches headed.
+        description: Optional. Empty body launches headed with CDP enabled.
         content:
           application/json:
             schema:
@@ -405,6 +428,13 @@ paths:
                     For a window: start without the browser's idle pages (spare
                     tab process, Gemini extension, preloaded address bar popups).
                     Absent follows the "Lighter browser windows" setting.
+                cdp:
+                  type: boolean
+                  default: true
+                  description: |
+                    Whether to enable remote debugging and `--shardx-automation`.
+                    Defaults to `true`. Set to `false` for anti-detect manual /
+                    non-CDP launches (`cdp` and `cdp_error` return `null`).
                 password:
                   type: string
                   description: |
@@ -2021,6 +2051,12 @@ components:
             the host's own screen does. Frames can only be slowed, so the
             effective rate is the closest whole division of the host's panel at
             or under this.
+        real_gpu:
+          type: boolean
+          description: |
+            Pass through the host's real GPU (strips `webgl`/`webgpu` and stores
+            `_meta.real_gpu = true`). When omitted, inherits
+            `fingerprint._meta.real_gpu == true` if present.
         fingerprint:
           allOf: [{ $ref: "#/components/schemas/Fingerprint" }]
           description: Stored verbatim. Get one from /fingerprint/new and edit as needed.
@@ -2062,6 +2098,13 @@ components:
             the host's own screen does. Frames can only be slowed, so the
             effective rate is the closest whole division of the host's panel at
             or under this.
+        real_gpu:
+          type: boolean
+          description: |
+            Toggle host real-GPU passthrough: `true` strips `webgl`/`webgpu`
+            and sets `_meta.real_gpu = true`; `false` clears `_meta.real_gpu`.
+            When omitted and `fingerprint` is supplied, inherits
+            `fingerprint._meta.real_gpu == true` if present.
         fingerprint:
           allOf: [{ $ref: "#/components/schemas/Fingerprint" }]
           description: When present, REPLACES the stored fingerprint verbatim.
@@ -2094,6 +2137,11 @@ components:
             the host's own screen does. Frames can only be slowed, so the
             effective rate is the closest whole division of the host's panel at
             or under this.
+        real_gpu:
+          type: boolean
+          description: |
+            Pass through the host's real GPU (strips `webgl`/`webgpu` and stores
+            `_meta.real_gpu = true`).
         noise:
           type: object
           description: |

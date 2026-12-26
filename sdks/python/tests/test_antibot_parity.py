@@ -189,8 +189,24 @@ class AntiBotParityTest(unittest.TestCase):
             udd="/tmp/udd",
             use_real_screen=False,
             use_real_gpu=False,
+            cdp=False,
         )
         self.assertIn("--disable-features=WebGPU", disabled_wgpu)
+        self.assertNotIn("--remote-debugging-port=0", disabled_wgpu)
+        self.assertNotIn("--shardx-automation", disabled_wgpu)
+
+        cdp_argv = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=no_gpu_win,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            cdp=True,
+        )
+        self.assertIn("--remote-debugging-port=0", cdp_argv)
+        self.assertIn("--shardx-automation", cdp_argv)
+        self.assertNotIn("--hide-crash-restore-bubble", cdp_argv)
 
     def test_adopt_library_fields_forces_linux_webauthn_uvpa_false(self):
         lib = Path(tempfile.mkdtemp(prefix="shardx-uvpa-"))

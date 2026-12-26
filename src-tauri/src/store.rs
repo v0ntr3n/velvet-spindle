@@ -146,6 +146,13 @@ pub fn widevine_cache_dir() -> Result<PathBuf> {
     Ok(config_root()?.join("widevine-cdm"))
 }
 
+/// Cached host GPU/Dawn shader caches harvested from `gpu_caps::probe()`,
+/// keyed by engine version & build. Copied into fresh profile user-data dirs
+/// at launch to mitigate cold-start Dawn/D3D12 shader compilation latency (#7).
+pub fn gpu_shader_cache_dir() -> Result<PathBuf> {
+    Ok(config_root()?.join("gpu-shader-cache"))
+}
+
 pub fn proxies_path() -> Result<PathBuf> {
     Ok(config_root()?.join("proxies.json"))
 }

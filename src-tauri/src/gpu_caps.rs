@@ -63,6 +63,22 @@ pub struct HostGlCaps {
     /// machine that was asked and has no adapter, which is a real answer.
     #[serde(default)]
     pub webgpu: Option<Vec<String>>,
+    /// `GPUAdapter.info.vendor` of the host (e.g. `"amd"`, `"nvidia"`, `"intel"`, `"apple"`).
+    #[serde(default)]
+    pub webgpu_vendor: Option<String>,
+    /// `GPUAdapter.info.architecture` of the host (e.g. `"gcn-5"`, `"pascal"`, `"metal-3"`).
+    #[serde(default)]
+    pub webgpu_architecture: Option<String>,
+    /// `GPUAdapter.info.subgroupMinSize` of the host adapter.
+    #[serde(default)]
+    pub webgpu_subgroup_min_size: Option<u32>,
+    /// `GPUAdapter.info.subgroupMaxSize` of the host adapter.
+    #[serde(default)]
+    pub webgpu_subgroup_max_size: Option<u32>,
+    /// Observed hardware `@builtin(subgroup_size)` from a WGSL compute shader
+    /// when the host adapter exposes `"subgroups"` (e.g. 32 on NVIDIA vs 64 on AMD GCN).
+    #[serde(default)]
+    pub webgpu_compute_subgroup_size: Option<u32>,
     /// Engine build the probe ran against; a mismatch re-probes.
     pub engine_version: String,
 }
@@ -70,6 +86,11 @@ pub struct HostGlCaps {
 /// What a fingerprint would ask of this machine that the machine cannot give.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Compat {
+    /// False on any hard self-contradiction: missing WebGL/WebGPU capabilities,
+    /// a software host claiming hardware, or a WebGPU `subgroup_mismatch`.
+    /// `vendor_mismatch` is surfaced separately as an advisory/ranking signal so
+    /// cross-vendor templates that still match wave size remain usable as a
+    /// fallback while host-aware selection strictly prefers same-vendor first.
     pub compatible: bool,
     /// Extensions the profile declares for WebGL1 that the host lacks.
     pub missing_webgl1: Vec<String>,
@@ -84,6 +105,19 @@ pub struct Compat {
     /// mismatch even when every declared extension is supported.
     #[serde(default)]
     pub software_host: bool,
+    /// True when the host's observed WebGPU compute `@builtin(subgroup_size)`
+    /// (or exact `subgroupMinSize == subgroupMaxSize` fallback) falls outside the
+    /// template's `webgpu.subgroupMinSize..=subgroupMaxSize` range — e.g. claiming
+    /// NVIDIA Wave32 (`32..=32`) on an AMD Wave64 (`64`) host. Marks `compatible = false`.
+    #[serde(default)]
+    pub subgroup_mismatch: bool,
+    /// Advisory flag: true when the host has a non-empty, non-software
+    /// `webgpu_vendor` (e.g. `amd`, `nvidia`, `intel`, `apple`) and the template's
+    /// `webgpu.vendor` or WebGL vendor disagrees with it. Does not set
+    /// `compatible = false` on its own, but host-aware template selection prefers
+    /// `!vendor_mismatch` (Tier 1) before falling back to cross-vendor templates.
+    #[serde(default)]
+    pub vendor_mismatch: bool,
     /// The profile's own GPU string, so the UI can say "this is a Mali profile
     /// on an Apple GPU" without a second lookup.
     pub profile_renderer: String,
@@ -96,8 +130,9 @@ fn cache_path() -> Result<std::path::PathBuf> {
         .join("host-gl-caps.json"))
 }
 
-/// The cache file. Format 3 is the first that cannot hold a failed adapter
-/// request as "no WebGPU" (#174); older records are asked again.
+/// The cache file. Format 3 prevented caching a failed adapter request as
+/// "no WebGPU" (#174); format 4 adds WebGPU adapter info and observed compute
+/// `@builtin(subgroup_size)` (#5); older records are asked again.
 #[derive(Serialize, Deserialize)]
 struct Disk {
     #[serde(default)]
@@ -109,7 +144,7 @@ struct Disk {
     caps: HostGlCaps,
 }
 
-const DISK_FORMAT: u32 = 3;
+const DISK_FORMAT: u32 = 4;
 
 /// Whether an answer is kept for later runs. A machine without WebGPU is an
 /// answer; no WebGL, an unasked WebGPU or another engine build is not.
@@ -123,8 +158,41 @@ fn read_disk(text: &str, engine: &str, build: &str) -> Option<HostGlCaps> {
         .then_some(disk.caps)
 }
 
+/// Fast cache reader for non-blocking API callers: prefers an exact match for
+/// the installed engine version/build, and otherwise accepts any valid
+/// current-format cache record so API requests stay instant before a re-probe.
+fn read_disk_cached(text: &str, engine: &str, build: &str) -> Option<HostGlCaps> {
+    if let Some(exact) = read_disk(text, engine, build) {
+        return Some(exact);
+    }
+    let disk: Disk = serde_json::from_str(text).ok()?;
+    (disk.format == DISK_FORMAT && !disk.caps.webgl1.is_empty() && disk.caps.webgpu.is_some())
+        .then_some(disk.caps)
+}
+
 fn cached_for(engine: &str, build: &str) -> Option<HostGlCaps> {
     read_disk(&std::fs::read_to_string(cache_path().ok()?).ok()?, engine, build)
+}
+
+/// Read the cached `HostGlCaps` without launching the engine or waiting on a
+/// live probe. Checks the in-process memo first, then `host-gl-caps.json`.
+pub fn cached_host_caps() -> Option<HostGlCaps> {
+    #[cfg(test)]
+    if !store::test_config_set() {
+        return None;
+    }
+    let engine = runtime::engine_version().unwrap_or_default();
+    let build = runtime::engine_build().unwrap_or_default();
+    let key = format!("{engine}+{build}");
+    if let Ok(memo) = flight().0.try_lock() {
+        if memo.engine == key {
+            if let Some(Ok(caps)) = &memo.answer {
+                return Some(caps.clone());
+            }
+        }
+    }
+    let text = std::fs::read_to_string(cache_path().ok()?).ok()?;
+    read_disk_cached(&text, &engine, &build)
 }
 
 /// The JS the probe runs. Kept here rather than in a file so there is nothing
@@ -145,21 +213,88 @@ const PROBE_JS: &str = r#"(async () => {
   // No API or no adapter is an empty list, a real answer; a throw, a hang or a
   // page off a secure context (no navigator.gpu on any machine) is null: not asked.
   let webgpu = isSecureContext ? [] : null;
+  let webgpu_vendor = null;
+  let webgpu_architecture = null;
+  let webgpu_subgroup_min_size = null;
+  let webgpu_subgroup_max_size = null;
+  let webgpu_compute_subgroup_size = null;
+  let adapter = null;
   try {
     // A GPU channel that failed or restarted also gives no adapter: ask again.
     for (let i = 0; navigator.gpu && webgpu && i < 3; i++) {
       if (i) await new Promise((r) => setTimeout(r, 1000));
       const late = new Promise((_, no) => setTimeout(() => no(new Error('late')), 5000));
       const a = await Promise.race([navigator.gpu.requestAdapter(), late]);
-      if (a) { webgpu = [...a.features].sort(); break; }
+      if (a) { adapter = a; webgpu = [...a.features].sort(); break; }
     }
-  } catch (e) { webgpu = null; }
+  } catch (e) { webgpu = null; adapter = null; }
+  if (adapter) {
+    try {
+      const info = adapter.info || null;
+      if (info) {
+        if (typeof info.vendor === 'string' && info.vendor) webgpu_vendor = info.vendor;
+        if (typeof info.architecture === 'string' && info.architecture) webgpu_architecture = info.architecture;
+        if (typeof info.subgroupMinSize === 'number' && info.subgroupMinSize > 0) webgpu_subgroup_min_size = info.subgroupMinSize;
+        if (typeof info.subgroupMaxSize === 'number' && info.subgroupMaxSize > 0) webgpu_subgroup_max_size = info.subgroupMaxSize;
+      }
+    } catch (_) {}
+    if (adapter.features && adapter.features.has('subgroups')) {
+      let dev = null;
+      let timer = null;
+      try {
+        const deadline = new Promise((_, no) => {
+          timer = setTimeout(() => no(new Error('subgroup-timeout')), 3000);
+        });
+        const run = (async () => {
+          dev = await adapter.requestDevice({ requiredFeatures: ['subgroups'] });
+          const code = 'enable subgroups; @group(0) @binding(0) var<storage, read_write> o: array<atomic<u32>, 1>; @compute @workgroup_size(64) fn main(@builtin(subgroup_size) s: u32) { atomicOr(&o[0], s); }';
+          const mod = dev.createShaderModule({ code });
+          const pipe = dev.createComputePipeline({
+            layout: 'auto',
+            compute: { module: mod, entryPoint: 'main' },
+          });
+          const out = dev.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+          const read = dev.createBuffer({ size: 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const bg = dev.createBindGroup({
+            layout: pipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: { buffer: out } }],
+          });
+          const enc = dev.createCommandEncoder();
+          const pass = enc.beginComputePass();
+          pass.setPipeline(pipe);
+          pass.setBindGroup(0, bg);
+          pass.dispatchWorkgroups(1);
+          pass.end();
+          enc.copyBufferToBuffer(out, 0, read, 0, 4);
+          dev.queue.submit([enc.finish()]);
+          await read.mapAsync(GPUMapMode.READ);
+          const v = new Uint32Array(read.getMappedRange())[0];
+          read.unmap();
+          out.destroy();
+          read.destroy();
+          return v > 0 ? v : null;
+        })();
+        run.catch(() => {});
+        webgpu_compute_subgroup_size = await Promise.race([run, deadline]);
+      } catch (_) {
+        webgpu_compute_subgroup_size = null;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        try { if (dev) dev.destroy(); } catch (_) {}
+      }
+    }
+  }
   return JSON.stringify({
     renderer: name(c2) || name(c1),
     vendor: vend(c2) || vend(c1),
     webgl1: c1 ? c1.getSupportedExtensions() : [],
     webgl2: c2 ? c2.getSupportedExtensions() : [],
     webgpu,
+    webgpu_vendor,
+    webgpu_architecture,
+    webgpu_subgroup_min_size,
+    webgpu_subgroup_max_size,
+    webgpu_compute_subgroup_size,
   });
 })()"#;
 
@@ -296,8 +431,140 @@ pub async fn probe(force: bool) -> Result<HostGlCaps> {
         .await
 }
 
+/// Clean Chromium/Dawn GPU shader cache directories relative to a profile
+/// user-data dir. Contains only compiled shader/pipeline blobs (zero cookies,
+/// history, local storage, or session state).
+pub const SHADER_CACHE_SUBDIRS: &[&str] = &[
+    "GPUPersistentCache",
+    "Default/DawnWebGPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/GPUCache",
+];
+
+pub const SHADER_CACHE_META_FILE: &str = "meta.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShaderCacheMeta {
+    pub engine_version: String,
+    pub engine_build: String,
+}
+
+/// Join a slash-separated relative cache path onto `base` using native separators.
+pub fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(base.to_path_buf(), |p, seg| p.join(seg))
+}
+
+fn dir_has_files(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if store::is_os_litter(&entry.file_name()) {
+            continue;
+        }
+        let p = entry.path();
+        if p.is_file() {
+            return true;
+        }
+        if p.is_dir() && dir_has_files(&p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_shader_tree(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        if store::is_os_litter(&entry.file_name()) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_shader_tree(&from, &to)?;
+        } else if ty.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Harvest ONLY clean GPU/Dawn shader cache subdirs from a probe scratch dir
+/// into `cache_dir`, tagged with `meta.json` (`{ engine_version, engine_build }`).
+/// Never copies cookies, history, preferences, or session files. Returns the
+/// number of harvested cache subdirs; returns `Ok(0)` without touching an
+/// existing cache when no shader cache files are present.
+pub fn harvest_shader_cache_into(
+    scratch: &Path,
+    cache_dir: &Path,
+    engine_version: &str,
+    engine_build: &str,
+) -> Result<usize> {
+    let present: Vec<&str> = SHADER_CACHE_SUBDIRS
+        .iter()
+        .copied()
+        .filter(|rel| dir_has_files(&join_rel(scratch, rel)))
+        .collect();
+    if present.is_empty() {
+        return Ok(0);
+    }
+    let parent = cache_dir
+        .parent()
+        .ok_or_else(|| anyhow!("shader cache dir has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!(
+        ".gpu-shader-cache-incoming-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    let result = (|| -> Result<usize> {
+        std::fs::create_dir_all(&staging)?;
+        let mut copied = 0usize;
+        for rel in &present {
+            let src = join_rel(scratch, rel);
+            let dst = join_rel(&staging, rel);
+            if copy_shader_tree(&src, &dst).is_ok() {
+                copied += 1;
+            }
+        }
+        if copied == 0 {
+            return Ok(0);
+        }
+        let meta = ShaderCacheMeta {
+            engine_version: engine_version.to_string(),
+            engine_build: engine_build.to_string(),
+        };
+        std::fs::write(
+            staging.join(SHADER_CACHE_META_FILE),
+            serde_json::to_string_pretty(&meta)?,
+        )?;
+        let _ = std::fs::remove_dir_all(cache_dir);
+        std::fs::rename(&staging, cache_dir)?;
+        Ok(copied)
+    })();
+    if result.is_err() || matches!(result, Ok(0)) {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn try_harvest_shader_cache(scratch: &Path, engine: &str, build: &str) {
+    #[cfg(test)]
+    if !store::test_config_set() {
+        return;
+    }
+    if let Ok(cache_dir) = store::gpu_shader_cache_dir() {
+        let _ = harvest_shader_cache_into(scratch, &cache_dir, engine, build);
+    }
+}
+
 async fn ask_engine(binary: &Path, engine: &str, build: &str) -> Result<HostGlCaps> {
-    let raw = run_probe(binary, PROBE_DEADLINE).await?;
+    let raw = run_probe_for(binary, PROBE_DEADLINE, engine, build).await?;
     let caps = parse_answer(&raw, engine)?;
     // A cache that cannot be written costs a probe next run, not this answer.
     if let (true, Ok(path)) = (worth_keeping(&caps, engine), cache_path()) {
@@ -317,6 +584,19 @@ fn parse_answer(raw: &str, engine: &str) -> Result<HostGlCaps> {
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default()
     };
+    let opt_str = |key: &str| -> Option<String> {
+        parsed[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let opt_u32 = |key: &str| -> Option<u32> {
+        parsed[key]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+    };
     let renderer = parsed["renderer"].as_str().unwrap_or_default().to_string();
     // null: the adapter request threw or hung, which says nothing of the machine.
     // Neither does none on a Metal GPU: Chrome's WebGPU runs on every one (#174).
@@ -324,12 +604,34 @@ fn parse_answer(raw: &str, engine: &str) -> Result<HostGlCaps> {
         .is_array()
         .then(|| list(&parsed["webgpu"]))
         .filter(|w| !w.is_empty() || !renderer.contains("Metal Renderer"));
+    let (
+        webgpu_vendor,
+        webgpu_architecture,
+        webgpu_subgroup_min_size,
+        webgpu_subgroup_max_size,
+        webgpu_compute_subgroup_size,
+    ) = if webgpu.is_some() {
+        (
+            opt_str("webgpu_vendor"),
+            opt_str("webgpu_architecture"),
+            opt_u32("webgpu_subgroup_min_size"),
+            opt_u32("webgpu_subgroup_max_size"),
+            opt_u32("webgpu_compute_subgroup_size"),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
     let caps = HostGlCaps {
         renderer,
         vendor: parsed["vendor"].as_str().unwrap_or_default().to_string(),
         webgl1: list(&parsed["webgl1"]),
         webgl2: list(&parsed["webgl2"]),
         webgpu,
+        webgpu_vendor,
+        webgpu_architecture,
+        webgpu_subgroup_min_size,
+        webgpu_subgroup_max_size,
+        webgpu_compute_subgroup_size,
         engine_version: engine.to_string(),
     };
     if caps.webgl1.is_empty() {
@@ -346,15 +648,31 @@ fn scratch_dir() -> PathBuf {
     std::env::temp_dir().join(format!("shardx-glcaps-{}-{n}", std::process::id()))
 }
 
-/// One engine start, bounded by `deadline`. On return the engine and all it
-/// started are gone, and so is its scratch dir.
-async fn run_probe(binary: &Path, deadline: Duration) -> Result<String> {
+/// One engine start, bounded by `deadline`. Harvests clean GPU/Dawn shader
+/// caches before removing the scratch dir so fresh profiles skip cold compilation.
+async fn run_probe_for(binary: &Path, deadline: Duration, engine: &str, build: &str) -> Result<String> {
     let scratch = scratch_dir();
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch)?;
     let out = run_engine(binary, &scratch, deadline).await;
+    if out.is_ok() {
+        try_harvest_shader_cache(&scratch, engine, build);
+    }
     remove_scratch(&scratch).await;
     out
+}
+
+#[cfg(test)]
+async fn run_probe(binary: &Path, deadline: Duration) -> Result<String> {
+    let (engine, build) = if store::test_config_set() {
+        (
+            runtime::engine_version().unwrap_or_default(),
+            runtime::engine_build().unwrap_or_default(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    run_probe_for(binary, deadline, &engine, &build).await
 }
 
 async fn run_engine(binary: &Path, scratch: &Path, deadline: Duration) -> Result<String> {
@@ -457,6 +775,57 @@ pub fn is_software_renderer(renderer: &str) -> bool {
         || r.contains("microsoft basic render driver")
 }
 
+/// Canonical hardware GPU vendor name from either `GPUAdapter.info.vendor`
+/// (e.g. `"amd"`, `"nvidia"`, `"intel"`, `"apple"`) or a WebGL vendor/renderer
+/// string (e.g. `"Google Inc. (NVIDIA Corporation)"`, `"ANGLE (AMD, ...)"`).
+/// Returns `None` for empty strings and software/virtual adapters (SwiftShader,
+/// llvmpipe, Microsoft Basic Render Driver, generic `"Google Inc."`).
+pub fn canonical_gpu_vendor(raw: &str) -> Option<&'static str> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || is_software_renderer(&s) {
+        return None;
+    }
+    let has_word = |w: &str| {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == w)
+    };
+    if has_word("amd")
+        || has_word("radeon")
+        || has_word("ati")
+        || s.contains("advanced micro devices")
+    {
+        return Some("amd");
+    }
+    if has_word("nvidia") || has_word("geforce") || has_word("quadro") {
+        return Some("nvidia");
+    }
+    if has_word("intel") {
+        return Some("intel");
+    }
+    if has_word("apple") {
+        return Some("apple");
+    }
+    if has_word("arm") || has_word("mali") {
+        return Some("arm");
+    }
+    if has_word("qualcomm") || has_word("adreno") {
+        return Some("qualcomm");
+    }
+    None
+}
+
+/// Host's effective hardware WebGPU subgroup size: prefers the actual observed
+/// compute `@builtin(subgroup_size)`, falling back to `subgroupMinSize` when
+/// the adapter advertises a fixed size (`subgroupMinSize == subgroupMaxSize`).
+fn host_subgroup_size(caps: &HostGlCaps) -> Option<u32> {
+    caps.webgpu_compute_subgroup_size
+        .filter(|&s| s > 0)
+        .or_else(|| match (caps.webgpu_subgroup_min_size, caps.webgpu_subgroup_max_size) {
+            (Some(mn), Some(mx)) if mn > 0 && mn == mx => Some(mn),
+            _ => None,
+        })
+}
+
 /// Which of a fingerprint's declared extensions this machine cannot back.
 ///
 /// Only the direction that matters is checked. A profile that declares FEWER
@@ -513,15 +882,55 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
     let software_host = is_software_renderer(&caps.renderer)
         && !profile_renderer.is_empty()
         && !is_software_renderer(&profile_renderer);
+    // WebGPU compute `@builtin(subgroup_size)` runs on the real host silicon;
+    // claiming a template whose `subgroupMinSize..=subgroupMaxSize` excludes it
+    // (e.g. NVIDIA Wave32 `32..=32` on an AMD GCN Wave64 `64` host) is a hard
+    // self-contradiction (#5).
+    let tpl_subgroup_range = || -> Option<(u32, u32)> {
+        let mn = payload["webgpu"]["subgroupMinSize"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)?;
+        let mx = payload["webgpu"]["subgroupMaxSize"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v >= mn)?;
+        Some((mn, mx))
+    };
+    let subgroup_mismatch = match (host_subgroup_size(caps), tpl_subgroup_range()) {
+        (Some(host_sg), Some((tpl_min, tpl_max))) => host_sg < tpl_min || host_sg > tpl_max,
+        _ => false,
+    };
+    // Hardware vendor comparison: only asserted when the host reports a
+    // non-empty, non-software `webgpu_vendor`. Kept as an advisory/ranking
+    // mismatch rather than forcing `compatible = false` so same-subgroup
+    // cross-vendor templates remain selectable as a fallback tier.
+    let host_vendor = if is_software_renderer(&caps.renderer) {
+        None
+    } else {
+        caps.webgpu_vendor.as_deref().and_then(canonical_gpu_vendor)
+    };
+    let template_vendor = payload["webgpu"]["vendor"]
+        .as_str()
+        .and_then(canonical_gpu_vendor)
+        .or_else(|| payload["webgl"]["vendor"].as_str().and_then(canonical_gpu_vendor))
+        .or_else(|| payload["webgl"]["renderer"].as_str().and_then(canonical_gpu_vendor));
+    let vendor_mismatch = match (host_vendor, template_vendor) {
+        (Some(h), Some(t)) => h != t,
+        _ => false,
+    };
     Compat {
         compatible: missing_webgl1.is_empty()
             && missing_webgl2.is_empty()
             && missing_webgpu.is_empty()
-            && !software_host,
+            && !software_host
+            && !subgroup_mismatch,
         missing_webgl1,
         missing_webgl2,
         missing_webgpu,
         software_host,
+        subgroup_mismatch,
+        vendor_mismatch,
         profile_renderer,
     }
 }
@@ -542,6 +951,7 @@ mod tests {
                 "shader-f16".into(),
             ]),
             engine_version: String::new(),
+            ..Default::default()
         }
     }
 
@@ -711,6 +1121,7 @@ mod tests {
             webgl2: strings(M3_MAX_WEBGL2),
             webgpu,
             engine_version: "158.0.8127.36".into(),
+            ..Default::default()
         }
     }
 
@@ -779,6 +1190,13 @@ mod tests {
         let stuck = m3_max_host(Some(vec![]));
         let old = serde_json::to_string(&Disk { format: 2, engine_build: String::new(), caps: stuck }).unwrap();
         assert!(read_disk(&old, "158.0.8127.36", "").is_none());
+        let old3 = serde_json::to_string(&Disk {
+            format: 3,
+            engine_build: "3".into(),
+            caps: m3_max_host(Some(strings(M3_MAX_WEBGPU))),
+        })
+        .unwrap();
+        assert!(read_disk(&old3, "158.0.8127.36", "3").is_none(), "format 3 lacks WebGPU subgroup/vendor info");
         let good = m3_max_host(Some(strings(M3_MAX_WEBGPU)));
         let disk = serde_json::to_string(&Disk { format: DISK_FORMAT, engine_build: "3".into(), caps: good }).unwrap();
         assert!(read_disk(&disk, "158.0.8127.36", "4").is_none(), "a rebuild of the same Chromium");
@@ -801,7 +1219,9 @@ mod tests {
                 webgl1: strings(M3_MAX_WEBGL1),
                 webgl2: strings(M3_MAX_WEBGL2),
                 webgpu: Some(vec![]),
+                webgpu_vendor: Some("google".into()),
                 engine_version: "159.0.8154.58".into(),
+                ..Default::default()
             };
             let hw_profile = json!({
                 "webgl": {
@@ -813,17 +1233,250 @@ mod tests {
             let c = compat(&hw_profile, &host);
             assert!(!c.compatible, "software host {sw} must flag hardware GPU template");
             assert!(c.software_host);
+            assert!(!c.vendor_mismatch, "software host should not assert hardware vendor mismatch");
             assert!(c.missing_webgl1.is_empty() && c.missing_webgl2.is_empty());
 
             // A profile with no webgl block (real_gpu) or matching software renderer stays compatible.
             assert!(compat(&json!({}), &host).compatible);
             let sw_profile = json!({ "webgl": { "renderer": sw, "extensions": ["ANGLE_instanced_arrays"] } });
             let sw_c = compat(&sw_profile, &host);
-            assert!(sw_c.compatible && !sw_c.software_host);
+            assert!(sw_c.compatible && !sw_c.software_host && !sw_c.vendor_mismatch);
         }
         assert!(!is_software_renderer(M3_MAX));
         assert!(!is_software_renderer(RADEON));
         assert!(!is_software_renderer(MESA));
+    }
+
+    #[test]
+    fn issue_5_parse_answer_captures_webgpu_adapter_and_compute_subgroup_size() {
+        let raw = json!({
+            "renderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+            "vendor": "Google Inc. (AMD)",
+            "webgl1": ["EXT_float_blend"],
+            "webgl2": ["EXT_float_blend"],
+            "webgpu": ["shader-f16", "subgroups"],
+            "webgpu_vendor": "amd",
+            "webgpu_architecture": "gcn-5",
+            "webgpu_subgroup_min_size": 64,
+            "webgpu_subgroup_max_size": 64,
+            "webgpu_compute_subgroup_size": 64,
+        });
+        let parsed = parse_answer(&raw.to_string(), "159.0.8154.58").unwrap();
+        assert_eq!(parsed.webgpu_vendor.as_deref(), Some("amd"));
+        assert_eq!(parsed.webgpu_architecture.as_deref(), Some("gcn-5"));
+        assert_eq!(parsed.webgpu_subgroup_min_size, Some(64));
+        assert_eq!(parsed.webgpu_subgroup_max_size, Some(64));
+        assert_eq!(parsed.webgpu_compute_subgroup_size, Some(64));
+
+        // Zeroes / empty strings are normalized to None, and a failed WebGPU probe clears all adapter fields.
+        let zeroed = json!({
+            "renderer": "ANGLE (Intel, Intel(R) HD Graphics 4600, D3D11)",
+            "vendor": "Google Inc. (Intel)",
+            "webgl1": ["EXT_float_blend"],
+            "webgl2": [],
+            "webgpu": ["shader-f16"],
+            "webgpu_vendor": "  ",
+            "webgpu_architecture": "",
+            "webgpu_subgroup_min_size": 0,
+            "webgpu_subgroup_max_size": 0,
+            "webgpu_compute_subgroup_size": null,
+        });
+        let z = parse_answer(&zeroed.to_string(), "159").unwrap();
+        assert_eq!(z.webgpu_vendor, None);
+        assert_eq!(z.webgpu_architecture, None);
+        assert_eq!(z.webgpu_subgroup_min_size, None);
+        assert_eq!(z.webgpu_subgroup_max_size, None);
+        assert_eq!(z.webgpu_compute_subgroup_size, None);
+
+        let failed_metal = json!({
+            "renderer": M3_MAX,
+            "vendor": "Google Inc. (Apple)",
+            "webgl1": ["EXT_float_blend"],
+            "webgl2": [],
+            "webgpu": [],
+            "webgpu_vendor": "apple",
+            "webgpu_compute_subgroup_size": 32,
+        });
+        let fm = parse_answer(&failed_metal.to_string(), "159").unwrap();
+        assert_eq!(fm.webgpu, None);
+        assert_eq!(fm.webgpu_vendor, None);
+        assert_eq!(fm.webgpu_compute_subgroup_size, None);
+    }
+
+    #[test]
+    fn issue_5_amd_wave64_host_flags_nvidia_wave32_and_accepts_amd_templates() {
+        let amd_host = HostGlCaps {
+            renderer: "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["shader-f16".into(), "subgroups".into()]),
+            webgpu_vendor: Some("amd".into()),
+            webgpu_architecture: Some("gcn-5".into()),
+            webgpu_subgroup_min_size: Some(64),
+            webgpu_subgroup_max_size: Some(64),
+            webgpu_compute_subgroup_size: Some(64),
+            engine_version: "159.0.8154.58".into(),
+        };
+
+        // NVIDIA Quadro P4000 (Wave32) on AMD GCN-5 (Wave64) -> hard subgroup_mismatch + vendor_mismatch -> incompatible.
+        let quadro = json!({
+            "webgl": {
+                "vendor": "Google Inc. (NVIDIA)",
+                "renderer": "ANGLE (NVIDIA, NVIDIA Quadro P4000 (0x00001BB1) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                "extensions": ["EXT_float_blend"],
+                "extensions_v2": ["EXT_float_blend"],
+            },
+            "webgpu": {
+                "vendor": "nvidia",
+                "architecture": "pascal",
+                "features": ["shader-f16", "subgroups"],
+                "subgroupMinSize": 32,
+                "subgroupMaxSize": 32,
+            }
+        });
+        let qc = compat(&quadro, &amd_host);
+        assert!(!qc.compatible);
+        assert!(qc.subgroup_mismatch);
+        assert!(qc.vendor_mismatch);
+
+        // AMD GCN-5 (64..=64) -> exact match.
+        let amd_gcn = json!({
+            "webgl": {
+                "vendor": "Google Inc. (AMD)",
+                "renderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+                "extensions": ["EXT_float_blend"],
+                "extensions_v2": ["EXT_float_blend"],
+            },
+            "webgpu": {
+                "vendor": "amd",
+                "architecture": "gcn-5",
+                "features": ["shader-f16", "subgroups"],
+                "subgroupMinSize": 64,
+                "subgroupMaxSize": 64,
+            }
+        });
+        let gc = compat(&amd_gcn, &amd_host);
+        assert!(gc.compatible && !gc.subgroup_mismatch && !gc.vendor_mismatch);
+
+        // AMD RDNA-3 (32..=64) covers 64 -> compatible & same vendor.
+        let amd_rdna = json!({
+            "webgl": {
+                "vendor": "Google Inc. (AMD)",
+                "renderer": RADEON,
+                "extensions": ["EXT_float_blend"],
+                "extensions_v2": ["EXT_float_blend"],
+            },
+            "webgpu": {
+                "vendor": "amd",
+                "architecture": "rdna-3",
+                "features": ["shader-f16", "subgroups"],
+                "subgroupMinSize": 32,
+                "subgroupMaxSize": 64,
+            }
+        });
+        let rc = compat(&amd_rdna, &amd_host);
+        assert!(rc.compatible && !rc.subgroup_mismatch && !rc.vendor_mismatch);
+
+        // Fallback when compute subgroup probe didn't run but adapter min==max==64.
+        let mut fallback_host = amd_host.clone();
+        fallback_host.webgpu_compute_subgroup_size = None;
+        let fc = compat(&quadro, &fallback_host);
+        assert!(!fc.compatible && fc.subgroup_mismatch);
+
+        // When compute size is absent and adapter min != max (32..=64), no false subgroup mismatch.
+        let mut range_host = amd_host.clone();
+        range_host.webgpu_compute_subgroup_size = None;
+        range_host.webgpu_subgroup_min_size = Some(32);
+        range_host.webgpu_subgroup_max_size = Some(64);
+        let rng = compat(&quadro, &range_host);
+        assert!(rng.compatible && !rng.subgroup_mismatch && rng.vendor_mismatch);
+
+        // Cross-vendor template whose subgroup range covers host wave size stays compatible
+        // with `vendor_mismatch: true` so selector tiers prefer same-vendor first.
+        let nvidia_host = HostGlCaps {
+            renderer: "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)".into(),
+            vendor: "Google Inc. (NVIDIA)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["shader-f16".into(), "subgroups".into()]),
+            webgpu_vendor: Some("nvidia".into()),
+            webgpu_architecture: Some("turing".into()),
+            webgpu_subgroup_min_size: Some(32),
+            webgpu_subgroup_max_size: Some(32),
+            webgpu_compute_subgroup_size: Some(32),
+            engine_version: "159.0.8154.58".into(),
+        };
+        let cross = compat(&amd_rdna, &nvidia_host);
+        assert!(cross.compatible, "32 is inside 32..=64 so no hard subgroup contradiction");
+        assert!(!cross.subgroup_mismatch);
+        assert!(cross.vendor_mismatch);
+
+        // Templates with 0/0 subgroup bounds (old Intel gen-7/gen-8) or real_gpu ({}) do not trigger subgroup_mismatch.
+        let intel_old = json!({
+            "webgl": { "vendor": "Google Inc. (Intel)", "extensions": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "intel", "architecture": "gen-7", "subgroupMinSize": 0, "subgroupMaxSize": 0 }
+        });
+        let ic = compat(&intel_old, &amd_host);
+        assert!(ic.compatible && !ic.subgroup_mismatch && ic.vendor_mismatch);
+        let real_gpu = compat(&json!({}), &amd_host);
+        assert!(real_gpu.compatible && !real_gpu.subgroup_mismatch && !real_gpu.vendor_mismatch);
+
+        // Linux template with no webgpu block still resolves vendor from webgl.vendor.
+        let linux_nv = json!({
+            "webgl": {
+                "vendor": "Google Inc. (NVIDIA Corporation)",
+                "renderer": "ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.5.0)",
+                "extensions": ["EXT_float_blend"],
+            }
+        });
+        let lc = compat(&linux_nv, &amd_host);
+        assert!(lc.compatible && !lc.subgroup_mismatch && lc.vendor_mismatch);
+    }
+
+    #[test]
+    fn issue_5_canonical_vendor_and_cached_reader_and_serde_defaults() {
+        assert_eq!(canonical_gpu_vendor("amd"), Some("amd"));
+        assert_eq!(canonical_gpu_vendor("Google Inc. (AMD)"), Some("amd"));
+        assert_eq!(canonical_gpu_vendor("ATI Technologies Inc."), Some("amd"));
+        assert_eq!(canonical_gpu_vendor("Google Inc. (NVIDIA Corporation)"), Some("nvidia"));
+        assert_eq!(canonical_gpu_vendor("NVIDIA"), Some("nvidia"));
+        assert_eq!(canonical_gpu_vendor("Google Inc. (Intel)"), Some("intel"));
+        assert_eq!(canonical_gpu_vendor("Google Inc. (Apple)"), Some("apple"));
+        assert_eq!(canonical_gpu_vendor("Google Inc. (ARM)"), Some("arm"));
+        assert_eq!(canonical_gpu_vendor("Google Inc. (Qualcomm)"), Some("qualcomm"));
+        assert_eq!(canonical_gpu_vendor("google"), None);
+        assert_eq!(canonical_gpu_vendor("Google Inc."), None);
+        assert_eq!(canonical_gpu_vendor("mesa"), None);
+        assert_eq!(canonical_gpu_vendor("Microsoft Basic Render Driver"), None);
+        assert_eq!(canonical_gpu_vendor("Google SwiftShader"), None);
+        assert_eq!(canonical_gpu_vendor(""), None);
+
+        // `read_disk_cached` prefers exact engine/build, falls back to any valid format-4 cache,
+        // and rejects obsolete format 3 or missing WebGPU answers.
+        let mut c = caps();
+        c.engine_version = "159.0.8154.58".into();
+        c.webgpu_vendor = Some("amd".into());
+        c.webgpu_compute_subgroup_size = Some(64);
+        let f4 = serde_json::to_string(&Disk { format: DISK_FORMAT, engine_build: "1".into(), caps: c.clone() }).unwrap();
+        assert_eq!(read_disk_cached(&f4, "159.0.8154.58", "1").unwrap().webgpu_compute_subgroup_size, Some(64));
+        assert_eq!(read_disk_cached(&f4, "159.0.8154.59", "2").unwrap().webgpu_vendor.as_deref(), Some("amd"));
+        let f3 = serde_json::to_string(&Disk { format: 3, engine_build: "1".into(), caps: c }).unwrap();
+        assert!(read_disk_cached(&f3, "159.0.8154.58", "1").is_none());
+
+        // Legacy JSON missing the new fields deserializes cleanly via #[serde(default)].
+        let legacy_caps: HostGlCaps = serde_json::from_str(
+            r#"{"renderer":"R","vendor":"V","webgl1":["A"],"webgl2":[],"engine_version":"159"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_caps.webgpu_vendor, None);
+        assert_eq!(legacy_caps.webgpu_compute_subgroup_size, None);
+        let legacy_compat: Compat = serde_json::from_str(
+            r#"{"compatible":true,"missing_webgl1":[],"missing_webgl2":[],"profile_renderer":"R"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_compat.subgroup_mismatch);
+        assert!(!legacy_compat.vendor_mismatch);
     }
 
     use std::sync::atomic::AtomicUsize;
@@ -970,5 +1623,76 @@ mod tests {
             caps.webgl1.len(),
             caps.webgpu.as_ref().map(Vec::len)
         );
+    }
+
+    #[test]
+    fn issue_7_shader_cache_harvest_copies_only_clean_subdirs_and_writes_meta() {
+        let base = std::env::temp_dir().join(format!(
+            "shardx-shader-harvest-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let scratch = base.join("scratch");
+        let cache = base.join("gpu-shader-cache");
+
+        // Populate 3 of the 4 allowed shader cache subdirs + sensitive browser state that MUST NOT be harvested.
+        for (rel, file, bytes) in [
+            ("GPUPersistentCache", "shader.bin", b"gpu-persistent".as_slice()),
+            ("Default/DawnWebGPUCache/index-dir", "the-real-index", b"dawn-wgsl".as_slice()),
+            ("Default/GPUCache", "data_0", b"gl-cache".as_slice()),
+        ] {
+            let dir = join_rel(&scratch, rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), bytes).unwrap();
+        }
+        std::fs::write(scratch.join("Local State"), b"secret-local-state").unwrap();
+        std::fs::write(scratch.join("probe.html"), b"<!doctype html>").unwrap();
+        std::fs::write(scratch.join("Default").join("Cookies"), b"secret-cookies").unwrap();
+        std::fs::write(scratch.join("Default").join("History"), b"secret-history").unwrap();
+        std::fs::write(scratch.join("Default").join("Preferences"), b"secret-prefs").unwrap();
+
+        let copied = harvest_shader_cache_into(&scratch, &cache, "159.0.8154.58", "build-7").unwrap();
+        assert_eq!(copied, 3);
+        assert_eq!(
+            std::fs::read(join_rel(&cache, "GPUPersistentCache/shader.bin")).unwrap(),
+            b"gpu-persistent"
+        );
+        assert_eq!(
+            std::fs::read(join_rel(&cache, "Default/DawnWebGPUCache/index-dir/the-real-index")).unwrap(),
+            b"dawn-wgsl"
+        );
+        assert_eq!(
+            std::fs::read(join_rel(&cache, "Default/GPUCache/data_0")).unwrap(),
+            b"gl-cache"
+        );
+        assert!(!join_rel(&cache, "Default/DawnGraphiteCache").exists());
+        // Zero cookies, history, preferences, Local State, or probe.html leaked.
+        assert!(!cache.join("Local State").exists());
+        assert!(!cache.join("probe.html").exists());
+        assert!(!join_rel(&cache, "Default/Cookies").exists());
+        assert!(!join_rel(&cache, "Default/History").exists());
+        assert!(!join_rel(&cache, "Default/Preferences").exists());
+
+        let meta: ShaderCacheMeta =
+            serde_json::from_str(&std::fs::read_to_string(cache.join(SHADER_CACHE_META_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            meta,
+            ShaderCacheMeta {
+                engine_version: "159.0.8154.58".into(),
+                engine_build: "build-7".into(),
+            }
+        );
+
+        // An empty scratch dir returns Ok(0) and preserves the existing cache intact.
+        let empty_scratch = base.join("empty-scratch");
+        std::fs::create_dir_all(&empty_scratch).unwrap();
+        assert_eq!(
+            harvest_shader_cache_into(&empty_scratch, &cache, "159.0.8154.58", "build-8").unwrap(),
+            0
+        );
+        let meta_still: ShaderCacheMeta =
+            serde_json::from_str(&std::fs::read_to_string(cache.join(SHADER_CACHE_META_FILE)).unwrap()).unwrap();
+        assert_eq!(meta_still.engine_build, "build-7");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

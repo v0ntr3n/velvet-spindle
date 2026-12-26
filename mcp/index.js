@@ -268,15 +268,21 @@ server.tool(
 
 server.tool(
   "new_fingerprint",
-  "Generate a fresh uniquified fingerprint (random platform_version, host-aware CPU/RAM, this computer's screen on Windows/Linux, the template's on macOS/Android). Not persisted.",
-  { platform: z.enum(["Windows", "macOS", "Linux"]).optional() },
-  async ({ platform }) =>
-    text(await api(platform ? `/fingerprint/new/${platform}` : "/fingerprint/new")),
+  "Generate a fresh uniquified fingerprint (random platform_version, host-aware CPU/RAM, this computer's screen on Windows/Linux, the template's on macOS/Android). Set real_gpu: true to pass through the host's real GPU (strips webgl/webgpu and sets _meta.real_gpu = true). Not persisted.",
+  {
+    platform: z.enum(["Windows", "macOS", "Linux"]).optional(),
+    real_gpu: z.boolean().optional(),
+  },
+  async ({ platform, real_gpu }) => {
+    const base = platform ? `/fingerprint/new/${platform}` : "/fingerprint/new";
+    const path = real_gpu !== undefined ? `${base}?real_gpu=${real_gpu}` : base;
+    return text(await api(path));
+  },
 );
 
 server.tool(
   "create_profile",
-  "Create a persistent profile. If `fingerprint` is omitted, a new one is generated for `platform` (or the host OS). `proxy` is a string added to the store; `folder` files it.",
+  "Create a persistent profile. If `fingerprint` is omitted, a new one is generated for `platform` (or the host OS). `proxy` is a string added to the store; `folder` files it; `real_gpu: true` passes through the host GPU (strips webgl/webgpu and sets _meta.real_gpu = true).",
   {
     name: z.string().optional(),
     notes: z.string().optional(),
@@ -293,15 +299,19 @@ server.tool(
     // report. Frames can only be slowed, so a rate above the host's own screen
     // runs at the host's.
     refresh_rate: z.number().int().min(24).max(480).optional(),
+    // Pass through the host's real GPU (strips webgl/webgpu and records _meta.real_gpu = true).
+    real_gpu: z.boolean().optional(),
     fingerprint: z.any().optional(),
   },
-  async ({ name, notes, folder, proxy, proxy_id, platform, color, extensions, refresh_rate, fingerprint }) => {
+  async ({ name, notes, folder, proxy, proxy_id, platform, color, extensions, refresh_rate, real_gpu, fingerprint }) => {
     if (!fingerprint) {
-      const fp = await api(platform ? `/fingerprint/new/${platform}` : "/fingerprint/new");
+      const base = platform ? `/fingerprint/new/${platform}` : "/fingerprint/new";
+      const fpPath = real_gpu ? `${base}?real_gpu=true` : base;
+      const fp = await api(fpPath);
       fingerprint = fp.fingerprint;
     }
     const path = folder ? `/folders/${encodeURIComponent(folder)}/profiles` : "/profiles";
-    const body = { name, notes, proxy, proxy_id, color, extensions, refresh_rate, fingerprint };
+    const body = { name, notes, proxy, proxy_id, color, extensions, refresh_rate, real_gpu, fingerprint };
     if (folder) delete body.folder; // folder comes from the path
     return text(await api(path, { method: "POST", body }));
   },
@@ -309,7 +319,7 @@ server.tool(
 
 server.tool(
   "create_temporary_profile",
-  "Create a TEMPORARY profile (hidden from the list, auto-deleted on close). Random/specified fingerprint, optional inline proxy string and noise.",
+  "Create a TEMPORARY profile (hidden from the list, auto-deleted on close). Random/specified fingerprint, optional inline proxy string, noise, and real_gpu passthrough.",
   {
     fingerprint_id: z.string().optional(),
     platform: z.enum(["Windows", "macOS", "Linux"]).optional(),
@@ -333,6 +343,8 @@ server.tool(
       .optional(),
     // Claimed display refresh rate in Hz; absent means the engine's 60.
     refresh_rate: z.number().int().min(24).max(480).optional(),
+    // Pass through the host's real GPU (strips webgl/webgpu and records _meta.real_gpu = true).
+    real_gpu: z.boolean().optional(),
   },
   async (args) => text(await api("/profiles/temporary", { method: "POST", body: args })),
 );
@@ -352,6 +364,8 @@ server.tool(
     tags: z.array(z.string()).optional(),
     // Claimed display refresh rate in Hz; applied after `fingerprint`.
     refresh_rate: z.number().int().min(24).max(480).optional(),
+    // Pass through the host's real GPU (true strips webgl/webgpu and sets _meta.real_gpu = true; false clears it).
+    real_gpu: z.boolean().optional(),
     fingerprint: z.any().optional(),
   },
   async ({ id, ...body }) => text(await api(`/profiles/${id}`, { method: "PATCH", body })),
@@ -366,10 +380,24 @@ server.tool(
 
 server.tool(
   "start_profile",
-  "Launch a profile with CDP. Returns { pid, cdp:{ web_socket_debugger_url, http_url } }. The call waits up to 30s for the endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window, or \"light\" for headless in one process (about half the memory; a page crash closes the browser). lean starts a window without the browser's idle pages. A password-protected profile needs its password.",
-  { id: z.string(), headless: z.union([z.boolean(), z.literal("light")]).optional(), lean: z.boolean().optional(), password: z.string().optional() },
-  async ({ id, headless, lean, password }) =>
-    text(await api(`/profiles/${id}/start`, { method: "POST", body: { headless: headless === "light" ? "light" : !!headless, lean, password } })),
+  "Launch a profile (with CDP by default). Returns { profile_id, pid, headless, cdp, cdp_error }. Set cdp: false to launch without remote-debugging or --shardx-automation (returns cdp: null, cdp_error: null). Otherwise waits up to 30s for the CDP endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window, or \"light\" for headless in one process (about half the memory; a page crash closes the browser). lean starts a window without the browser's idle pages. A password-protected profile needs its password.",
+  {
+    id: z.string(),
+    headless: z.union([z.boolean(), z.literal("light")]).optional(),
+    lean: z.boolean().optional(),
+    cdp: z.boolean().optional(),
+    password: z.string().optional(),
+  },
+  async ({ id, headless, lean, cdp, password }) =>
+    text(await api(`/profiles/${id}/start`, {
+      method: "POST",
+      body: {
+        headless: headless === "light" ? "light" : !!headless,
+        lean,
+        ...(cdp !== undefined ? { cdp } : {}),
+        password,
+      },
+    })),
 );
 
 server.tool(

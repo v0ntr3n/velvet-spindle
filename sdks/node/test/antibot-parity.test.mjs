@@ -153,12 +153,27 @@ test("buildLaunchArgs pairs --shardx-real-screen with --window-size, adds --ozon
     profile: noGpuWin,
     fpFile: "/tmp/fp.json",
     udd: "/tmp/udd",
-    opts: {},
+    opts: { cdp: false },
     useRealScreen: false,
     useRealGpu: false,
     webrtcMode: "auto",
   });
   assert.ok(disabledWgpuArgs.includes("--disable-features=WebGPU"));
+  assert.ok(!disabledWgpuArgs.includes("--remote-debugging-port=0"));
+  assert.ok(!disabledWgpuArgs.includes("--shardx-automation"));
+
+  const cdpArgs = buildLaunchArgs({
+    profile: noGpuWin,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { cdp: true },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+  });
+  assert.ok(cdpArgs.includes("--remote-debugging-port=0"));
+  assert.ok(cdpArgs.includes("--shardx-automation"));
+  assert.ok(!cdpArgs.includes("--hide-crash-restore-bubble"));
 });
 
 test("adoptLibraryFields forces webauthn.uvpa = false on desktop Linux only", () => {

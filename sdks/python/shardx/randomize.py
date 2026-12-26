@@ -10,8 +10,11 @@ ceilinged by `host_ram_bucket_gb`.
 """
 from __future__ import annotations
 
+import functools
+import platform as _platform
 import random
 import re
+import sys
 from typing import Optional
 
 from .host import host_logical_cores, host_ram_bucket_gb
@@ -102,9 +105,51 @@ def _major(version: str) -> Optional[int]:
     return int(head) if re.fullmatch(r"\d+", head, re.ASCII) else None
 
 
+# First Windows 11 build number (Windows 11 21H2 = 22000; Win10 22H2 = 19045).
+WINDOWS_11_FIRST_BUILD = 22000
+
 # WebGPU features Chrome on Windows 10 never reports: its in-box D3D12 has no
 # SM 6.6 and no OPTIONS8 (#229).
 WINDOWS11_WEBGPU_FEATURES = ("subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max")
+
+
+def parse_windows_version_build(version: str) -> Optional[int]:
+    """Parse the Windows build number from a version string such as '10.0.19045'."""
+    parts = version.strip().split(".")
+    if len(parts) < 3:
+        return None
+    m = re.match(r"(\d+)", parts[2], re.ASCII)
+    if not m:
+        return None
+    build = int(m.group(1))
+    return build if build > 0 else None
+
+
+@functools.lru_cache(maxsize=1)
+def host_windows_build() -> Optional[int]:
+    """True host Windows build number on Windows (e.g. 19045 for Win10 22H2,
+    >= 22000 for Win11); None on non-Windows or if unreadable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        build = int(sys.getwindowsversion().build)  # type: ignore[attr-defined]
+        if build > 0:
+            return build
+    except Exception:
+        pass
+    try:
+        return parse_windows_version_build(_platform.version())
+    except Exception:
+        return None
+
+
+_get_host_windows_build = host_windows_build
+_HOST_DEFAULT: object = object()
+
+
+def is_windows_10_host_build(build: Optional[int]) -> bool:
+    """Whether `build` identifies a Windows 10 (or earlier) host (0 < build < 22000)."""
+    return isinstance(build, int) and not isinstance(build, bool) and 0 < build < WINDOWS_11_FIRST_BUILD
 
 
 def _current_version(config: dict) -> str:
@@ -138,28 +183,41 @@ def drop_windows11_webgpu_features(config: dict) -> bool:
     return True
 
 
-def randomize_platform_version(config: dict) -> None:
-    """In-place: pick a fresh `navigator.platform_version` (+ mirror to client_hints).
-    A Mac gets only versions its claimed chip can run; a Windows 10 pick also
-    loses the WebGPU features only Windows 11 reports."""
+def randomize_platform_version_for_host(config: dict, host_windows_build: Optional[int]) -> None:
+    """Pure testable helper: like `randomize_platform_version`, using an explicit
+    `host_windows_build` (None for non-Windows hosts). On a Windows 10 host
+    (0 < build < 22000), Windows profiles are always clamped to '10.0.0' and
+    stripped of `WINDOWS11_WEBGPU_FEATURES`."""
     platform = ((config.get("navigator") or {}).get("platform") or "")
-    pool = {
-        "macOS":   MACOS_PLATFORM_VERSIONS,
-        "Windows": WINDOWS_PLATFORM_VERSIONS,
-        "Linux":   LINUX_PLATFORM_VERSIONS,
-    }.get(platform)
-    if platform == "macOS":
-        first = _mac_first_major(config)
-        pool = [v for v in MACOS_PLATFORM_VERSIONS if (_major(v) or 0) >= first]
-    if not pool:
-        return
-    v = random.choice(pool)
+    if platform == "Windows" and is_windows_10_host_build(host_windows_build):
+        v = "10.0.0"
+    else:
+        pool = {
+            "macOS":   MACOS_PLATFORM_VERSIONS,
+            "Windows": WINDOWS_PLATFORM_VERSIONS,
+            "Linux":   LINUX_PLATFORM_VERSIONS,
+        }.get(platform)
+        if platform == "macOS":
+            first = _mac_first_major(config)
+            pool = [ver for ver in MACOS_PLATFORM_VERSIONS if (_major(ver) or 0) >= first]
+        if not pool:
+            return
+        v = random.choice(pool)
     nav = config.setdefault("navigator", {})
     nav["platform_version"] = v
     ch = config.get("client_hints")
     if isinstance(ch, dict):
         ch["platform_version"] = v
     drop_windows11_webgpu_features(config)
+
+
+def randomize_platform_version(config: dict, host_windows_build: object = _HOST_DEFAULT) -> None:
+    """In-place: pick a fresh `navigator.platform_version` (+ mirror to client_hints).
+    A Mac gets only versions its claimed chip can run; on a Windows 10 host,
+    Windows profiles always claim '10.0.0'; a Windows 10 pick also loses the
+    WebGPU features only Windows 11 reports."""
+    build = _get_host_windows_build() if host_windows_build is _HOST_DEFAULT else host_windows_build
+    randomize_platform_version_for_host(config, build)  # type: ignore[arg-type]
 
 
 def _settled_windows(version: str) -> str:
@@ -183,17 +241,20 @@ def _settled_macos(version: str, first_major: int) -> str:
     return ".".join(str(n) for n in nums)
 
 
-def settle_platform_version(config: dict) -> bool:
-    """In-place: a Windows or macOS `platform_version` Chrome could not report
-    (Windows 13/16/17, a two-part macOS version, an M4 on 14.x) becomes the
-    nearest one it can, in navigator and client_hints alike. Deterministic, so
-    launch applies it every time. Linux is left to the engine. Returns whether
-    anything changed. SDK equivalent of the launcher's function of the same name."""
+def settle_platform_version_for_host(config: dict, host_windows_build: Optional[int]) -> bool:
+    """Pure testable helper: like `settle_platform_version`, using an explicit
+    `host_windows_build` (None for non-Windows hosts). On a Windows 10 host
+    (0 < build < 22000), Windows profiles claiming Windows 11 (major >= 13) are
+    clamped to '10.0.0' and stripped of `WINDOWS11_WEBGPU_FEATURES`."""
     nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
     current = _current_version(config)
     platform = nav.get("platform")
+    win10_host = platform == "Windows" and is_windows_10_host_build(host_windows_build)
     if platform == "Windows":
         want = _settled_windows(current)
+        major = _major(want)
+        if win10_host and (major is None or major >= 13):
+            want = "10.0.0"
     elif platform == "macOS":
         want = _settled_macos(current, _mac_first_major(config))
     else:
@@ -204,7 +265,21 @@ def settle_platform_version(config: dict) -> bool:
         if isinstance(obj, dict) and obj.get("platform_version") != want:
             obj["platform_version"] = want
             changed = True
+    if win10_host and drop_windows11_webgpu_features(config):
+        changed = True
     return changed
+
+
+def settle_platform_version(config: dict, host_windows_build: object = _HOST_DEFAULT) -> bool:
+    """In-place: a Windows or macOS `platform_version` Chrome could not report
+    (Windows 13/16/17, a two-part macOS version, an M4 on 14.x) becomes the
+    nearest one it can, in navigator and client_hints alike. On a Windows 10
+    host, desktop Windows profiles are also clamped to '10.0.0' and stripped of
+    `WINDOWS11_WEBGPU_FEATURES`. Deterministic, so launch applies it every time.
+    Linux is left to the engine. Returns whether anything changed. SDK
+    equivalent of the launcher's function of the same name."""
+    build = _get_host_windows_build() if host_windows_build is _HOST_DEFAULT else host_windows_build
+    return settle_platform_version_for_host(config, build)  # type: ignore[arg-type]
 
 
 def x86_cores_for(host_cores: int) -> int:
