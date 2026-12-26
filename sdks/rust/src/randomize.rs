@@ -101,10 +101,63 @@ fn major_of(version: &str) -> Option<u32> {
     version.split('.').next()?.parse().ok()
 }
 
+/// First Windows 11 build number (Windows 11 21H2 = 22000; Win10 22H2 = 19045).
+pub const WINDOWS_11_FIRST_BUILD: u32 = 22000;
+
 /// WebGPU features Chrome on Windows 10 never reports: its in-box D3D12 has no SM 6.6 and no
 /// OPTIONS8 (#229).
 pub const WINDOWS11_WEBGPU_FEATURES: &[&str] =
     &["subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max"];
+
+/// Win32 `RTL_OSVERSIONINFOW` / `OSVERSIONINFOW` layout (276 bytes, align 4).
+#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
+#[repr(C)]
+struct OsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+/// True host Windows build number on Windows (`ntdll!RtlGetVersion`, cached once per process);
+/// `None` on non-Windows.
+#[cfg(target_os = "windows")]
+pub fn host_windows_build() -> Option<u32> {
+    use std::sync::OnceLock;
+    static BUILD: OnceLock<Option<u32>> = OnceLock::new();
+    *BUILD.get_or_init(|| {
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+        }
+        let mut info = OsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<OsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0u16; 128],
+        };
+        // SAFETY: `info` is valid, properly aligned, and initialized with its exact byte size
+        // (276 bytes), matching Win32 `RTL_OSVERSIONINFOW`. `RtlGetVersion` only writes to `info`.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        (status == 0 && info.dw_build_number > 0).then_some(info.dw_build_number)
+    })
+}
+
+/// True host Windows build number on Windows; `None` on non-Windows.
+#[cfg(not(target_os = "windows"))]
+pub fn host_windows_build() -> Option<u32> {
+    None
+}
+
+/// Whether `build` identifies a Windows 10 (or earlier) host (`0 < build < 22000`).
+pub fn is_windows_10_host_build(build: Option<u32>) -> bool {
+    matches!(build, Some(b) if b > 0 && b < WINDOWS_11_FIRST_BUILD)
+}
 
 /// The version the engine reads: client_hints over navigator, the first non-empty.
 fn current_version(cfg: &Value) -> String {
@@ -135,28 +188,44 @@ pub fn drop_windows11_webgpu_features(cfg: &mut Value) -> bool {
     list.len() != before
 }
 
-/// Pick a fresh `navigator.platform_version` (+ mirror to client_hints). A Mac gets only
-/// versions its claimed chip can run; a Windows 10 pick also loses the WebGPU features only
-/// Windows 11 reports.
-pub fn randomize_platform_version(cfg: &mut Value) {
+/// Pure testable helper: like [`randomize_platform_version`], using an explicit
+/// `host_win_build` (`None` for non-Windows hosts). On a Windows 10 host
+/// (`0 < build < 22000`), Windows profiles are always clamped to `"10.0.0"` and
+/// stripped of [`WINDOWS11_WEBGPU_FEATURES`].
+pub fn randomize_platform_version_for_host(cfg: &mut Value, host_win_build: Option<u32>) {
     let plat = platform_of(cfg);
-    let pool: Vec<&str> = match plat.as_str() {
-        "macOS" => {
-            let first = mac_first_major(cfg);
-            MACOS_PLATFORM_VERSIONS.iter().copied().filter(|v| major_of(v).unwrap_or(0) >= first).collect()
-        }
-        "Windows" => WINDOWS_PLATFORM_VERSIONS.to_vec(),
-        "Linux" => LINUX_PLATFORM_VERSIONS.to_vec(),
-        _ => return,
+    let v: String = if plat == "Windows" && is_windows_10_host_build(host_win_build) {
+        "10.0.0".to_string()
+    } else {
+        let pool: Vec<&str> = match plat.as_str() {
+            "macOS" => {
+                let first = mac_first_major(cfg);
+                MACOS_PLATFORM_VERSIONS
+                    .iter()
+                    .copied()
+                    .filter(|v| major_of(v).unwrap_or(0) >= first)
+                    .collect()
+            }
+            "Windows" => WINDOWS_PLATFORM_VERSIONS.to_vec(),
+            "Linux" => LINUX_PLATFORM_VERSIONS.to_vec(),
+            _ => return,
+        };
+        let mut rng = rand::thread_rng();
+        let Some(pick) = pool.choose(&mut rng) else { return };
+        (*pick).to_string()
     };
-    let mut rng = rand::thread_rng();
-    let Some(v) = pool.choose(&mut rng) else { return };
-    let v = v.to_string();
     ensure_obj(cfg, "navigator").insert("platform_version".into(), json!(v));
     if let Some(ch) = cfg.get_mut("client_hints").and_then(|c| c.as_object_mut()) {
         ch.insert("platform_version".into(), json!(v));
     }
     drop_windows11_webgpu_features(cfg);
+}
+
+/// Pick a fresh `navigator.platform_version` (+ mirror to client_hints). A Mac gets only
+/// versions its claimed chip can run; on a Windows 10 host, Windows profiles always claim
+/// `"10.0.0"`; a Windows 10 pick also loses the WebGPU features only Windows 11 reports.
+pub fn randomize_platform_version(cfg: &mut Value) {
+    randomize_platform_version_for_host(cfg, host_windows_build());
 }
 
 fn settled_windows(version: &str) -> &str {
@@ -185,14 +254,23 @@ fn settled_macos(version: &str, first_major: u32) -> String {
     format!("{}.{}.{}", parts[0], parts[1], parts[2])
 }
 
-/// A Windows or macOS `platform_version` Chrome could not report (Windows 13/16/17, a
-/// two-part macOS version, an M4 on 14.x) becomes the nearest one it can, in navigator and
-/// client_hints alike. Deterministic, so launch applies it every time; Linux is left to the
-/// engine. Whether anything changed. SDK equivalent of the launcher's function of the same name.
-pub fn settle_platform_version(cfg: &mut Value) -> bool {
+/// Pure testable helper: like [`settle_platform_version`], using an explicit
+/// `host_win_build` (`None` for non-Windows hosts). On a Windows 10 host
+/// (`0 < build < 22000`), Windows profiles claiming Windows 11 (`major >= 13`)
+/// are clamped to `"10.0.0"` and stripped of [`WINDOWS11_WEBGPU_FEATURES`].
+pub fn settle_platform_version_for_host(cfg: &mut Value, host_win_build: Option<u32>) -> bool {
     let current = current_version(cfg);
-    let want = match platform_of(cfg).as_str() {
-        "Windows" => settled_windows(&current).to_string(),
+    let plat = platform_of(cfg);
+    let win10_host = plat == "Windows" && is_windows_10_host_build(host_win_build);
+    let want = match plat.as_str() {
+        "Windows" => {
+            let s = settled_windows(&current);
+            if win10_host && major_of(s).map_or(true, |m| m >= 13) {
+                "10.0.0".to_string()
+            } else {
+                s.to_string()
+            }
+        }
         "macOS" => settled_macos(&current, mac_first_major(cfg)),
         _ => return false,
     };
@@ -204,7 +282,20 @@ pub fn settle_platform_version(cfg: &mut Value) -> bool {
             changed = true;
         }
     }
+    if win10_host && drop_windows11_webgpu_features(cfg) {
+        changed = true;
+    }
     changed
+}
+
+/// A Windows or macOS `platform_version` Chrome could not report (Windows 13/16/17, a
+/// two-part macOS version, an M4 on 14.x) becomes the nearest one it can, in navigator and
+/// client_hints alike. On a Windows 10 host, desktop Windows profiles are also clamped to
+/// `"10.0.0"` and stripped of [`WINDOWS11_WEBGPU_FEATURES`]. Deterministic, so launch
+/// applies it every time; Linux is left to the engine. Whether anything changed. SDK
+/// equivalent of the launcher's function of the same name.
+pub fn settle_platform_version(cfg: &mut Value) -> bool {
+    settle_platform_version_for_host(cfg, host_windows_build())
 }
 
 fn mac_hw_key<'a>(cfg: &'a Value, profile_id: Option<&'a str>) -> Option<&'static [(u64, u64)]> {
@@ -386,7 +477,7 @@ mod platform_version_tests {
             ("5.0.0", "10.0.0"), ("12.0.0", "10.0.0"), ("", "19.0.0"), ("x", "19.0.0"),
         ] {
             let mut c = profile("Windows", from, "");
-            assert_eq!(settle_platform_version(&mut c), from != to, "{from}");
+            assert_eq!(settle_platform_version_for_host(&mut c, None), from != to, "{from}");
             assert_eq!(pv(&c), (to.into(), to.into()), "{from}");
         }
     }
@@ -410,7 +501,7 @@ mod platform_version_tests {
     fn client_hints_win_and_navigator_is_brought_along() {
         let mut c = profile("Windows", "15.0.0", "");
         c["navigator"]["platform_version"] = json!("17.0.0");
-        assert!(settle_platform_version(&mut c));
+        assert!(settle_platform_version_for_host(&mut c, None));
         assert_eq!(pv(&c), ("15.0.0".into(), "15.0.0".into()));
     }
 
@@ -423,7 +514,7 @@ mod platform_version_tests {
     #[test]
     fn every_pool_value_is_already_settled_and_an_m5_draws_26_or_later() {
         for v in WINDOWS_PLATFORM_VERSIONS {
-            assert!(!settle_platform_version(&mut profile("Windows", v, "")), "{v}");
+            assert!(!settle_platform_version_for_host(&mut profile("Windows", v, ""), None), "{v}");
         }
         for v in MACOS_PLATFORM_VERSIONS {
             assert!(!settle_platform_version(&mut profile("macOS", v, M1)), "{v}");
@@ -469,6 +560,88 @@ mod platform_version_tests {
             randomize_platform_version(&mut c);
             let n = c["webgpu"]["features"].as_array().unwrap().len();
             assert_eq!(n, if claims_windows10(&c) { 2 } else { 5 }, "{:?}", pv(&c));
+        }
+    }
+
+    #[test]
+    fn os_version_info_w_matches_win32_abi_layout() {
+        assert_eq!(std::mem::size_of::<OsVersionInfoW>(), 276);
+        assert_eq!(std::mem::align_of::<OsVersionInfoW>(), 4);
+    }
+
+    #[test]
+    fn windows_10_host_build_predicate_and_clamping() {
+        assert_eq!(WINDOWS_11_FIRST_BUILD, 22000);
+        assert_eq!(
+            WINDOWS11_WEBGPU_FEATURES,
+            &["subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max"]
+        );
+        assert!(is_windows_10_host_build(Some(19045)));
+        assert!(is_windows_10_host_build(Some(21999)));
+        assert!(!is_windows_10_host_build(Some(22000)));
+        assert!(!is_windows_10_host_build(Some(22631)));
+        assert!(!is_windows_10_host_build(Some(26100)));
+        assert!(!is_windows_10_host_build(Some(0)));
+        assert!(!is_windows_10_host_build(None));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(host_windows_build(), None);
+
+        // Win10 host (19045): randomize ALWAYS picks 10.0.0 and strips Win11 WebGPU features.
+        for _ in 0..100 {
+            let mut c = with_features("19.0.0");
+            randomize_platform_version_for_host(&mut c, Some(19045));
+            assert_eq!(pv(&c), ("10.0.0".into(), "10.0.0".into()));
+            assert_eq!(c["webgpu"]["features"], json!(["subgroups", "shader-f16"]));
+        }
+
+        // Non-Windows profiles stay untouched on a Win10 host.
+        let mut mac = with_features("15.8.2");
+        mac["navigator"]["platform"] = json!("macOS");
+        mac["webgl"]["renderer"] = json!(M1);
+        randomize_platform_version_for_host(&mut mac, Some(19045));
+        assert_ne!(pv(&mac).0, "10.0.0");
+        assert_eq!(mac["webgpu"]["features"].as_array().unwrap().len(), 5);
+
+        let mut mac_settle = with_features("15.8.2");
+        mac_settle["navigator"]["platform"] = json!("macOS");
+        mac_settle["webgl"]["renderer"] = json!(M1);
+        assert!(!settle_platform_version_for_host(&mut mac_settle, Some(19045)));
+        assert!(!settle_platform_version_for_host(&mut profile("Linux", "6.8.0", ""), Some(19045)));
+        assert!(!settle_platform_version_for_host(&mut profile("Android", "16.0.0", ""), Some(19045)));
+
+        // Win10 host: settle clamps Win11 versions to 10.0.0 and strips Win11 features idempotently.
+        for from in ["15.0.0", "19.0.0", "13.0.0", ""] {
+            let mut c = with_features(from);
+            assert!(settle_platform_version_for_host(&mut c, Some(19045)), "{from}");
+            assert_eq!(pv(&c), ("10.0.0".into(), "10.0.0".into()), "{from}");
+            assert_eq!(c["webgpu"]["features"], json!(["subgroups", "shader-f16"]), "{from}");
+            assert!(!settle_platform_version_for_host(&mut c, Some(19045)), "idempotent: {from}");
+        }
+        // Already 10.0.0 on Win10 host still strips stale Win11 WebGPU features.
+        let mut stale = with_features("10.0.0");
+        assert!(settle_platform_version_for_host(&mut stale, Some(19045)));
+        assert_eq!(stale["webgpu"]["features"], json!(["subgroups", "shader-f16"]));
+        assert!(!settle_platform_version_for_host(&mut stale, Some(19045)));
+
+        // Win11 (26100) and non-Windows (None): Win11 versions & features stay intact.
+        for build in [Some(26100), None] {
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..200 {
+                let mut c = with_features("19.0.0");
+                randomize_platform_version_for_host(&mut c, build);
+                seen.insert(pv(&c).0);
+                let n = c["webgpu"]["features"].as_array().unwrap().len();
+                assert_eq!(n, if claims_windows10(&c) { 2 } else { 5 });
+            }
+            assert!(seen.contains("19.0.0"), "expected 19.0.0 for {build:?}");
+            assert!(seen.contains("10.0.0"), "expected 10.0.0 for {build:?}");
+
+            for ver in ["15.0.0", "19.0.0"] {
+                let mut c = with_features(ver);
+                assert!(!settle_platform_version_for_host(&mut c, build), "{build:?} {ver}");
+                assert_eq!(pv(&c), (ver.into(), ver.into()));
+                assert_eq!(c["webgpu"]["features"].as_array().unwrap().len(), 5);
+            }
         }
     }
 }

@@ -246,20 +246,50 @@ async fn get_profile(Path(id): Path<String>) -> ApiResult {
 
 // ---- get-new-fingerprint ----
 
+#[derive(Deserialize, Default)]
+struct NewFingerprintQuery {
+    /// Pass through the host GPU natively: strip `webgl`/`webgpu` and record `_meta.real_gpu = true`.
+    #[serde(default)]
+    real_gpu: Option<bool>,
+}
+
+/// Apply canonical real-GPU passthrough to a fingerprint config map: strips
+/// spoofed `webgl`/`webgpu` blocks so the browser answers with the host GPU
+/// natively, and records `_meta.real_gpu = true` (matching `form.ts` and
+/// `space::local::templates::apply` so `launch.rs` keeps WebGPU enabled).
+fn apply_real_gpu(cfg: &mut serde_json::Map<String, Value>) {
+    cfg.remove("webgl");
+    cfg.remove("webgpu");
+    let meta = cfg
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("real_gpu".into(), json!(true));
+    } else {
+        *meta = json!({ "real_gpu": true });
+    }
+}
+
 /// Uniquified fingerprint without persisting; create-profile stores verbatim.
-async fn new_fingerprint() -> ApiResult {
-    new_fingerprint_impl(None).await
+async fn new_fingerprint(Query(q): Query<NewFingerprintQuery>) -> ApiResult {
+    new_fingerprint_impl(None, q.real_gpu).await
 }
 
-async fn new_fingerprint_for(Path(platform): Path<String>) -> ApiResult {
-    new_fingerprint_impl(Some(platform)).await
+async fn new_fingerprint_for(
+    Path(platform): Path<String>,
+    Query(q): Query<NewFingerprintQuery>,
+) -> ApiResult {
+    new_fingerprint_impl(Some(platform), q.real_gpu).await
 }
 
-async fn new_fingerprint_impl(platform: Option<String>) -> ApiResult {
+async fn new_fingerprint_impl(platform: Option<String>, real_gpu: Option<bool>) -> ApiResult {
     let fid = random_fingerprint_for(platform.as_deref())?;
     let mut cfg = crate::build_fingerprint_config(crate::main_window().as_ref(), &fid)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     cfg.remove("_meta");
+    if real_gpu == Some(true) {
+        apply_real_gpu(&mut cfg);
+    }
     Ok(Json(json!({ "fingerprint": cfg })))
 }
 
@@ -279,6 +309,9 @@ struct CreateReq {
     extensions: Option<Vec<String>>,
     /// Claimed display refresh rate in Hz (24-480). Absent = the engine's 60.
     refresh_rate: Option<i64>,
+    /// Use this computer's real GPU instead of the fingerprint's `webgl`/`webgpu` blocks.
+    #[serde(default)]
+    real_gpu: Option<bool>,
     fingerprint: Value,
 }
 
@@ -289,6 +322,12 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
         .as_object()
         .cloned()
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`fingerprint` must be an object"))?;
+    let fp_real_gpu = cfg
+        .get("_meta")
+        .and_then(|m| m.get("real_gpu"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let use_real_gpu = body.real_gpu.unwrap_or(fp_real_gpu);
     cfg.remove("_meta");
     if let Some(n) = body.name.as_ref() {
         cfg.insert("name".into(), json!(n));
@@ -332,6 +371,11 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
     if let Some(hz) = body.refresh_rate {
         apply_refresh_rate(&mut cfg, hz).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     }
+    if use_real_gpu {
+        meta["real_gpu"] = json!(true);
+        cfg.remove("webgl");
+        cfg.remove("webgpu");
+    }
     cfg.insert("_meta".into(), meta);
 
     let stored: space::profile::StoredProfile =
@@ -368,6 +412,9 @@ struct TempReq {
     noise: Option<Value>,
     /// Claimed display refresh rate in Hz (24-480). Absent = the engine's 60.
     refresh_rate: Option<i64>,
+    /// Use this computer's real GPU instead of the fingerprint's `webgl`/`webgpu` blocks.
+    #[serde(default)]
+    real_gpu: Option<bool>,
 }
 
 /// Temporary profile (hidden, auto-deleted on close); pair with /start.
@@ -395,6 +442,11 @@ async fn create_temporary(Extension(t): Extension<Ticket>, Json(body): Json<Temp
         apply_refresh_rate(&mut cfg, hz).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     }
     let mut meta = json!({ "id": "", "folder": body.folder.unwrap_or_default(), "temporary": true });
+    if body.real_gpu == Some(true) {
+        meta["real_gpu"] = json!(true);
+        cfg.remove("webgl");
+        cfg.remove("webgpu");
+    }
     if let Some(pstr) = body.proxy.as_ref() {
         let entry = crate::space::proxy::parse_single(pstr)
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("unparseable proxy: {pstr}")))?;
@@ -506,6 +558,9 @@ struct EditReq {
     tags: Option<Vec<String>>,
     /// Claimed display refresh rate in Hz (24-480); applied after `fingerprint`.
     refresh_rate: Option<i64>,
+    /// Use this computer's real GPU instead of the fingerprint's `webgl`/`webgpu` blocks.
+    #[serde(default)]
+    real_gpu: Option<bool>,
     /// Replace stored fingerprint verbatim.
     fingerprint: Option<Value>,
     /// A protected profile's password: anything but its name and colour needs it (#127).
@@ -549,11 +604,20 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
     };
     let mut inline_proxy = false;
 
+    let mut fp_real_gpu = None;
     if let Some(fp) = body.fingerprint {
         let mut cfg = fp
             .as_object()
             .cloned()
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, "`fingerprint` must be an object"))?;
+        if cfg
+            .get("_meta")
+            .and_then(|m| m.get("real_gpu"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            fp_real_gpu = Some(true);
+        }
         cfg.remove("_meta");
         crate::icu_locale_follows_language(&stored.config, &mut cfg);
         stored.config = cfg;
@@ -595,6 +659,13 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
     if let Some(hz) = body.refresh_rate {
         apply_refresh_rate(&mut stored.config, hz)
             .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    }
+    if let Some(real_gpu) = body.real_gpu.or(fp_real_gpu) {
+        stored.meta.real_gpu = real_gpu;
+        if real_gpu {
+            stored.config.remove("webgl");
+            stored.config.remove("webgpu");
+        }
     }
     // Checked before anything is saved: an unknown tag changes nothing.
     let tags = match body.tags.as_deref() {
@@ -685,6 +756,11 @@ struct StartReq {
     /// A protected profile's password (#127).
     #[serde(default)]
     password: Option<String>,
+    /// Whether to launch with CDP flags (`--remote-debugging-port=0`,
+    /// `--remote-allow-origins=*`, `--shardx-automation`). Defaults to `true`
+    /// for backward compatibility; pass `false` for a clean non-CDP launch (#7).
+    #[serde(default)]
+    cdp: Option<bool>,
 }
 
 /// `headless` as sent: absent/null/false, true, or "light".
@@ -698,21 +774,26 @@ fn look_of(body: &StartReq) -> Result<crate::launch::Look, String> {
     Ok(crate::launch::Look { headless, light, lean: body.lean })
 }
 
-/// Launch with CDP; body `{ "headless": true | "light", "lean": true, "password": "…" }`, all optional.
-async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> ApiResult {
-    let Json(body) = body.unwrap_or_default();
-    let look = look_of(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let outcome = crate::launch::launch_profile_unlocked(&id, true, look, 0, "", body.password.as_deref(), crate::launch::ProxyTls::Unattended)
-        .await
-        .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
+fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::LaunchOutcome) -> Value {
     let headless = if look.light { json!("light") } else { json!(look.headless) };
-    Ok(Json(json!({
+    json!({
         "profile_id": id,
         "pid": outcome.pid,
         "headless": headless,
         "cdp": outcome.cdp,
         "cdp_error": outcome.cdp_error,
-    })))
+    })
+}
+
+/// Launch a profile; body `{ "headless": true | "light", "lean": true, "password": "…", "cdp": true | false }`, all optional.
+async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> ApiResult {
+    let Json(body) = body.unwrap_or_default();
+    let look = look_of(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let enable_cdp = body.cdp.unwrap_or(true);
+    let outcome = crate::launch::launch_profile_unlocked(&id, enable_cdp, look, 0, "", body.password.as_deref(), crate::launch::ProxyTls::Unattended)
+        .await
+        .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(start_response(&id, look, outcome)))
 }
 
 async fn stop_profile(Path(id): Path<String>) -> ApiResult {
@@ -1437,22 +1518,82 @@ fn normalize_platform(p: &str) -> String {
     }
 }
 
-/// Random fingerprint id for platform (host OS when None); falls back to all.
-fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
+/// Select the highest-priority non-empty compatibility tier from evaluated
+/// library entries:
+/// - Tier 1: `compatible && !subgroup_mismatch && !vendor_mismatch`
+/// - Tier 2: `compatible && !subgroup_mismatch`
+/// - Tier 3: `compatible`
+/// - Tier 4: all candidates (never empty when `items` is non-empty)
+fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
+    let t1: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch)
+        .map(|(e, _)| e)
+        .collect();
+    if !t1.is_empty() {
+        return t1;
+    }
+    let t2: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch)
+        .map(|(e, _)| e)
+        .collect();
+    if !t2.is_empty() {
+        return t2;
+    }
+    let t3: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible)
+        .map(|(e, _)| e)
+        .collect();
+    if !t3.is_empty() {
+        return t3;
+    }
+    items.iter().map(|(e, _)| e).collect()
+}
+
+/// Filter library templates for `platform` (defaulting to `host_os`), preferring
+/// host-GPU-compatible templates via `select_compat_tier` whenever cached
+/// `HostGlCaps` are available AND the target platform matches `host_os`.
+fn filter_fingerprint_candidates<'a>(
+    all: &'a [crate::fingerprints::LibraryEntry],
+    platform: Option<&str>,
+    host_os: &str,
+    host_caps: Option<&crate::gpu_caps::HostGlCaps>,
+) -> Vec<&'a crate::fingerprints::LibraryEntry> {
     let want = platform
         .map(normalize_platform)
-        .unwrap_or_else(crate::host_platform);
+        .unwrap_or_else(|| host_os.to_string());
+    let matching: Vec<&crate::fingerprints::LibraryEntry> = all
+        .iter()
+        .filter(|e| e.platform.eq_ignore_ascii_case(&want))
+        .collect();
+    let pool: Vec<&crate::fingerprints::LibraryEntry> = if matching.is_empty() {
+        all.iter().collect()
+    } else {
+        matching
+    };
+    let Some(caps) = host_caps.filter(|_| want.eq_ignore_ascii_case(host_os)) else {
+        return pool;
+    };
+    let evaluated: Vec<(&crate::fingerprints::LibraryEntry, crate::gpu_caps::Compat)> = pool
+        .into_iter()
+        .map(|e| (e, crate::gpu_caps::compat(&e.payload, caps)))
+        .collect();
+    select_compat_tier(&evaluated).into_iter().copied().collect()
+}
+
+/// Random fingerprint id for platform (host OS when None); prefers host-GPU-compatible
+/// templates when cached caps exist for the host OS, and falls back to all.
+fn random_fingerprint_for(platform: Option<&str>) -> Result<String, ApiError> {
     let all = crate::fingerprints::list_all()
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
     if all.is_empty() {
         return Err(err(StatusCode::NOT_FOUND, "fingerprint library is empty"));
     }
-    let matching: Vec<crate::fingerprints::LibraryEntry> = all
-        .iter()
-        .filter(|e| e.platform.eq_ignore_ascii_case(&want))
-        .cloned()
-        .collect();
-    let pool = if matching.is_empty() { all } else { matching };
+    let host_os = crate::host_platform();
+    let host_caps = crate::gpu_caps::cached_host_caps();
+    let pool = filter_fingerprint_candidates(&all, platform, &host_os, host_caps.as_ref());
     let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
     Ok(pool[idx].id.clone())
 }
@@ -2531,5 +2672,308 @@ mod tests {
             assert!(!listed(t.admin_call(Method::GET, "/profiles", None).await));
             drop(t.srv);
         }
+    }
+
+    #[test]
+    fn select_compat_tier_walks_all_four_tiers() {
+        let mk = |compatible, subgroup_mismatch, vendor_mismatch| crate::gpu_caps::Compat {
+            compatible,
+            subgroup_mismatch,
+            vendor_mismatch,
+            ..Default::default()
+        };
+        let all = vec![
+            ("t1-a", mk(true, false, false)),
+            ("t1-b", mk(true, false, false)),
+            ("t2", mk(true, false, true)),
+            ("t3", mk(true, true, true)),
+            ("t4", mk(false, true, true)),
+        ];
+        assert_eq!(select_compat_tier(&all), vec![&"t1-a", &"t1-b"]);
+        assert_eq!(select_compat_tier(&all[2..]), vec![&"t2"]);
+        assert_eq!(select_compat_tier(&all[3..]), vec![&"t3"]);
+        assert_eq!(select_compat_tier(&all[4..]), vec![&"t4"]);
+    }
+
+    #[test]
+    fn filter_fingerprint_candidates_prefers_host_gpu_on_host_os_and_skips_cross_os() {
+        let entry = |id: &str, platform: &str, payload: Value| crate::fingerprints::LibraryEntry {
+            id: id.into(),
+            label: id.into(),
+            platform: platform.into(),
+            chrome: "159".into(),
+            gpu: String::new(),
+            tag_color: String::new(),
+            builtin: true,
+            payload,
+        };
+        let amd_gcn = entry(
+            "win-amd-gcn5",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, Radeon 0x1638)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+            }),
+        );
+        let amd_rdna = entry(
+            "win-amd-rdna3",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, Radeon 840M)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "amd", "architecture": "rdna-3", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+            }),
+        );
+        let nv_quadro = entry(
+            "win-quadro-p4000",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (NVIDIA)", "renderer": "ANGLE (NVIDIA, Quadro P4000)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "nvidia", "architecture": "pascal", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+            }),
+        );
+        let mac_m3 = entry(
+            "mac-m3",
+            "macOS",
+            json!({
+                "webgl": { "vendor": "Google Inc. (Apple)", "renderer": "ANGLE (Apple, M3)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "apple", "architecture": "metal-3", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+            }),
+        );
+        let android_arm = entry(
+            "android-mali",
+            "Android",
+            json!({
+                "webgl": { "vendor": "Google Inc. (ARM)", "renderer": "ANGLE (ARM, Mali-G78)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "arm", "architecture": "valhall", "features": ["subgroups"], "subgroupMinSize": 16, "subgroupMaxSize": 16 }
+            }),
+        );
+        let all = vec![amd_gcn.clone(), amd_rdna.clone(), nv_quadro.clone(), mac_m3, android_arm];
+
+        let amd_host = crate::gpu_caps::HostGlCaps {
+            renderer: "ANGLE (AMD, Radeon 0x1638)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["subgroups".into()]),
+            webgpu_vendor: Some("amd".into()),
+            webgpu_architecture: Some("gcn-5".into()),
+            webgpu_subgroup_min_size: Some(64),
+            webgpu_subgroup_max_size: Some(64),
+            webgpu_compute_subgroup_size: Some(64),
+            engine_version: "159".into(),
+        };
+
+        // Host OS (Windows) on AMD Wave64 -> Tier 1 selects only AMD Wave64-compatible templates, excluding NVIDIA Wave32.
+        fn ids<'a>(v: Vec<&'a crate::fingerprints::LibraryEntry>) -> Vec<&'a str> {
+            v.into_iter().map(|e| e.id.as_str()).collect()
+        }
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&all, Some("windows"), "Windows", Some(&amd_host))),
+            vec!["win-amd-gcn5", "win-amd-rdna3"]
+        );
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&all, None, "Windows", Some(&amd_host))),
+            vec!["win-amd-gcn5", "win-amd-rdna3"]
+        );
+
+        // NVIDIA Wave32 host with only AMD templates -> Tier 2 picks RDNA (32..=64) over GCN-5 (64..=64).
+        let nv_host = crate::gpu_caps::HostGlCaps {
+            renderer: "ANGLE (NVIDIA, GTX 1650)".into(),
+            vendor: "Google Inc. (NVIDIA)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["subgroups".into()]),
+            webgpu_vendor: Some("nvidia".into()),
+            webgpu_subgroup_min_size: Some(32),
+            webgpu_subgroup_max_size: Some(32),
+            webgpu_compute_subgroup_size: Some(32),
+            engine_version: "159".into(),
+            ..Default::default()
+        };
+        let only_amd = vec![amd_gcn, amd_rdna];
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&only_amd, Some("windows"), "Windows", Some(&nv_host))),
+            vec!["win-amd-rdna3"]
+        );
+
+        // Cross-OS request (macOS or Android on a Windows host) ignores Windows host caps.
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&all, Some("macos"), "Windows", Some(&amd_host))),
+            vec!["mac-m3"]
+        );
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&all, Some("android"), "Windows", Some(&amd_host))),
+            vec!["android-mali"]
+        );
+
+        // No cached host caps -> returns all Windows templates (Tier 4).
+        assert_eq!(
+            ids(filter_fingerprint_candidates(&all, Some("windows"), "Windows", None)),
+            vec!["win-amd-gcn5", "win-amd-rdna3", "win-quadro-p4000"]
+        );
+    }
+
+    #[tokio::test]
+    async fn real_gpu_across_fingerprint_profile_temporary_and_edit_endpoints() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-real-gpu").with_config();
+        let lib = json!({
+            "id": "win-test-gpu",
+            "label": "Win Test GPU",
+            "platform": "Windows",
+            "chrome": "159",
+            "gpu": "Test GPU",
+            "tag_color": "",
+            "payload": {
+                "navigator": { "platform": "Win32", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+                "screen": { "width": 1920, "height": 1080 },
+                "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, Radeon 0x1638)" },
+                "webgpu": { "vendor": "amd", "architecture": "gcn-5", "subgroupMinSize": 64, "subgroupMaxSize": 64, "features": ["subgroups"] }
+            }
+        });
+        std::fs::write(
+            crate::store::fingerprints_dir().unwrap().join("win-test-gpu.json"),
+            lib.to_string(),
+        )
+        .unwrap();
+
+        // 1. GET /fingerprint/new/windows (default & real_gpu=false) keeps webgl/webgpu and omits _meta.
+        let (status, _, normal) = authed("GET", "/fingerprint/new/windows", None).await;
+        assert_eq!(status, StatusCode::OK, "{normal}");
+        assert!(normal["fingerprint"].get("webgl").is_some(), "{normal}");
+        assert!(normal["fingerprint"].get("webgpu").is_some(), "{normal}");
+        assert!(normal["fingerprint"].get("_meta").is_none(), "{normal}");
+
+        let (status, _, false_q) = authed("GET", "/fingerprint/new/windows?real_gpu=false", None).await;
+        assert_eq!(status, StatusCode::OK, "{false_q}");
+        assert!(false_q["fingerprint"].get("webgl").is_some(), "{false_q}");
+        assert!(false_q["fingerprint"].get("_meta").is_none(), "{false_q}");
+
+        // 2. GET /fingerprint/new/windows?real_gpu=true & /fingerprint/new?real_gpu=true strip webgl/webgpu and set _meta.real_gpu = true.
+        for path in ["/fingerprint/new/windows?real_gpu=true", "/fingerprint/new?real_gpu=true"] {
+            let (status, _, got) = authed("GET", path, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {got}");
+            assert!(got["fingerprint"].get("webgl").is_none(), "{path}: webgl must be stripped");
+            assert!(got["fingerprint"].get("webgpu").is_none(), "{path}: webgpu must be stripped");
+            assert_eq!(got["fingerprint"]["_meta"]["real_gpu"], json!(true), "{path}: {got}");
+        }
+
+        // 3. POST /profiles with real_gpu: true strips webgl/webgpu and persists _meta.real_gpu = true.
+        let (status, _, made) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "DirectRealGpu", "real_gpu": true, "fingerprint": normal["fingerprint"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        let id1 = made["id"].as_str().unwrap();
+        let (_, _, stored1) = authed("GET", &format!("/profiles/{id1}"), None).await;
+        assert_eq!(stored1["_meta"]["real_gpu"], json!(true), "{stored1}");
+        assert!(stored1.get("webgl").is_none(), "{stored1}");
+        assert!(stored1.get("webgpu").is_none(), "{stored1}");
+
+        // 4. POST /profiles inherits _meta.real_gpu from a fingerprint returned by GET /fingerprint/new?real_gpu=true.
+        let (_, _, rg_fp) = authed("GET", "/fingerprint/new/windows?real_gpu=true", None).await;
+        let (status, _, made2) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "InheritedRealGpu", "fingerprint": rg_fp["fingerprint"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{made2}");
+        let id2 = made2["id"].as_str().unwrap();
+        let (_, _, stored2) = authed("GET", &format!("/profiles/{id2}"), None).await;
+        assert_eq!(stored2["_meta"]["real_gpu"], json!(true), "{stored2}");
+        assert!(stored2.get("webgl").is_none(), "{stored2}");
+
+        // Explicit real_gpu: false overrides fingerprint._meta.real_gpu: true.
+        let (status, _, made3) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "OverrideFalse", "real_gpu": false, "fingerprint": rg_fp["fingerprint"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{made3}");
+        let id3 = made3["id"].as_str().unwrap();
+        let (_, _, stored3) = authed("GET", &format!("/profiles/{id3}"), None).await;
+        assert!(stored3["_meta"].get("real_gpu").is_none(), "{stored3}");
+
+        // 5. POST /profiles/temporary with real_gpu: true strips webgl/webgpu and persists _meta.real_gpu = true.
+        let (status, _, temp_rg) = authed(
+            "POST",
+            "/profiles/temporary",
+            Some(json!({ "platform": "windows", "real_gpu": true, "name": "TempRealGpu" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{temp_rg}");
+        let temp_rg_id = temp_rg["id"].as_str().unwrap();
+        let temp_rg_stored = space::profile::load_raw(temp_rg_id).unwrap();
+        assert!(temp_rg_stored.meta.real_gpu);
+        assert!(temp_rg_stored.config.get("webgl").is_none());
+        assert!(temp_rg_stored.config.get("webgpu").is_none());
+
+        let (status, _, temp_norm) = authed(
+            "POST",
+            "/profiles/temporary",
+            Some(json!({ "platform": "windows", "name": "TempNormal" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{temp_norm}");
+        let temp_norm_stored = space::profile::load_raw(temp_norm["id"].as_str().unwrap()).unwrap();
+        assert!(!temp_norm_stored.meta.real_gpu);
+        assert!(temp_norm_stored.config.get("webgl").is_some());
+        assert!(temp_norm_stored.config.get("webgpu").is_some());
+
+        // 6. PATCH /profiles/:id with real_gpu: true strips webgl/webgpu and sets _meta.real_gpu = true.
+        let (status, _, made_edit) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "WillEdit", "fingerprint": normal["fingerprint"] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{made_edit}");
+        let edit_id = made_edit["id"].as_str().unwrap();
+        let (status, _, edited) = authed(
+            "PATCH",
+            &format!("/profiles/{edit_id}"),
+            Some(json!({ "real_gpu": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{edited}");
+        assert_eq!(edited["_meta"]["real_gpu"], json!(true), "{edited}");
+        assert!(edited.get("webgl").is_none(), "{edited}");
+        assert!(edited.get("webgpu").is_none(), "{edited}");
+    }
+
+    #[test]
+    fn start_req_cdp_default_and_non_cdp_response() {
+        let default_req: StartReq = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_req.cdp, None);
+        assert!(default_req.cdp.unwrap_or(true), "cdp defaults to true for backward compatibility");
+
+        let no_cdp: StartReq = serde_json::from_str(r#"{"cdp":false}"#).unwrap();
+        assert_eq!(no_cdp.cdp, Some(false));
+        assert!(!no_cdp.cdp.unwrap_or(true));
+
+        let with_cdp: StartReq = serde_json::from_str(r#"{"cdp":true,"headless":"light"}"#).unwrap();
+        assert_eq!(with_cdp.cdp, Some(true));
+        let look = look_of(&with_cdp).unwrap();
+        assert!(look.headless && look.light);
+
+        let clean_resp = start_response(
+            "p-clean",
+            crate::launch::Look { headless: false, light: false, lean: None },
+            crate::launch::LaunchOutcome { pid: 4242, cdp: None, cdp_error: None },
+        );
+        assert_eq!(
+            clean_resp,
+            json!({
+                "profile_id": "p-clean",
+                "pid": 4242,
+                "headless": false,
+                "cdp": null,
+                "cdp_error": null,
+            })
+        );
     }
 }

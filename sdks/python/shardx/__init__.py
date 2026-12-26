@@ -55,10 +55,19 @@ from .profile import FingerprintLibrary, Profile, apply_real_gpu, config_uses_re
 from .proxy import (ParsedProxy, TlsReach, UdpReach, parse_proxy, probe_proxy, probe_tls, probe_udp,
                     probe_udp_reach)
 from .randomize import (
+    WINDOWS_11_FIRST_BUILD,
+    WINDOWS11_WEBGPU_FEATURES,
+    claims_windows10,
+    drop_windows11_webgpu_features,
+    host_windows_build,
+    is_windows_10_host_build,
+    parse_windows_version_build,
     randomize_device_claims,
     randomize_hardware,
     randomize_platform_version,
+    randomize_platform_version_for_host,
     settle_platform_version,
+    settle_platform_version_for_host,
     x86_cores_for,
 )
 from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, remove_profile_dir
@@ -338,7 +347,12 @@ __all__ = [
     "Runtime", "RUNTIME_DIR", "apply_engine_version",
     "Profile", "FingerprintLibrary", "apply_real_gpu", "config_uses_real_gpu",
     "Browser", "BrowserSession", "valid_iana_timezone", "build_browser_env", "build_launch_args",
-    "randomize_device_claims", "randomize_hardware", "randomize_platform_version", "settle_platform_version", "x86_cores_for",
+    "WINDOWS_11_FIRST_BUILD", "WINDOWS11_WEBGPU_FEATURES",
+    "claims_windows10", "drop_windows11_webgpu_features",
+    "host_windows_build", "is_windows_10_host_build", "parse_windows_version_build",
+    "randomize_device_claims", "randomize_hardware",
+    "randomize_platform_version", "randomize_platform_version_for_host",
+    "settle_platform_version", "settle_platform_version_for_host", "x86_cores_for",
     "ParsedProxy", "UdpReach", "TlsReach", "parse_proxy", "probe_udp", "probe_udp_reach", "probe_tls",
     "probe_proxy",
     "host_logical_cores", "host_ram_gb", "host_ram_bucket_gb", "host_screen_size", "host_screen_scale",

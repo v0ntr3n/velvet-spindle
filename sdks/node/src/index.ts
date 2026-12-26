@@ -290,9 +290,12 @@ export {
 } from "./proxyTls.js";
 export type { ProxyTlsOptions, ProxyTlsSticky, ProxyTlsTrust } from "./proxyTls.js";
 export {
-  randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, settlePlatformVersion, x86CoresFor,
+  randomizeDeviceClaims, randomizeHardware, randomizePlatformVersion, randomizePlatformVersionForHost,
+  settlePlatformVersion, settlePlatformVersionForHost, x86CoresFor,
+  claimsWindows10, dropWindows11WebGpuFeatures, hostWindowsBuild, isWindows10HostBuild, parseWindowsReleaseBuild,
   MAC_HW_CONFIGS, X86_CORES,
   MACOS_PLATFORM_VERSIONS, WINDOWS_PLATFORM_VERSIONS, LINUX_PLATFORM_VERSIONS,
+  WINDOWS_11_FIRST_BUILD, WINDOWS11_WEBGPU_FEATURES,
 } from "./randomize.js";
 export {
   hostLogicalCores, hostRamGb, hostRamBucketGb, hostScreenSize, hostScreenScale,

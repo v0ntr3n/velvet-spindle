@@ -80,9 +80,11 @@ pub use proxy::{
 };
 pub use proxy_tls::TlsTrust;
 pub use randomize::{
+    claims_windows10, drop_windows11_webgpu_features, host_windows_build, is_windows_10_host_build,
     mac_hw_configs, randomize_device_claims, randomize_hardware, randomize_platform_version,
-    settle_platform_version, x86_cores_for, LINUX_PLATFORM_VERSIONS, MACOS_PLATFORM_VERSIONS,
-    WINDOWS_PLATFORM_VERSIONS, X86_CORES,
+    randomize_platform_version_for_host, settle_platform_version, settle_platform_version_for_host,
+    x86_cores_for, LINUX_PLATFORM_VERSIONS, MACOS_PLATFORM_VERSIONS, WINDOWS11_WEBGPU_FEATURES,
+    WINDOWS_11_FIRST_BUILD, WINDOWS_PLATFORM_VERSIONS, X86_CORES,
 };
 pub use runtime::{
     default_cache_dir, host_spec, Archive, HostSpec, ProgressCb, Runtime, CHROMIUM_VERSION,
@@ -92,6 +94,17 @@ pub use screen::{
     apply_screen_strategy, apply_screen_strategy_with_host, default_screen_mode_for,
     fill_window_from_screen, fit_window_to_screen, real_screen_window_size, ScreenStrategy,
 };
+
+/// Options for [`ShardX::create_profile_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CreateProfileOptions {
+    /// When `template` is `None`, pick a random template matching `navigator.platform`.
+    pub platform: Option<String>,
+    /// Claimed display refresh rate in Hz (`24..=480`).
+    pub refresh_rate: Option<u32>,
+    /// Pass through the host's real GPU (strips `webgl`/`webgpu` and sets `_meta.real_gpu = true`).
+    pub real_gpu: bool,
+}
 
 /// Construction options for [`ShardX`].
 #[derive(Default)]
@@ -207,12 +220,29 @@ impl ShardX {
         template: Option<&str>,
         refresh_rate: Option<u32>,
     ) -> Result<Profile> {
+        self.create_profile_with_options(
+            template,
+            CreateProfileOptions {
+                refresh_rate,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// `create_profile` with full options (`platform`, `refresh_rate`, `real_gpu`),
+    /// matching Node's `createProfile(template, opts)` and Python's `create_profile(...)`.
+    pub async fn create_profile_with_options(
+        &self,
+        template: Option<&str>,
+        opts: CreateProfileOptions,
+    ) -> Result<Profile> {
         self.runtime.install(false).await?;
         let src = match template {
             Some(id) => self.library.load(id)?,
-            None => self.random_profile(None).await?,
+            None => self.random_profile(opts.platform.as_deref()).await?,
         };
-        let profile = prepare_created_profile(src, refresh_rate)?;
+        let profile = prepare_created_profile(src, opts.refresh_rate, opts.real_gpu)?;
         self.save_profile(&profile)?;
         Ok(profile)
     }
@@ -429,7 +459,11 @@ mod delete_profile_tests {
     }
 }
 
-fn prepare_created_profile(src: Profile, refresh_rate: Option<u32>) -> Result<Profile> {
+fn prepare_created_profile(
+    src: Profile,
+    refresh_rate: Option<u32>,
+    real_gpu: bool,
+) -> Result<Profile> {
     let preset_id = src.id;
     let mut config = src.config;
     let id = new_profile_id();
@@ -484,7 +518,11 @@ fn prepare_created_profile(src: Profile, refresh_rate: Option<u32>) -> Result<Pr
             None => anyhow::bail!("`screen` is not an object"),
         }
     }
-    Ok(Profile::new(config, Some(id)))
+    let mut profile = Profile::new(config, Some(id));
+    if real_gpu {
+        profile.use_real_gpu();
+    }
+    Ok(profile)
 }
 
 #[cfg(test)]
@@ -494,24 +532,23 @@ mod create_profile_tests {
 
     #[test]
     fn create_profile_defaults_auto_fields_sets_preset_id_and_randomizes_macos_hw() {
-        let src = Profile::new(
-            json!({
-                "name": "mac-m4-mbp14",
-                "timezone": "Europe/Warsaw",
-                "icu_locale": "pl-PL",
-                "navigator": {
-                    "platform": "macOS",
-                    "language": "pl-PL",
-                    "accept_language": "pl-PL,pl;q=0.9",
-                    "languages": ["pl-PL", "pl"],
-                    "hardware_concurrency": 99,
-                    "device_memory": 99
-                },
-                "webgl": { "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)" }
-            }),
-            Some("mac-m4-mbp14".into()),
-        );
-        let p = prepare_created_profile(src, Some(120)).unwrap();
+        let template = json!({
+            "name": "mac-m4-mbp14",
+            "timezone": "Europe/Warsaw",
+            "icu_locale": "pl-PL",
+            "navigator": {
+                "platform": "macOS",
+                "language": "pl-PL",
+                "accept_language": "pl-PL,pl;q=0.9",
+                "languages": ["pl-PL", "pl"],
+                "hardware_concurrency": 99,
+                "device_memory": 99
+            },
+            "webgl": { "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)" },
+            "webgpu": { "vendor": "apple", "limits": { "maxBufferSize": 1024 } }
+        });
+        let src = Profile::new(template.clone(), Some("mac-m4-mbp14".into()));
+        let p = prepare_created_profile(src, Some(120), false).unwrap();
         assert_ne!(p.id, "mac-m4-mbp14");
         assert_eq!(p.config["timezone"], "auto");
         assert!(p.config["icu_locale"].is_null());
@@ -523,5 +560,17 @@ mod create_profile_tests {
         assert_eq!(p.config["navigator"]["hardware_concurrency"], 10);
         assert!(matches!(p.config["navigator"]["device_memory"].as_u64(), Some(16 | 32)));
         assert_eq!(p.config["screen"]["refresh_rate"], 120);
+        assert!(!p.uses_real_gpu());
+        assert!(p.config.get("webgl").is_some());
+        assert!(p.config.get("webgpu").is_some());
+
+        // real_gpu=true strips webgl/webgpu and sets _meta.real_gpu=true while keeping gpu_preset_id.
+        let src_rg = Profile::new(template, Some("mac-m4-mbp14".into()));
+        let p_rg = prepare_created_profile(src_rg, None, true).unwrap();
+        assert!(p_rg.uses_real_gpu());
+        assert_eq!(p_rg.config["_meta"]["real_gpu"], json!(true));
+        assert_eq!(p_rg.config["_meta"]["gpu_preset_id"], "mac-m4-mbp14");
+        assert!(p_rg.config.get("webgl").is_none());
+        assert!(p_rg.config.get("webgpu").is_none());
     }
 }

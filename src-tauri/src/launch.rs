@@ -948,6 +948,8 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     let resolved_proxy_ip = resolve_auto_fields(&mut raw, own_proxy.as_ref()).await;
     // A version Chrome could not report never reaches the engine, wherever the profile came from.
     crate::settle_platform_version(&mut raw);
+    // Templates hardcode storage_estimate.quota_gb = 10 (Chrome's exact 10 GiB Incognito cap).
+    normalize_desktop_storage_estimate(&mut raw, &input.profile_id);
     // The proxy probe and the geo lookup are the slow part: a cancel made
     // while they ran stops here, before anything is written.
     check_cancel(&input.profile_id)?;
@@ -1011,6 +1013,11 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     }
     if let Err(e) = install_widevine(&input.udd) {
         eprintln!("[launcher] widevine pre-warm skipped: {e}");
+    }
+    // Seed Dawn/GPU shader caches harvested from `gpu_caps::probe()` into fresh
+    // profile dirs so the first WebGPU `requestDevice()` avoids cold compilation.
+    if let Err(e) = prewarm_gpu_shader_cache(&input.udd) {
+        eprintln!("[launcher] gpu shader cache pre-warm skipped: {e}");
     }
 
     // Per-profile window icon. A failure here is cosmetic, never fatal.
@@ -1459,6 +1466,7 @@ async fn resolve_auto_fields(
     );
 
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
+        align_speech_default_voice(cfg);
         return None;
     }
 
@@ -1592,6 +1600,8 @@ async fn resolve_auto_fields(
         cfg.insert("icu_locale".into(), serde_json::Value::String(resolved_locale));
     }
 
+    align_speech_default_voice(cfg);
+
     if want_geo_auto {
         if let (Some(lat), Some(lng)) = (resolved_lat, resolved_lng) {
             cfg.insert(
@@ -1609,6 +1619,129 @@ async fn resolve_auto_fields(
     }
 
     geo.map(|g| g.ip).filter(|ip| !ip.is_empty())
+}
+
+/// Realistic non-Incognito desktop `storage_estimate.quota_gb` buckets.
+/// Desktop library templates ship `quota_gb: 10`, which equals Chrome's exact
+/// 10 GiB Incognito quota signature (`brv.sq = 10240 MB`) (#7).
+const DESKTOP_STORAGE_QUOTA_GB: &[u64] = &[128, 256, 320, 512];
+
+fn fnv1a_64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Replace `storage_estimate.quota_gb == 10` on desktop profiles with a
+/// deterministic per-profile desktop quota. Leaves mobile profiles and
+/// explicit non-10 quotas untouched.
+fn normalize_desktop_storage_estimate(
+    cfg: &mut serde_json::Map<String, serde_json::Value>,
+    profile_id: &str,
+) -> bool {
+    if profile::claims_mobile(cfg) {
+        return false;
+    }
+    let Some(se) = cfg.get_mut("storage_estimate").and_then(|v| v.as_object_mut()) else {
+        return false;
+    };
+    let is_incognito_ten = se
+        .get("quota_gb")
+        .and_then(|v| v.as_f64())
+        .is_some_and(|q| (q - 10.0).abs() < 1e-6);
+    if !is_incognito_ten {
+        return false;
+    }
+    let idx = (fnv1a_64(profile_id) as usize) % DESKTOP_STORAGE_QUOTA_GB.len();
+    se.insert("quota_gb".into(), serde_json::json!(DESKTOP_STORAGE_QUOTA_GB[idx]));
+    true
+}
+
+fn norm_bcp47(tag: &str) -> String {
+    tag.trim().replace('_', "-").to_ascii_lowercase()
+}
+
+fn primary_language(tag: &str) -> String {
+    norm_bcp47(tag).split('-').next().unwrap_or("").to_string()
+}
+
+/// Align `speech.voices`'s `is_default: true` entry with the profile's resolved
+/// `navigator.language` (e.g. moving default from `ru-RU` to `en-US` on Windows
+/// templates when `navigator.language` resolves to `en-US`). Prefers an exact
+/// case-insensitive locale match, then primary language prefix match. Leaves
+/// `speech.voices` untouched if the current default already matches the primary
+/// language or if no matching voice exists in the array.
+fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Value>) -> bool {
+    let Some(locale) = cfg
+        .get("navigator")
+        .and_then(|n| n.get("language"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_string)
+    else {
+        return false;
+    };
+    let target_norm = norm_bcp47(&locale);
+    let target_primary = primary_language(&locale);
+    if target_primary.is_empty() {
+        return false;
+    }
+    let Some(voices) = cfg
+        .get_mut("speech")
+        .and_then(|s| s.get_mut("voices"))
+        .and_then(|v| v.as_array_mut())
+    else {
+        return false;
+    };
+    if voices.is_empty() {
+        return false;
+    }
+    fn voice_lang(v: &serde_json::Value) -> &str {
+        v.get("lang").and_then(|l| l.as_str()).unwrap_or("")
+    }
+    let is_def = |v: &serde_json::Value| v.get("is_default").and_then(|d| d.as_bool()) == Some(true);
+
+    let defaults: Vec<usize> = voices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| is_def(v).then_some(i))
+        .collect();
+    if defaults.is_empty() {
+        return false;
+    }
+    if defaults
+        .iter()
+        .all(|&i| primary_language(voice_lang(&voices[i])) == target_primary)
+    {
+        return false;
+    }
+
+    let target_idx = voices
+        .iter()
+        .position(|v| norm_bcp47(voice_lang(v)) == target_norm)
+        .or_else(|| {
+            voices
+                .iter()
+                .position(|v| primary_language(voice_lang(v)) == target_primary)
+        });
+    let Some(target_idx) = target_idx else {
+        return false;
+    };
+
+    for (i, v) in voices.iter_mut().enumerate() {
+        if let Some(obj) = v.as_object_mut() {
+            if i == target_idx {
+                obj.insert("is_default".into(), serde_json::Value::Bool(true));
+            } else if obj.get("is_default").and_then(|d| d.as_bool()) == Some(true) {
+                obj.insert("is_default".into(), serde_json::Value::Bool(false));
+            }
+        }
+    }
+    true
 }
 
 /// Version string as numbers, so "4.10.2891.0" sorts above "4.9.9999.0".
@@ -1769,6 +1902,62 @@ fn write_widevine_hint(root: &Path, versioned: &Path) -> Result<()> {
         std::fs::write(&hint, body)?;
     }
     Ok(())
+}
+
+/// Seed missing GPU/Dawn shader cache subdirs from the shared probe cache into
+/// a fresh `<udd>` when `meta.json` matches the installed engine version & build.
+/// Never overwrites an existing cache subdir inside `<udd>`.
+fn prewarm_gpu_shader_cache(udd: &Path) -> Result<usize> {
+    let cache_dir = store::gpu_shader_cache_dir()?;
+    let engine = crate::runtime::engine_version().unwrap_or_default();
+    let build = crate::runtime::engine_build().unwrap_or_default();
+    let seeded = prewarm_gpu_shader_cache_from(&cache_dir, udd, &engine, &build)?;
+    if seeded > 0 {
+        eprintln!("[launcher] gpu shader cache pre-warmed: {seeded} dir(s)");
+    }
+    Ok(seeded)
+}
+
+fn prewarm_gpu_shader_cache_from(
+    cache_dir: &Path,
+    udd: &Path,
+    engine_version: &str,
+    engine_build: &str,
+) -> Result<usize> {
+    if !cache_dir.exists() {
+        return Ok(0);
+    }
+    let meta_text = match std::fs::read_to_string(cache_dir.join(crate::gpu_caps::SHADER_CACHE_META_FILE)) {
+        Ok(t) => t,
+        Err(_) => return Ok(0),
+    };
+    let meta: crate::gpu_caps::ShaderCacheMeta = match serde_json::from_str(&meta_text) {
+        Ok(m) => m,
+        Err(_) => return Ok(0),
+    };
+    if meta.engine_version != engine_version || meta.engine_build != engine_build {
+        return Ok(0);
+    }
+    let mut seeded = 0usize;
+    for rel in crate::gpu_caps::SHADER_CACHE_SUBDIRS {
+        let src = crate::gpu_caps::join_rel(cache_dir, rel);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = crate::gpu_caps::join_rel(udd, rel);
+        if dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if copy_dir_recursive(&src, &dst).is_ok() {
+            seeded += 1;
+        } else {
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+    Ok(seeded)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -3056,5 +3245,204 @@ mod tests {
         assert_eq!(super::coords_of(51.5, 0.0), (Some(51.5), Some(0.0)));
         assert_eq!(super::coords_of(0.0, -78.5), (Some(0.0), Some(-78.5)));
         assert_eq!(super::coords_of(41.88, -87.63), (Some(41.88), Some(-87.63)));
+    }
+
+    #[test]
+    fn issue_7_gpu_shader_cache_harvest_prewarm_no_overwrite_and_invalidation() {
+        let base = std::env::temp_dir().join(format!(
+            "shardx-shader-prewarm-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let scratch = base.join("probe-scratch");
+        let cache = base.join("gpu-shader-cache");
+
+        // Absent cache is a fail-soft no-op.
+        let udd_empty = base.join("udd-empty");
+        std::fs::create_dir_all(&udd_empty).unwrap();
+        assert_eq!(
+            super::prewarm_gpu_shader_cache_from(&cache, &udd_empty, "159.0.8154.58", "b1").unwrap(),
+            0
+        );
+
+        // Populate all 4 clean shader cache dirs + browser state that must never be copied.
+        for (rel, file, data) in [
+            ("GPUPersistentCache", "p.bin", b"p".as_slice()),
+            ("Default/DawnWebGPUCache", "w.bin", b"w".as_slice()),
+            ("Default/DawnGraphiteCache", "g.bin", b"g".as_slice()),
+            ("Default/GPUCache", "c.bin", b"c".as_slice()),
+        ] {
+            let dir = crate::gpu_caps::join_rel(&scratch, rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), data).unwrap();
+        }
+        std::fs::write(scratch.join("Default").join("Cookies"), b"no-cookies").unwrap();
+
+        assert_eq!(
+            crate::gpu_caps::harvest_shader_cache_into(&scratch, &cache, "159.0.8154.58", "b1").unwrap(),
+            4
+        );
+
+        // 1. Fresh <udd> receives all 4 shader cache subdirs and zero cookies.
+        let udd_fresh = base.join("udd-fresh");
+        std::fs::create_dir_all(&udd_fresh).unwrap();
+        assert_eq!(
+            super::prewarm_gpu_shader_cache_from(&cache, &udd_fresh, "159.0.8154.58", "b1").unwrap(),
+            4
+        );
+        assert_eq!(std::fs::read(crate::gpu_caps::join_rel(&udd_fresh, "GPUPersistentCache/p.bin")).unwrap(), b"p");
+        assert_eq!(std::fs::read(crate::gpu_caps::join_rel(&udd_fresh, "Default/DawnWebGPUCache/w.bin")).unwrap(), b"w");
+        assert_eq!(std::fs::read(crate::gpu_caps::join_rel(&udd_fresh, "Default/DawnGraphiteCache/g.bin")).unwrap(), b"g");
+        assert_eq!(std::fs::read(crate::gpu_caps::join_rel(&udd_fresh, "Default/GPUCache/c.bin")).unwrap(), b"c");
+        assert!(!crate::gpu_caps::join_rel(&udd_fresh, "Default/Cookies").exists());
+
+        // 2. Existing cache dir in <udd> is NEVER overwritten; missing siblings still get seeded.
+        let udd_existing = base.join("udd-existing");
+        let existing_dawn = crate::gpu_caps::join_rel(&udd_existing, "Default/DawnWebGPUCache");
+        std::fs::create_dir_all(&existing_dawn).unwrap();
+        std::fs::write(existing_dawn.join("w.bin"), b"profile-own-cache").unwrap();
+        assert_eq!(
+            super::prewarm_gpu_shader_cache_from(&cache, &udd_existing, "159.0.8154.58", "b1").unwrap(),
+            3
+        );
+        assert_eq!(std::fs::read(existing_dawn.join("w.bin")).unwrap(), b"profile-own-cache");
+        assert_eq!(std::fs::read(crate::gpu_caps::join_rel(&udd_existing, "Default/GPUCache/c.bin")).unwrap(), b"c");
+
+        // 3. Engine version or engine build mismatch invalidates pre-warm cleanly.
+        let udd_mismatch_ver = base.join("udd-mismatch-ver");
+        std::fs::create_dir_all(&udd_mismatch_ver).unwrap();
+        assert_eq!(
+            super::prewarm_gpu_shader_cache_from(&cache, &udd_mismatch_ver, "160.0.0.0", "b1").unwrap(),
+            0
+        );
+        assert!(!crate::gpu_caps::join_rel(&udd_mismatch_ver, "Default/DawnWebGPUCache").exists());
+
+        let udd_mismatch_build = base.join("udd-mismatch-build");
+        std::fs::create_dir_all(&udd_mismatch_build).unwrap();
+        assert_eq!(
+            super::prewarm_gpu_shader_cache_from(&cache, &udd_mismatch_build, "159.0.8154.58", "b2").unwrap(),
+            0
+        );
+        assert!(!crate::gpu_caps::join_rel(&udd_mismatch_build, "GPUPersistentCache").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn issue_7_normalize_desktop_storage_estimate_replaces_incognito_10gb_only() {
+        // Desktop profile with hardcoded 10 GiB Incognito cap gets deterministic non-10 desktop bucket.
+        let mk_desktop = |q: serde_json::Value| {
+            obj(json!({
+                "navigator": { "platform": "Windows", "user_agent": WIN_UA },
+                "storage_estimate": { "quota_gb": q }
+            }))
+        };
+        let mut p1a = mk_desktop(json!(10));
+        let mut p1b = mk_desktop(json!(10.0));
+        assert!(super::normalize_desktop_storage_estimate(&mut p1a, "prof-alpha"));
+        assert!(super::normalize_desktop_storage_estimate(&mut p1b, "prof-alpha"));
+        let q1 = p1a["storage_estimate"]["quota_gb"].as_u64().unwrap();
+        assert!(super::DESKTOP_STORAGE_QUOTA_GB.contains(&q1), "got {q1}");
+        assert_eq!(q1, p1b["storage_estimate"]["quota_gb"].as_u64().unwrap(), "deterministic per profile_id");
+        // Idempotent on second call.
+        assert!(!super::normalize_desktop_storage_estimate(&mut p1a, "prof-alpha"));
+
+        // Explicit non-10 desktop quota is preserved.
+        let mut custom = mk_desktop(json!(250));
+        assert!(!super::normalize_desktop_storage_estimate(&mut custom, "prof-alpha"));
+        assert_eq!(custom["storage_estimate"]["quota_gb"], json!(250));
+
+        // Mobile Android profile is untouched even if quota_gb == 10.
+        let mut mobile = obj(json!({
+            "navigator": { "platform": "Linux armv8l", "user_agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8)" },
+            "client_hints": { "mobile": true, "platform": "Android" },
+            "storage_estimate": { "quota_gb": 10 }
+        }));
+        assert!(!super::normalize_desktop_storage_estimate(&mut mobile, "prof-mobile"));
+        assert_eq!(mobile["storage_estimate"]["quota_gb"], json!(10));
+
+        // Missing storage_estimate block is a no-op.
+        let mut none = obj(json!({ "navigator": { "platform": "Windows", "user_agent": WIN_UA } }));
+        assert!(!super::normalize_desktop_storage_estimate(&mut none, "prof-none"));
+    }
+
+    #[tokio::test]
+    async fn issue_7_align_speech_default_voice_matches_resolved_locale() {
+        let voices_fixture = || {
+            json!([
+                { "name": "Microsoft Irina - Russian (Russia)", "lang": "ru-RU", "local_service": true, "is_default": true },
+                { "name": "Microsoft Pavel - Russian (Russia)", "lang": "ru-RU", "local_service": true, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google UK English Female", "lang": "en-GB", "local_service": false, "is_default": false },
+                { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false },
+            ])
+        };
+        let default_names = |cfg: &serde_json::Map<String, serde_json::Value>| -> Vec<String> {
+            cfg["speech"]["voices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["is_default"].as_bool() == Some(true))
+                .map(|v| v["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // 1. Exact locale match (ru-RU -> en-US).
+        let mut en_us = obj(json!({
+            "navigator": { "language": "en-US" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        assert!(super::align_speech_default_voice(&mut en_us));
+        assert_eq!(default_names(&en_us), vec!["Google US English"]);
+        assert!(!super::align_speech_default_voice(&mut en_us), "idempotent once aligned");
+
+        // 2. Exact locale preferred over primary prefix (en-GB picks UK English, not US English).
+        let mut en_gb = obj(json!({
+            "navigator": { "language": "en-GB" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        assert!(super::align_speech_default_voice(&mut en_gb));
+        assert_eq!(default_names(&en_gb), vec!["Google UK English Female"]);
+
+        // 3. Primary language prefix fallback (en-AU falls back to first en-* voice).
+        let mut en_au = obj(json!({
+            "navigator": { "language": "en-AU" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        assert!(super::align_speech_default_voice(&mut en_au));
+        assert_eq!(default_names(&en_au), vec!["Google US English"]);
+
+        // 4. Already matching primary language stays untouched.
+        let mut ru = obj(json!({
+            "navigator": { "language": "ru-RU" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        assert!(!super::align_speech_default_voice(&mut ru));
+        assert_eq!(default_names(&ru), vec!["Microsoft Irina - Russian (Russia)"]);
+
+        // 5. No matching voice in array leaves existing default untouched.
+        let mut vi = obj(json!({
+            "navigator": { "language": "vi-VN" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        assert!(!super::align_speech_default_voice(&mut vi));
+        assert_eq!(default_names(&vi), vec!["Microsoft Irina - Russian (Russia)"]);
+
+        // 6. Unresolved "auto" language is left untouched.
+        let mut auto_lang = obj(json!({
+            "navigator": { "language": "auto" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        assert!(!super::align_speech_default_voice(&mut auto_lang));
+        assert_eq!(default_names(&auto_lang), vec!["Microsoft Irina - Russian (Russia)"]);
+
+        // 7. End-to-end through resolve_auto_fields with explicit concrete language.
+        let mut explicit = obj(json!({
+            "timezone": "America/New_York",
+            "navigator": { "language": "fr-FR" },
+            "speech": { "voices": voices_fixture() }
+        }));
+        super::resolve_auto_fields(&mut explicit, None).await;
+        assert_eq!(default_names(&explicit), vec!["Google français"]);
     }
 }

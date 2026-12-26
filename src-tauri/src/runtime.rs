@@ -669,9 +669,11 @@ fn migrate_value(
     let chromium_version = if cfg.as_object().is_some_and(crate::space::profile::claims_mobile) {
         android_version.filter(same_major).unwrap_or(chromium_version)
     } else {
-        let platform = cfg.pointer("/navigator/platform").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let raw_platform = cfg.pointer("/navigator/platform").and_then(|v| v.as_str()).unwrap_or("");
+        let os = crate::space::templates::os_of(raw_platform);
+        let key = if os.is_empty() { raw_platform } else { os.as_str() };
         desktop_versions
-            .and_then(|m| m.get(&platform))
+            .and_then(|m| m.get(key))
             .map(String::as_str)
             .filter(same_major)
             .unwrap_or(chromium_version)
@@ -821,8 +823,15 @@ mod platform_version_migration_tests {
         let mut p = json!({ "navigator": { "platform": "Windows", "platform_version": "17.0.0" },
             "client_hints": { "brand_full_version": "156.0.8078.48", "platform_version": "17.0.0" } });
         assert!(migrate_value(&mut p, "157.0.8103.39", None, None, None, None, None));
+        let want = if crate::platform_version::is_windows_10_host_build(
+            crate::platform_version::host_windows_build(),
+        ) {
+            "10.0.0"
+        } else {
+            "19.0.0"
+        };
         assert_eq!((p["navigator"]["platform_version"].as_str(), p["client_hints"]["platform_version"].as_str()),
-            (Some("19.0.0"), Some("19.0.0")));
+            (Some(want), Some(want)));
         assert!(!migrate_value(&mut p, "157.0.8103.39", None, None, None, None, None), "once");
     }
 }
@@ -876,6 +885,39 @@ mod android_version_tests {
         let mut w = json!({ "navigator": { "platform": "Windows" }, "client_hints": { "mobile": false } });
         migrate_value(&mut w, "158.0.8127.36", None, None, None, None, Some(&other));
         assert_eq!(w["client_hints"]["brand_full_version"], "158.0.8127.36");
+    }
+
+    #[test]
+    fn imported_navigator_platform_aliases_resolve_desktop_chromium_versions() {
+        let versions: super::DesktopVersions = [
+            ("Windows", "159.0.8154.59"),
+            ("macOS", "159.0.8154.59"),
+            ("Linux", "159.0.8154.58"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        for (platform, want, patch) in [
+            ("Win32", "159.0.8154.59", 59),
+            ("Win64", "159.0.8154.59", 59),
+            ("Windows", "159.0.8154.59", 59),
+            ("MacIntel", "159.0.8154.59", 59),
+            ("macOS", "159.0.8154.59", 59),
+            ("Linux x86_64", "159.0.8154.58", 58),
+            ("Linux", "159.0.8154.58", 58),
+            ("Plan 9", "159.0.8154.58", 58),
+            ("", "159.0.8154.58", 58),
+        ] {
+            let mut p = json!({
+                "navigator": { "platform": platform, "user_agent": "Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36" },
+                "client_hints": { "mobile": false, "brand_full_version": "158.0.8127.36" }
+            });
+            assert!(migrate_value(&mut p, "159.0.8154.58", None, None, None, None, Some(&versions)), "{platform}");
+            assert_eq!(p["client_hints"]["brand_full_version"], want, "{platform}");
+            assert_eq!(p["client_hints"]["chrome_patch"].as_i64(), Some(patch), "{platform}");
+            assert!(!migrate_value(&mut p, "159.0.8154.58", None, None, None, None, Some(&versions)), "once: {platform}");
+        }
     }
 
     #[test]

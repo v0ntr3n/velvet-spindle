@@ -6,6 +6,7 @@
 // profiles use the launcher's host-bracketed logic: real x86 logical-core
 // counts filtered to [host_cores-4, host_cores+2], device_memory floored
 // by core count and ceilinged by hostRamBucketGb().
+import { release as osRelease } from "node:os";
 import { hostLogicalCores, hostRamBucketGb } from "./host.js";
 import { configClaimsMobile } from "./profile.js";
 
@@ -112,10 +113,48 @@ function majorOf(version: string): number | null {
   return /^\d+$/.test(head) ? Number(head) : null;
 }
 
+/** First Windows 11 build number (Windows 11 21H2 = 22000; Win10 22H2 = 19045). */
+export const WINDOWS_11_FIRST_BUILD = 22000;
+
 /** WebGPU features Chrome on Windows 10 never reports: its in-box D3D12 has no SM 6.6 and no OPTIONS8 (#229). */
 export const WINDOWS11_WEBGPU_FEATURES: readonly string[] = [
   "subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max",
 ];
+
+/** Parse the Windows build number from an `os.release()` string such as `"10.0.19045"`. */
+export function parseWindowsReleaseBuild(rel: string): number | null {
+  const parts = rel.trim().split(".");
+  if (parts.length < 3) return null;
+  const m = /^(\d+)/.exec(parts[2]);
+  if (!m) return null;
+  const build = Number(m[1]);
+  return Number.isSafeInteger(build) && build > 0 ? build : null;
+}
+
+let cachedHostWindowsBuild: number | null | undefined;
+
+/**
+ * True host Windows build number when running on Windows (e.g. `19045` on Win10 22H2,
+ * `>= 22000` on Win11), cached for the process lifetime; `null` on non-Windows.
+ */
+export function hostWindowsBuild(): number | null {
+  if (cachedHostWindowsBuild !== undefined) return cachedHostWindowsBuild;
+  if (process.platform !== "win32") {
+    cachedHostWindowsBuild = null;
+    return null;
+  }
+  try {
+    cachedHostWindowsBuild = parseWindowsReleaseBuild(osRelease());
+  } catch {
+    cachedHostWindowsBuild = null;
+  }
+  return cachedHostWindowsBuild;
+}
+
+/** Whether `build` identifies a Windows 10 (or earlier) host (`0 < build < 22000`). */
+export function isWindows10HostBuild(build: number | null | undefined): boolean {
+  return typeof build === "number" && Number.isInteger(build) && build > 0 && build < WINDOWS_11_FIRST_BUILD;
+}
 
 /** The version the engine reads: client_hints over navigator, the first non-empty. */
 function currentVersion(cfg: Record<string, unknown>): string {
@@ -149,24 +188,46 @@ export function dropWindows11WebGpuFeatures(cfg: Record<string, unknown>): boole
 }
 
 /**
- * Mutates in-place: pick fresh `navigator.platform_version` (+ mirror to client_hints).
- * A Mac gets only versions its claimed chip can run; a Windows 10 pick also loses
- * the WebGPU features only Windows 11 reports.
+ * Pure testable helper: like `randomizePlatformVersion`, using an explicit
+ * `hostWinBuild` (`null` for non-Windows hosts). On a Windows 10 host
+ * (`0 < build < 22000`), Windows profiles are always clamped to `"10.0.0"` and
+ * stripped of `WINDOWS11_WEBGPU_FEATURES`.
  */
-export function randomizePlatformVersion(cfg: Record<string, unknown>): void {
+export function randomizePlatformVersionForHost(
+  cfg: Record<string, unknown>,
+  hostWinBuild: number | null,
+): void {
   const plat = platformOf(cfg);
-  const first = plat === "macOS" ? macFirstMajor(cfg) : 0;
-  const pool =
-    plat === "macOS"   ? MACOS_PLATFORM_VERSIONS.filter((v) => (majorOf(v) ?? 0) >= first) :
-    plat === "Windows" ? WINDOWS_PLATFORM_VERSIONS :
-    plat === "Linux"   ? LINUX_PLATFORM_VERSIONS : null;
-  if (!pool || pool.length === 0) return;
-  const v = pickRandom(pool);
+  let v: string;
+  if (plat === "Windows" && isWindows10HostBuild(hostWinBuild)) {
+    v = "10.0.0";
+  } else {
+    const first = plat === "macOS" ? macFirstMajor(cfg) : 0;
+    const pool =
+      plat === "macOS"   ? MACOS_PLATFORM_VERSIONS.filter((ver) => (majorOf(ver) ?? 0) >= first) :
+      plat === "Windows" ? WINDOWS_PLATFORM_VERSIONS :
+      plat === "Linux"   ? LINUX_PLATFORM_VERSIONS : null;
+    if (!pool || pool.length === 0) return;
+    v = pickRandom(pool);
+  }
   const nav = (cfg["navigator"] ??= {}) as Record<string, unknown>;
   nav["platform_version"] = v;
   const ch = cfg["client_hints"] as Record<string, unknown> | undefined;
-  if (ch && typeof ch === "object") ch["platform_version"] = v;
+  if (ch && typeof ch === "object" && !Array.isArray(ch)) ch["platform_version"] = v;
   dropWindows11WebGpuFeatures(cfg);
+}
+
+/**
+ * Mutates in-place: pick fresh `navigator.platform_version` (+ mirror to client_hints).
+ * A Mac gets only versions its claimed chip can run; on a Windows 10 host, Windows
+ * profiles always claim `"10.0.0"`; a Windows 10 pick also loses the WebGPU features
+ * only Windows 11 reports.
+ */
+export function randomizePlatformVersion(
+  cfg: Record<string, unknown>,
+  hostWinBuild: number | null = hostWindowsBuild(),
+): void {
+  randomizePlatformVersionForHost(cfg, hostWinBuild);
 }
 
 function settledWindows(version: string): string {
@@ -187,14 +248,15 @@ function settledMacos(version: string, firstMajor: number): string {
 }
 
 /**
- * Mutates in-place: a Windows or macOS `platform_version` Chrome could not
- * report (Windows 13/16/17, a two-part macOS version, an M4 on 14.x) becomes
- * the nearest one it can, in navigator and client_hints alike. Deterministic,
- * so launch applies it every time. Linux is left to the engine. Returns
- * whether anything changed. SDK equivalent of the launcher's function of the
- * same name.
+ * Pure testable helper: like `settlePlatformVersion`, using an explicit
+ * `hostWinBuild` (`null` for non-Windows hosts). On a Windows 10 host
+ * (`0 < build < 22000`), Windows profiles claiming Windows 11 (`major >= 13`)
+ * are clamped to `"10.0.0"` and stripped of `WINDOWS11_WEBGPU_FEATURES`.
  */
-export function settlePlatformVersion(cfg: Record<string, unknown>): boolean {
+export function settlePlatformVersionForHost(
+  cfg: Record<string, unknown>,
+  hostWinBuild: number | null,
+): boolean {
   const obj = (k: string) => {
     const v = cfg[k];
     return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
@@ -205,10 +267,17 @@ export function settlePlatformVersion(cfg: Record<string, unknown>): boolean {
   const current = [ch?.["platform_version"], nav?.["platform_version"]]
     .find((v): v is string => typeof v === "string" && v !== "") ?? "";
   const plat = nav?.["platform"];
+  const win10Host = plat === "Windows" && isWindows10HostBuild(hostWinBuild);
   let want: string;
-  if (plat === "Windows") want = settledWindows(current);
-  else if (plat === "macOS") want = settledMacos(current, macFirstMajor(cfg));
-  else return false;
+  if (plat === "Windows") {
+    want = settledWindows(current);
+    const major = majorOf(want);
+    if (win10Host && (major === null || major >= 13)) want = "10.0.0";
+  } else if (plat === "macOS") {
+    want = settledMacos(current, macFirstMajor(cfg));
+  } else {
+    return false;
+  }
   let changed = false;
   for (const o of [nav, ch]) {
     if (o && o["platform_version"] !== want) {
@@ -216,7 +285,26 @@ export function settlePlatformVersion(cfg: Record<string, unknown>): boolean {
       changed = true;
     }
   }
+  if (win10Host && dropWindows11WebGpuFeatures(cfg)) {
+    changed = true;
+  }
   return changed;
+}
+
+/**
+ * Mutates in-place: a Windows or macOS `platform_version` Chrome could not
+ * report (Windows 13/16/17, a two-part macOS version, an M4 on 14.x) becomes
+ * the nearest one it can, in navigator and client_hints alike. On a Windows 10
+ * host, desktop Windows profiles are also clamped to `"10.0.0"` and stripped of
+ * `WINDOWS11_WEBGPU_FEATURES`. Deterministic, so launch applies it every time.
+ * Linux is left to the engine. Returns whether anything changed. SDK equivalent
+ * of the launcher's function of the same name.
+ */
+export function settlePlatformVersion(
+  cfg: Record<string, unknown>,
+  hostWinBuild: number | null = hostWindowsBuild(),
+): boolean {
+  return settlePlatformVersionForHost(cfg, hostWinBuild);
 }
 
 /** Pick an x86 logical-core count from `X86_CORES` within `[host-4, host]` (floor 4). */

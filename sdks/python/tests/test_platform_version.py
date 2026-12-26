@@ -45,7 +45,7 @@ class PlatformVersionTest(unittest.TestCase):
                          ("17.0.0", "19.0.0"), ("20.0.0", "19.0.0"), ("5.0.0", "10.0.0"),
                          ("12.0.0", "10.0.0"), ("", "19.0.0"), ("x", "19.0.0")):
             cfg = profile("Windows", old)
-            self.assertEqual(rz.settle_platform_version(cfg), old != new, old)
+            self.assertEqual(rz.settle_platform_version_for_host(cfg, None), old != new, old)
             self.assertEqual(pv(cfg), (new, new), old)
 
     def test_mac_gets_three_parts_and_a_version_its_chip_runs(self):
@@ -61,7 +61,7 @@ class PlatformVersionTest(unittest.TestCase):
     def test_client_hints_win_and_navigator_is_brought_along(self):
         cfg = profile("Windows", "15.0.0")
         cfg["navigator"]["platform_version"] = "17.0.0"
-        self.assertTrue(rz.settle_platform_version(cfg))
+        self.assertTrue(rz.settle_platform_version_for_host(cfg, None))
         self.assertEqual(pv(cfg), ("15.0.0", "15.0.0"))
 
     def test_linux_and_phones_are_left_alone(self):
@@ -70,7 +70,7 @@ class PlatformVersionTest(unittest.TestCase):
 
     def test_every_pool_value_is_already_settled(self):
         for v in rz.WINDOWS_PLATFORM_VERSIONS:
-            self.assertFalse(rz.settle_platform_version(profile("Windows", v)), v)
+            self.assertFalse(rz.settle_platform_version_for_host(profile("Windows", v), None), v)
         for v in rz.MACOS_PLATFORM_VERSIONS:
             self.assertFalse(rz.settle_platform_version(profile("macOS", v, M1)), v)
         for _ in range(200):
@@ -110,6 +110,89 @@ class Windows11WebGpuFeaturesTest(unittest.TestCase):
             rz.randomize_platform_version(cfg)
             want = 2 if rz.claims_windows10(cfg) else 5
             self.assertEqual(len(cfg["webgpu"]["features"]), want, pv(cfg))
+
+
+class Windows10HostClampingTest(unittest.TestCase):
+    """Issue #6: Windows 10 host build detection and clamping."""
+
+    def test_parse_and_predicate(self):
+        self.assertEqual(rz.WINDOWS_11_FIRST_BUILD, 22000)
+        self.assertEqual(
+            rz.WINDOWS11_WEBGPU_FEATURES,
+            ("subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max"),
+        )
+        self.assertEqual(rz.parse_windows_version_build("10.0.19045"), 19045)
+        self.assertEqual(rz.parse_windows_version_build("10.0.22631"), 22631)
+        self.assertEqual(rz.parse_windows_version_build("10.0.26100"), 26100)
+        self.assertIsNone(rz.parse_windows_version_build("10.0.0"))
+        self.assertIsNone(rz.parse_windows_version_build("6.8.0-45-generic"))
+        self.assertIsNone(rz.parse_windows_version_build("not-a-version"))
+
+        self.assertTrue(rz.is_windows_10_host_build(19045))
+        self.assertTrue(rz.is_windows_10_host_build(21999))
+        self.assertFalse(rz.is_windows_10_host_build(22000))
+        self.assertFalse(rz.is_windows_10_host_build(22631))
+        self.assertFalse(rz.is_windows_10_host_build(26100))
+        self.assertFalse(rz.is_windows_10_host_build(0))
+        self.assertFalse(rz.is_windows_10_host_build(-1))
+        self.assertFalse(rz.is_windows_10_host_build(None))
+        self.assertFalse(rz.is_windows_10_host_build(True))
+
+        if sys.platform != "win32":
+            self.assertIsNone(rz.host_windows_build())
+
+    def test_win10_host_clamps_randomize_and_settle_idempotently(self):
+        for _ in range(100):
+            cfg = with_features("19.0.0")
+            rz.randomize_platform_version_for_host(cfg, 19045)
+            self.assertEqual(pv(cfg), ("10.0.0", "10.0.0"))
+            self.assertEqual(cfg["webgpu"]["features"], ["subgroups", "shader-f16"])
+
+        # Injectable parameter on randomize_platform_version works identically.
+        cfg_inj = with_features("19.0.0")
+        rz.randomize_platform_version(cfg_inj, host_windows_build=19045)
+        self.assertEqual(pv(cfg_inj), ("10.0.0", "10.0.0"))
+        self.assertEqual(cfg_inj["webgpu"]["features"], ["subgroups", "shader-f16"])
+
+        # Non-Windows profiles are untouched on a Win10 host.
+        mac = with_features("15.8.2", "macOS")
+        rz.randomize_platform_version_for_host(mac, 19045)
+        self.assertNotEqual(pv(mac)[0], "10.0.0")
+        self.assertEqual(len(mac["webgpu"]["features"]), 5)
+        self.assertFalse(rz.settle_platform_version_for_host(with_features("15.8.2", "macOS"), 19045))
+        self.assertFalse(rz.settle_platform_version_for_host(profile("Linux", "6.8.0"), 19045))
+        self.assertFalse(rz.settle_platform_version_for_host(profile("Android", "16.0.0"), 19045))
+
+        for old in ("15.0.0", "19.0.0", "13.0.0", ""):
+            cfg = with_features(old)
+            self.assertTrue(rz.settle_platform_version_for_host(cfg, 19045), old)
+            self.assertEqual(pv(cfg), ("10.0.0", "10.0.0"), old)
+            self.assertEqual(cfg["webgpu"]["features"], ["subgroups", "shader-f16"], old)
+            self.assertFalse(rz.settle_platform_version_for_host(cfg, 19045), f"idempotent: {old}")
+
+        # Already 10.0.0 on Win10 host still strips stale Win11 WebGPU features.
+        stale = with_features("10.0.0")
+        self.assertTrue(rz.settle_platform_version_for_host(stale, 19045))
+        self.assertEqual(stale["webgpu"]["features"], ["subgroups", "shader-f16"])
+        self.assertFalse(rz.settle_platform_version_for_host(stale, 19045))
+
+    def test_win11_and_non_windows_hosts_preserve_win11_versions_and_features(self):
+        for build in (26100, None):
+            seen = set()
+            for _ in range(200):
+                cfg = with_features("19.0.0")
+                rz.randomize_platform_version_for_host(cfg, build)
+                seen.add(pv(cfg)[0])
+                want = 2 if rz.claims_windows10(cfg) else 5
+                self.assertEqual(len(cfg["webgpu"]["features"]), want, (build, pv(cfg)))
+            self.assertIn("19.0.0", seen, build)
+            self.assertIn("10.0.0", seen, build)
+
+            for ver in ("15.0.0", "19.0.0"):
+                cfg = with_features(ver)
+                self.assertFalse(rz.settle_platform_version_for_host(cfg, build), (build, ver))
+                self.assertEqual(pv(cfg), (ver, ver))
+                self.assertEqual(len(cfg["webgpu"]["features"]), 5)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,12 @@ export type HostGlCaps = {
   vendor: string;
   webgl1: string[];
   webgl2: string[];
+  webgpu?: string[] | null;
+  webgpu_vendor?: string | null;
+  webgpu_architecture?: string | null;
+  webgpu_subgroup_min_size?: number | null;
+  webgpu_subgroup_max_size?: number | null;
+  webgpu_compute_subgroup_size?: number | null;
   engine_version: string;
 };
 
@@ -29,5 +35,9 @@ export type GpuCompat = {
   missing_webgpu: string[];
   /// True when the host renders WebGL in software while the profile claims a hardware GPU.
   software_host?: boolean;
+  /// True when the host's observed WebGPU subgroup size falls outside the template's range.
+  subgroup_mismatch?: boolean;
+  /// Advisory: true when the host's hardware WebGPU vendor differs from the template's GPU vendor.
+  vendor_mismatch?: boolean;
   profile_renderer: string;
 };
