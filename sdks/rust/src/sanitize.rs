@@ -7,7 +7,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::auto_resolve::align_speech_default_voice;
+use crate::auto_resolve::align_speech_default_voice_for_host;
 use crate::languages::{accept_language_header, chrome_languages};
 use crate::profile::{config_claims_linux_desktop, config_claims_mobile};
 use crate::randomize::{drop_windows11_webgpu_features, normalize_platform};
@@ -204,6 +204,12 @@ fn ensure_obj<'a>(cfg: &'a mut Value, key: &str) -> Option<&'a mut Map<String, V
 /// Mutates `config` in place to enforce all fingerprint integrity invariants.
 /// Idempotent: returns `true` if any field was modified, `false` otherwise.
 pub fn sanitize_fingerprint_config(config: &mut Value) -> bool {
+    sanitize_fingerprint_config_for_host(config, crate::host::host_os_name())
+}
+
+/// Same as [`sanitize_fingerprint_config`] with an explicit `host_os` for
+/// deterministic same-OS vs cross-OS speech voice ordering.
+pub fn sanitize_fingerprint_config_for_host(config: &mut Value, host_os: &str) -> bool {
     if !config.is_object() {
         return false;
     }
@@ -419,20 +425,20 @@ pub fn sanitize_fingerprint_config(config: &mut Value) -> bool {
                 if let Some(slot) = config.pointer_mut("/navigator/language") {
                     *slot = Value::String(effective_lang);
                 }
-                if align_speech_default_voice(config) {
+                if align_speech_default_voice_for_host(config, host_os) {
                     changed = true;
                 }
                 if let Some(slot) = config.pointer_mut("/navigator/language") {
                     *slot = Value::String(raw_lang);
                 }
-            } else if align_speech_default_voice(config) {
+            } else if align_speech_default_voice_for_host(config, host_os) {
                 changed = true;
             }
         }
     }
 
     // Align speech voices whenever concrete navigator.language + voices exist.
-    if align_speech_default_voice(config) {
+    if align_speech_default_voice_for_host(config, host_os) {
         changed = true;
     }
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -34,12 +35,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional, Sequence, Union
 
-from .auto_resolve import align_speech_default_voice, has_auto_fields, resolve_auto_fields
-from .geo import GeoInfo, geo_check_via
+from .auto_resolve import align_speech_default_voice, has_auto_fields, profile_os_name, resolve_auto_fields
+from .geo import GeoInfo
 from .profile import Profile, apply_real_gpu, user_data_dir as _user_data_dir
 from .engine_caps import checks_proxy_roots
 from .proxy import ParsedProxy, UdpReach, parse_proxy, probe_proxy, proxy_tls_args
-from .randomize import settle_platform_version
+from .randomize import normalize_platform, settle_platform_version
 from .runtime import (Runtime, adopt_library_fields, apply_apple_webgpu_features, apply_chrome_brand,
                       apply_engine_version, default_launcher_config_dir, wait_profile_released)
 from .sanitize import sanitize_fingerprint_config
@@ -110,16 +111,35 @@ def apply_noise_seeds(config: dict, profile_id: str) -> None:
             block["seed"] = _noise_seed(profile_id, slot)
 
 
-def engine_config(config: dict) -> dict:
+def _current_host_os() -> str:
+    if sys.platform == "win32":
+        return "Windows"
+    if sys.platform == "darwin":
+        return "macOS"
+    if sys.platform.startswith("linux"):
+        return "Linux"
+    return ""
+
+
+def engine_config(config: dict, *, host_os: Optional[str] = None) -> dict:
     """The profile config as the engine reads it, mirroring `engine_config()` in
-    `src-tauri/src/launch.rs`: strips `_meta`, strips `ui_language` unless
-    explicitly `"profile"`, and runs `sanitize_fingerprint_config()`. Returns a
-    deep copy without mutating `config`."""
+    `src-tauri/src/launch.rs`: strips `_meta`, omits `media_devices` on same-OS
+    desktop launches unless `_meta.media_devices_custom` is True (so Chromium
+    uses native OS enumeration), strips `ui_language` unless explicitly
+    `"profile"`, and runs `sanitize_fingerprint_config()`. Returns a deep copy
+    without mutating `config`."""
     raw = copy.deepcopy(config)
+    meta = raw.get("_meta")
+    media_devices_custom = isinstance(meta, dict) and meta.get("media_devices_custom") is True
     raw.pop("_meta", None)
+    profile_os = profile_os_name(raw)
+    norm_host_os = normalize_platform(host_os) if host_os is not None else _current_host_os()
+    is_mobile = profile_os == "Android"
+    if not is_mobile and profile_os and norm_host_os and profile_os == norm_host_os and not media_devices_custom:
+        raw.pop("media_devices", None)
     if raw.get("ui_language") != "profile":
         raw.pop("ui_language", None)
-    sanitize_fingerprint_config(raw)
+    sanitize_fingerprint_config(raw, host_os=host_os)
     return raw
 
 
@@ -197,6 +217,23 @@ def prewarm_gpu_shader_cache(
     return 0
 
 
+def _format_device_scale_factor(config: dict) -> Optional[str]:
+    """Format `screen.device_pixel_ratio` cleanly (e.g. `1`, `1.25`, `2`, `2.8125`) when finite and > 0."""
+    scr = config.get("screen")
+    if not isinstance(scr, dict):
+        return None
+    raw = scr.get("device_pixel_ratio")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    dpr = float(raw)
+    if not math.isfinite(dpr) or dpr <= 0.0:
+        return None
+    s = f"{dpr:.6f}".rstrip("0").rstrip(".")
+    if not s or s in ("0", "-0"):
+        return str(dpr)
+    return s
+
+
 def build_launch_args(
     *,
     binary_path: Union[str, Path],
@@ -249,6 +286,15 @@ def build_launch_args(
             win_size = real_screen_window_size(profile.config)
             if win_size is not None:
                 argv.append(f"--window-size={win_size[0]},{win_size[1]}")
+    # Keep JS devicePixelRatio, ResizeObserver devicePixelContentBoxSize, and
+    # HTTP Accept-CH: DPR / Sec-CH-DPR consistent with the profile's DPR.
+    if not any(
+        a == "--force-device-scale-factor" or a.startswith("--force-device-scale-factor=")
+        for a in extra
+    ):
+        dpr = _format_device_scale_factor(profile.config)
+        if dpr is not None:
+            argv.append(f"--force-device-scale-factor={dpr}")
     if proxy_arg:
         argv.append(f"--proxy-server={proxy_arg}")
         if proxy_tls_flags:
@@ -260,8 +306,9 @@ def build_launch_args(
     elif webrtc_mode == "tcp_only":
         argv += ["--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
                  "--shardx-webrtc-policy=tcp_only"]
-        if webrtc_public_ip:
-            argv.append(f"--shardx-webrtc-public-ip={webrtc_public_ip}")
+        # `webrtc_public_ip` is intentionally ignored: emitting `--shardx-webrtc-public-ip`
+        # causes fabricated `srflx` ICE candidates for `.invalid` STUN hosts.
+        _ = webrtc_public_ip
     if cdp:
         # Gates the Motion domain, which every synthesised click and
         # keystroke goes through. `--remote-allow-origins=*` is intentionally
@@ -509,20 +556,6 @@ class Browser:
             (self.runtime.gpu_shader_cache_dir, default_launcher_config_dir() / "gpu-shader-cache"),
         )
 
-        resolved_webrtc_ip: Optional[str] = None
-        if webrtc_mode == "tcp_only":
-            # Engine spoofs the public side of ICE candidates with this IP.
-            # Match the launcher: ALWAYS resolve when proxy is bound — relying
-            # on `geo` from auto-resolve only works when the profile has auto
-            # sentinels, otherwise the engine falls back to the host IP.
-            ip = webrtc_public_ip or (geo.ip if geo else None)
-            if ip is None and route is not None:
-                try:
-                    ip = geo_check_via(route).ip or None
-                except Exception:
-                    ip = None
-            resolved_webrtc_ip = ip
-
         proc_env = build_browser_env(profile.config, os.environ, env)
         x11 = sys.platform.startswith("linux") and bool(proc_env.get("DISPLAY"))
         if cdp:
@@ -545,7 +578,6 @@ class Browser:
             proxy_tls_flags=proxy_tls_args(self.runtime.proxy_tls_sticky_path) if (parsed is not None and use_tls) else None,
             quic_enabled=quic_enabled,
             webrtc_mode=webrtc_mode,
-            webrtc_public_ip=resolved_webrtc_ip,
             x11=x11,
             extra_args=extra_args,
         )

@@ -6,8 +6,9 @@ use std::collections::HashSet;
 
 use serde_json::json;
 use shardx::{
-    align_speech_default_voice, apply_screen_strategy_with_host, engine_config,
-    sanitize_fingerprint_config, ScreenStrategy, ANDROID_TTS_VOICES, DESKTOP_OUTER_HEIGHT_MARGIN,
+    align_speech_default_voice, align_speech_default_voice_for_host,
+    apply_screen_strategy_with_host, engine_config, sanitize_fingerprint_config, ScreenStrategy,
+    ANDROID_TTS_VOICES, DESKTOP_OUTER_HEIGHT_MARGIN,
 };
 
 #[test]
@@ -435,8 +436,8 @@ fn engine_config_sanitizes_without_mutating_source() {
 }
 
 #[test]
-fn macos_remote_voice_block_promotion_and_idempotency() {
-    // macOS-style list: Samantha [en-US] already at index 0 (local_service: true),
+fn macos_remote_voice_block_promotion_and_same_os_canonical_order() {
+    // Cross-OS (macOS on Windows host): Samantha [en-US] already at index 0 (local_service: true),
     // but Google Deutsch [de-DE] sits first in the local_service: false remote block (#81).
     let mut mac_en = json!({
         "navigator": { "platform": "macOS", "language": "en-US" },
@@ -450,17 +451,19 @@ fn macos_remote_voice_block_promotion_and_idempotency() {
             ]
         }
     });
-    assert!(align_speech_default_voice(&mut mac_en));
-    let voices = mac_en["speech"]["voices"].as_array().unwrap();
-    assert_eq!(voices[0]["name"], "Samantha");
-    assert_eq!(voices[0]["is_default"], true);
-    assert_eq!(voices[2]["name"], "Google US English");
-    assert_eq!(voices[2]["local_service"], false);
-    assert_eq!(voices[2]["is_default"], false);
-    assert!(voices[1..].iter().all(|v| v["is_default"] == false));
-    assert!(!align_speech_default_voice(&mut mac_en), "idempotent");
+    assert!(align_speech_default_voice_for_host(&mut mac_en, "Windows"));
+    {
+        let voices = mac_en["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices[0]["name"], "Samantha");
+        assert_eq!(voices[0]["is_default"], true);
+        assert_eq!(voices[2]["name"], "Google US English");
+        assert_eq!(voices[2]["local_service"], false);
+        assert_eq!(voices[2]["is_default"], false);
+        assert!(voices[1..].iter().all(|v| v["is_default"] == false));
+    }
+    assert!(!align_speech_default_voice_for_host(&mut mac_en, "Windows"), "idempotent");
 
-    // Unmatched remote locale (vi-VN) promotes en-US fallback to first remote slot.
+    // Unmatched remote locale (vi-VN) on cross-OS promotes en-US fallback to first remote slot.
     let mut mac_vi = json!({
         "navigator": { "platform": "macOS", "language": "vi-VN" },
         "speech": {
@@ -471,10 +474,58 @@ fn macos_remote_voice_block_promotion_and_idempotency() {
             ]
         }
     });
-    assert!(align_speech_default_voice(&mut mac_vi));
+    assert!(align_speech_default_voice_for_host(&mut mac_vi, "Windows"));
     assert_eq!(mac_vi["speech"]["voices"][0]["name"], "Linh");
     assert_eq!(mac_vi["speech"]["voices"][0]["is_default"], true);
     assert_eq!(mac_vi["speech"]["voices"][1]["name"], "Google US English");
     assert_eq!(mac_vi["speech"]["voices"][1]["is_default"], false);
-    assert!(!align_speech_default_voice(&mut mac_vi), "idempotent");
+    assert!(!align_speech_default_voice_for_host(&mut mac_vi, "Windows"), "idempotent");
+
+    // Same-OS (Windows profile on Windows host) with local_service: true at index 0:
+    // restores canonical Chrome remote Google voice order (Google Deutsch first, Google US English second, ...).
+    let mut win_same_os = json!({
+        "navigator": { "platform": "Win32", "language": "ja-JP" },
+        "speech": {
+            "voices": [
+                { "name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": true },
+                { "name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": false },
+                { "name": "Google 日本語", "lang": "ja-JP", "local_service": false, "is_default": false },
+                { "name": "Google\u{00a0}普通话（中国大陆）", "lang": "zh-CN", "local_service": false, "is_default": false },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                { "name": "Google UK English Female", "lang": "en-GB", "local_service": false, "is_default": false }
+            ]
+        }
+    });
+    assert!(align_speech_default_voice_for_host(&mut win_same_os, "Windows"));
+    {
+        let voices = win_same_os["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices[0]["name"], "Microsoft Ayumi - Japanese (Japan)");
+        assert_eq!(voices[0]["is_default"], true);
+        let remote_names: Vec<&str> = voices[2..]
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            remote_names,
+            vec![
+                "Google Deutsch",
+                "Google US English",
+                "Google UK English Female",
+                "Google 日本語",
+                "Google\u{00a0}普通话（中国大陆）",
+            ]
+        );
+        assert!(voices[1..].iter().all(|v| v["is_default"] == false));
+    }
+    assert!(!align_speech_default_voice_for_host(&mut win_same_os, "Windows"), "idempotent once canonical");
+
+    // Same-OS (macOS on macOS) restores canonical order instead of promoting Google US English ahead of Google Deutsch.
+    assert!(align_speech_default_voice_for_host(&mut mac_en, "macOS"));
+    let mac_remotes: Vec<&str> = mac_en["speech"]["voices"].as_array().unwrap()[2..]
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(mac_remotes, vec!["Google Deutsch", "Google US English", "Google français"]);
+    assert!(!align_speech_default_voice_for_host(&mut mac_en, "macOS"), "idempotent on same-OS macOS");
 }

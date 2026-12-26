@@ -65,6 +65,7 @@ init_spec.loader.exec_module(sdk_mod)
 auto_resolve = sys.modules[f"{_NS}.auto_resolve"]
 browser_mod = sys.modules[f"{_NS}.browser"]
 geo_mod = sys.modules[f"{_NS}.geo"]
+host_mod = sys.modules[f"{_NS}.host"]
 profile_mod = sys.modules[f"{_NS}.profile"]
 proxy_mod = sys.modules[f"{_NS}.proxy"]
 randomize_mod = sys.modules[f"{_NS}.randomize"]
@@ -381,6 +382,119 @@ class SdkParityFixesTest(unittest.TestCase):
         self.assertEqual((udd / "Default" / "DawnWebGPUCache" / "blob.bin").read_text(encoding="utf-8"), "shader-1")
         self.assertEqual((udd / "GPUPersistentCache" / "existing.bin").read_text(encoding="utf-8"), "keep-me")
         self.assertFalse((udd / "GPUPersistentCache" / "blob.bin").exists())
+
+    def test_build_launch_args_never_emits_webrtc_public_ip(self):
+        win = profile_mod.Profile({"navigator": {"platform": "Windows"}}, id="webrtc-1")
+        argv = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=win,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            proxy_arg="socks5://127.0.0.1:1080",
+            quic_enabled=False,
+            webrtc_mode="tcp_only",
+            webrtc_public_ip="203.0.113.42",
+        )
+        self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", argv)
+        self.assertIn("--shardx-webrtc-policy=tcp_only", argv)
+        self.assertIn("--disable-quic", argv)
+        self.assertFalse(any(a.startswith("--shardx-webrtc-public-ip") for a in argv))
+
+    def test_build_launch_args_force_device_scale_factor_and_override(self):
+        for dpr, expected in (
+            (1, "--force-device-scale-factor=1"),
+            (2.0, "--force-device-scale-factor=2"),
+            (1.25, "--force-device-scale-factor=1.25"),
+            (2.8125, "--force-device-scale-factor=2.8125"),
+        ):
+            p = profile_mod.Profile(
+                {"navigator": {"platform": "Windows"}, "screen": {"width": 1920, "height": 1080, "device_pixel_ratio": dpr}},
+                id=f"dpr-{dpr}",
+            )
+            argv = browser_mod.build_launch_args(
+                binary_path="/bin/chrome",
+                profile=p,
+                fp_file="/tmp/fp.json",
+                udd="/tmp/udd",
+                use_real_screen=False,
+                use_real_gpu=False,
+            )
+            self.assertIn(expected, argv)
+
+        # Invalid/missing/bool DPR omits the flag.
+        for bad in (0, -1.25, float("nan"), float("inf"), True, None):
+            scr = {"width": 1920, "height": 1080} if bad is None else {"width": 1920, "height": 1080, "device_pixel_ratio": bad}
+            p = profile_mod.Profile({"navigator": {"platform": "Windows"}, "screen": scr}, id="dpr-bad")
+            argv = browser_mod.build_launch_args(
+                binary_path="/bin/chrome",
+                profile=p,
+                fp_file="/tmp/fp.json",
+                udd="/tmp/udd",
+                use_real_screen=False,
+                use_real_gpu=False,
+            )
+            self.assertFalse(any(a.startswith("--force-device-scale-factor") for a in argv), repr(bad))
+
+        # Explicit extra_args override prevents duplicate flag.
+        p = profile_mod.Profile(
+            {"navigator": {"platform": "macOS"}, "screen": {"width": 1710, "height": 1112, "device_pixel_ratio": 2}},
+            id="dpr-override",
+        )
+        for extra in (["--force-device-scale-factor=1.5"], ["--force-device-scale-factor", "1.5"]):
+            argv = browser_mod.build_launch_args(
+                binary_path="/bin/chrome",
+                profile=p,
+                fp_file="/tmp/fp.json",
+                udd="/tmp/udd",
+                use_real_screen=False,
+                use_real_gpu=False,
+                extra_args=extra,
+            )
+            matches = [a for a in argv if a == "--force-device-scale-factor" or a.startswith("--force-device-scale-factor=")]
+            self.assertEqual(len(matches), 1)
+            self.assertNotIn("--force-device-scale-factor=2", argv)
+
+    def test_engine_config_same_os_media_devices_omission(self):
+        md = {"audio_input_count": 1, "audio_output_count": 1, "video_input_count": 1}
+
+        # Same-OS desktop without _meta.media_devices_custom omits media_devices without mutating source.
+        win_same = {"navigator": {"platform": "Win32"}, "media_devices": dict(md)}
+        win_out = browser_mod.engine_config(win_same, host_os="Windows")
+        self.assertNotIn("media_devices", win_out)
+        self.assertEqual(win_same["media_devices"], md)
+
+        # Same-OS desktop with _meta.media_devices_custom=True preserves media_devices.
+        win_custom = {"_meta": {"media_devices_custom": True}, "navigator": {"platform": "Windows"}, "media_devices": dict(md)}
+        win_custom_out = browser_mod.engine_config(win_custom, host_os="Windows")
+        self.assertNotIn("_meta", win_custom_out)
+        self.assertEqual(win_custom_out["media_devices"], md)
+
+        # Cross-OS desktop preserves media_devices; same-OS macOS omits it.
+        mac_profile = {"navigator": {"platform": "MacIntel"}, "media_devices": dict(md)}
+        self.assertEqual(browser_mod.engine_config(mac_profile, host_os="Windows")["media_devices"], md)
+        self.assertNotIn("media_devices", browser_mod.engine_config(mac_profile, host_os="macOS"))
+
+        # Mobile/Android preserves media_devices.
+        android = {
+            "navigator": {"platform": "Linux armv81", "user_agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8)"},
+            "client_hints": {"mobile": True, "platform": "Android"},
+            "media_devices": dict(md),
+        }
+        self.assertEqual(browser_mod.engine_config(android, host_os="Linux")["media_devices"], md)
+        self.assertEqual(browser_mod.engine_config(android, host_os="Windows")["media_devices"], md)
+
+    def test_windows_host_screen_size_and_scale(self):
+        if sys.platform != "win32":
+            return
+        scale = host_mod.host_screen_scale()
+        size = host_mod.host_screen_size()
+        self.assertIsNotNone(scale)
+        self.assertGreater(scale, 0.0)
+        self.assertIsNotNone(size)
+        self.assertGreater(size[0], 0)
+        self.assertGreater(size[1], 0)
 
 
 if __name__ == "__main__":
