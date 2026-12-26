@@ -169,6 +169,10 @@ pub struct StoredMeta {
     /// struct, and what it does not name never reaches the config map.
     #[serde(default, skip_serializing_if = "is_false")]
     pub screen_custom: bool,
+    /// The operator customized `media_devices` counts in the editor. Without a
+    /// field here serde would drop the key on load.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_devices_custom: bool,
     /// Answer media questions like a real Android device; phone profiles only.
     /// Blending in and playing video pull apart here, so the operator chooses.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -215,7 +219,12 @@ pub fn fit_window_to_screen(config: &mut serde_json::Map<String, serde_json::Val
     let (ow, oh, iw, ih) = (get(win, "outer_width"), get(win, "outer_height"), get(win, "inner_width"), get(win, "inner_height"));
     // A side that does not fit takes the size the launch derives (launch.rs `fill_window_from_screen`).
     let fit_ow = ow.min(avail_w);
-    let fit_oh = if oh > avail_h { (avail_h - 1).max(1) } else { oh };
+    let max_oh = crate::fingerprints::desktop_max_outer_height(avail_h);
+    let fit_oh = if oh > max_oh {
+        crate::fingerprints::desktop_derived_outer_height(avail_h)
+    } else {
+        oh
+    };
     let inner = |inner: i64, outer: i64, fitted: i64| {
         if inner <= 0 {
             return inner;
@@ -926,6 +935,28 @@ mod tests {
     }
 
     #[test]
+    fn media_devices_custom_round_trips_and_stays_absent_when_off() {
+        let mut meta = StoredMeta::default();
+        assert!(!meta.media_devices_custom);
+        let off = serde_json::to_string(&meta).unwrap();
+        assert!(!off.contains("media_devices_custom"), "{off}");
+
+        meta.media_devices_custom = true;
+        let on = serde_json::to_string(&meta).unwrap();
+        assert!(on.contains("\"media_devices_custom\":true"), "{on}");
+
+        let sent = r#"{"_meta":{"id":"p1","media_devices_custom":true},"name":"Custom Media"}"#;
+        let stored: StoredProfile = serde_json::from_str(sent).unwrap();
+        assert!(stored.meta.media_devices_custom);
+        let back: StoredProfile =
+            serde_json::from_str(&serde_json::to_string(&stored).unwrap()).unwrap();
+        assert!(back.meta.media_devices_custom, "media_devices_custom must survive save/load");
+
+        let old: StoredMeta = serde_json::from_str("{}").unwrap();
+        assert!(!old.media_devices_custom);
+    }
+
+    #[test]
     fn a_window_with_no_size_counts_as_no_window() {
         let w = |json: &str| -> bool {
             let v: serde_json::Value = serde_json::from_str(json).unwrap();
@@ -1007,12 +1038,17 @@ mod tests {
             let w = c["window"].clone();
             (w["outer_width"].as_i64(), w["outer_height"].as_i64(), w["inner_width"].as_i64(), w["inner_height"].as_i64())
         };
-        // The size the launch derives for that screen, the viewport 87 px shorter.
+        // The size the launch derives for that screen (avail_h - 4), the viewport 87 px shorter.
         let big = serde_json::json!({"outer_width": 2560, "outer_height": 1391, "inner_width": 2560, "inner_height": 1304, "keep_focus": true});
-        assert_eq!(fitted(big.clone()), (Some(1920), Some(1031), Some(1920), Some(944)));
-        assert_eq!(fitted(serde_json::json!({"outer_width": 2560, "outer_height": 1031})), (Some(1920), Some(1031), None, None));
+        assert_eq!(fitted(big.clone()), (Some(1920), Some(1028), Some(1920), Some(941)));
+        assert_eq!(fitted(serde_json::json!({"outer_width": 2560, "outer_height": 1031})), (Some(1920), Some(1028), None, None));
         assert_eq!(fitted(serde_json::json!({"outer_width": 1920, "outer_height": 1159, "inner_width": 1920, "inner_height": 1072})),
-                   (Some(1920), Some(1031), Some(1920), Some(944)));
+                   (Some(1920), Some(1028), Some(1920), Some(941)));
+        // avail_h - 1 (1031) and avail_h (1032) exceed desktop_max_outer_height (1030) and clamp to 1028.
+        assert_eq!(fitted(serde_json::json!({"outer_width": 1920, "outer_height": 1031, "inner_width": 1920, "inner_height": 944})),
+                   (Some(1920), Some(1028), Some(1920), Some(941)));
+        assert_eq!(fitted(serde_json::json!({"outer_width": 1920, "outer_height": 1032, "inner_width": 1920, "inner_height": 945})),
+                   (Some(1920), Some(1028), Some(1920), Some(941)));
         // A viewport bigger than its own window is brought inside it.
         assert_eq!(fitted(serde_json::json!({"outer_width": 1280, "outer_height": 800, "inner_width": 1400, "inner_height": 713})),
                    (Some(1280), Some(800), Some(1280), Some(713)));
@@ -1023,11 +1059,30 @@ mod tests {
     }
 
     #[test]
+    fn fit_window_to_screen_enforces_dpr_safe_margin_for_816_and_759() {
+        for (avail_h, stale_oh, want_oh) in [
+            (816i64, 815i64, 812i64),
+            (816, 816, 812),
+            (759, 758, 755),
+            (759, 759, 755),
+        ] {
+            let mut c = cfg(serde_json::json!({
+                "screen": {"width": 1536, "height": 864, "avail_width": 1536, "avail_height": avail_h},
+                "window": {"outer_width": 1536, "outer_height": stale_oh, "inner_width": 1536, "inner_height": stale_oh - 87}
+            }));
+            assert!(fit_window_to_screen(&mut c), "avail_h={avail_h} stale_oh={stale_oh}");
+            assert_eq!(c["window"]["outer_height"].as_i64(), Some(want_oh));
+            assert_eq!(c["window"]["inner_height"].as_i64(), Some(want_oh - 87));
+            assert!(!fit_window_to_screen(&mut c), "idempotent after fit");
+        }
+    }
+
+    #[test]
     fn a_window_that_fits_a_phone_and_no_window_are_left_alone() {
         let screen = serde_json::json!({"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032});
         for win in [
             serde_json::json!({"outer_width": 1280, "outer_height": 800, "inner_width": 1280, "inner_height": 713}),
-            serde_json::json!({"outer_width": 1920, "outer_height": 1032, "inner_width": 1920, "inner_height": 945}),
+            serde_json::json!({"outer_width": 1920, "outer_height": 1030, "inner_width": 1920, "inner_height": 943}),
             serde_json::json!({"keep_focus": true}),
         ] {
             let mut c = cfg(serde_json::json!({"screen": screen, "window": win}));
@@ -1060,7 +1115,7 @@ mod tests {
         let back = load_raw(id).unwrap();
         assert_eq!(back.meta.rev, 4, "a correction is not an edit");
         assert_eq!(back.config["window"]["outer_width"], 1920);
-        assert_eq!(back.config["window"]["outer_height"], 1039);
+        assert_eq!(back.config["window"]["outer_height"], 1036);
         assert!(!fit_stored_window(id).unwrap(), "nothing left to fit");
     }
 
