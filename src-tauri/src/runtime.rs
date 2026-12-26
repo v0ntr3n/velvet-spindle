@@ -1786,51 +1786,109 @@ fn migration_signature(target: &str, m: &RemoteManifest) -> String {
     sig
 }
 
+/// Decide which engine descriptor and migration signature `ensure_profiles_migrated`
+/// should apply. Uses `remote` when it matches the installed engine (or when no engine
+/// is installed yet); falls back to the local/bundled engine version and any matching
+/// `local.applied_target` metadata when offline or when upstream `runtime.json` has
+/// moved ahead of the installed engine so local `MIGRATION_REV` fixes still execute.
+fn resolve_migration_target(
+    remote: &RemoteManifest,
+    local: &Manifest,
+    on_disk: bool,
+    installed_version: Option<&str>,
+    installed_build: Option<&str>,
+) -> (EngineTarget, String) {
+    let remote_matches_installed = match (&remote.chromium_version, on_disk, installed_version) {
+        (Some(rv), true, Some(iv)) => rv == iv,
+        (Some(_), _, _) => true,
+        (None, _, _) => false,
+    };
+
+    if remote_matches_installed {
+        let target = remote.chromium_version.clone().unwrap();
+        let sig = migration_signature(&target, remote);
+        let descriptor = EngineTarget {
+            chromium_version: target,
+            grease_brand: remote.grease_brand.clone(),
+            grease_version: remote.grease_version.clone(),
+            tls: remote.tls.clone(),
+            android_chromium_version: remote.android_chromium_version.clone(),
+            desktop_chromium_versions: remote.desktop_chromium_versions.clone(),
+        };
+        return (descriptor, sig);
+    }
+
+    let local_version = installed_version
+        .map(str::to_string)
+        .or_else(|| local.applied_target.as_ref().map(|t| t.chromium_version.clone()))
+        .or_else(|| local.applied_chromium_version.clone())
+        .unwrap_or_else(|| CHROMIUM_VERSION.to_string());
+    let same_prev = local
+        .applied_target
+        .as_ref()
+        .filter(|t| t.chromium_version == local_version);
+    let fallback = RemoteManifest {
+        archives: Default::default(),
+        chromium_version: Some(local_version.clone()),
+        grease_brand: same_prev.and_then(|t| t.grease_brand.clone()),
+        grease_version: same_prev.and_then(|t| t.grease_version.clone()),
+        tls: same_prev.and_then(|t| t.tls.clone()),
+        engine_build: installed_build.map(str::to_string),
+        min_launcher_version: None,
+        android_chromium_version: same_prev.and_then(|t| t.android_chromium_version.clone()),
+        desktop_chromium_versions: same_prev.and_then(|t| t.desktop_chromium_versions.clone()),
+    };
+    let sig = migration_signature(&local_version, &fallback);
+    let descriptor = EngineTarget {
+        chromium_version: local_version,
+        grease_brand: fallback.grease_brand,
+        grease_version: fallback.grease_version,
+        tls: fallback.tls,
+        android_chromium_version: fallback.android_chromium_version,
+        desktop_chromium_versions: fallback.desktop_chromium_versions,
+    };
+    (descriptor, sig)
+}
+
 /// Startup hook: migrate saved profiles + the fingerprint library (bundled +
-/// user-added) to the manifest's engine descriptor when not already done. One
+/// user-added) to the active engine descriptor when not already done. One
 /// GitHub-manifest GET (never S3). Guarded by `migration_signature`, so a change
 /// to any manifest field it covers, or to `MIGRATION_REV`, re-triggers migration
-/// even for users already on the current version. Also covers users whose
-/// engine auto-updated via the etag path without an explicit install.
+/// even for users already on the current version — including offline launches or
+/// when upstream `runtime.json` is ahead of the bundled/installed engine.
 pub async fn ensure_profiles_migrated() {
     let m = fetch_manifest().await;
-    let Some(target) = m.chromium_version.clone() else { return };
-    // TLS is part of the signature: without it a manifest that changes only
-    // the ClientHello shape would be a no-op for anyone already on this
-    // version, and their profiles would keep the previous release's JA4.
-    // engine_build is in the signature too: a release that keeps the Chromium
-    // version but changes what the engine does would otherwise migrate nobody.
-    let sig = migration_signature(&target, &m);
+    ensure_profiles_migrated_with(&m);
+}
+
+fn ensure_profiles_migrated_with(m: &RemoteManifest) {
     let mut local = load_manifest();
+    let on_disk = binary_path().is_ok_and(|p| p.exists());
+    let installed_ver = effective_installed_version(&local);
+    let installed_build = installed_engine_build(&local);
+    let (descriptor, sig) = resolve_migration_target(
+        m,
+        &local,
+        on_disk,
+        installed_ver.as_deref(),
+        installed_build.as_deref(),
+    );
     if local.applied_signature.as_deref() == Some(sig.as_str()) {
         return;
     }
-    // An engine still on another version (an update not in yet, or one that
-    // failed): its profiles keep its version; the install migrates after the swap.
-    let on_disk = binary_path().is_ok_and(|p| p.exists());
-    if on_disk && effective_installed_version(&local).is_some_and(|v| v != target) {
-        return;
-    }
     let n = migrate_all_to(
-        &target,
-        m.grease_brand.as_deref(),
-        m.grease_version.as_deref(),
-        m.tls.as_ref(),
-        m.android_chromium_version.as_deref(),
-        m.desktop_chromium_versions.as_ref(),
+        &descriptor.chromium_version,
+        descriptor.grease_brand.as_deref(),
+        descriptor.grease_version.as_deref(),
+        descriptor.tls.as_ref(),
+        descriptor.android_chromium_version.as_deref(),
+        descriptor.desktop_chromium_versions.as_ref(),
     );
     if n > 0 {
         eprintln!("[runtime] migrated {n} profile/fingerprint file(s) to {sig}");
     }
-    local.applied_target = Some(EngineTarget {
-        chromium_version: target.clone(),
-        grease_brand: m.grease_brand.clone(),
-        grease_version: m.grease_version.clone(),
-        tls: m.tls.clone(),
-        android_chromium_version: m.android_chromium_version.clone(),
-        desktop_chromium_versions: m.desktop_chromium_versions.clone(),
-    });
-    local.applied_chromium_version = Some(target);
+    local.applied_chromium_version = Some(descriptor.chromium_version.clone());
+    local.applied_target = Some(descriptor);
     local.applied_signature = Some(sig);
     let _ = save_manifest(&local);
 }
@@ -2083,6 +2141,8 @@ pub async fn runtime_install(window: Window, force: bool) -> Result<RuntimeStatu
     .map_err(|e| e.to_string())?;
 
     let _ = window.emit("runtime:done", ());
+    // Warm host GPU capabilities and shader caches for the newly installed/updated engine.
+    crate::gpu_caps::spawn_background_probe();
     runtime_status().await
 }
 
@@ -2646,6 +2706,94 @@ mod bundled_runtime_tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_and_upstream_manifest_skew_still_run_local_migration_rev() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("runtime-offline-migration").with_config();
+
+        // Plant an installed 159.0.8154.58 engine and a prior manifest at m10.
+        plant_engine(&runtime_dir().unwrap());
+        let prev_target = EngineTarget {
+            chromium_version: "159.0.8154.58".into(),
+            grease_brand: Some("Not/A)Brand".into()),
+            grease_version: Some("8".into()),
+            tls: None,
+            android_chromium_version: Some("159.0.8154.58".into()),
+            desktop_chromium_versions: None,
+        };
+        save_manifest(&Manifest {
+            installed_chromium_version: Some("159.0.8154.58".into()),
+            installed_engine_build: Some("1".into()),
+            applied_chromium_version: Some("159.0.8154.58".into()),
+            applied_signature: Some("159.0.8154.58|Not/A)Brand|8||1|m10|a159.0.8154.58".into()),
+            applied_target: Some(prev_target),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Plant a desktop Linux profile with stale webauthn.uvpa = true.
+        let prof_path = crate::store::profiles_dir().unwrap().join("linux-p.json");
+        let linux_profile = serde_json::json!({
+            "_meta": { "id": "linux-p" },
+            "name": "Linux",
+            "navigator": {
+                "platform": "Linux",
+                "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+            },
+            "client_hints": { "brand_version": "159", "brand_full_version": "159.0.8154.58" },
+            "webauthn": { "uvpa": true }
+        });
+        fs::write(&prof_path, serde_json::to_string_pretty(&linux_profile).unwrap()).unwrap();
+
+        // 1. Offline: empty RemoteManifest still triggers local MIGRATION_REV fixes.
+        ensure_profiles_migrated_with(&RemoteManifest::default());
+        let after_offline: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&prof_path).unwrap()).unwrap();
+        assert_eq!(after_offline["webauthn"]["uvpa"], false, "offline startup must run local MIGRATION_REV");
+        assert_eq!(after_offline["client_hints"]["brand_full_version"], "159.0.8154.58");
+        let saved_m = load_manifest();
+        assert!(saved_m
+            .applied_signature
+            .as_deref()
+            .is_some_and(|s| s.contains(&format!("|m{MIGRATION_REV}")) && s.starts_with("159.0.8154.58|Not/A)Brand|8|")));
+
+        // 2. Upstream manifest skew: upstream bumped to 160.0.9999.1 while local engine is 159.0.8154.58.
+        //    Reset applied_signature to m10 and webauthn.uvpa to true to prove skew still migrates
+        //    against 159.0.8154.58 WITHOUT bumping profiles to 160.0.9999.1.
+        let mut stale_prof = after_offline.clone();
+        stale_prof["webauthn"]["uvpa"] = serde_json::json!(true);
+        fs::write(&prof_path, serde_json::to_string_pretty(&stale_prof).unwrap()).unwrap();
+        let mut reset_m = load_manifest();
+        reset_m.applied_signature = Some("159.0.8154.58|Not/A)Brand|8||1|m10|a159.0.8154.58".into());
+        save_manifest(&reset_m).unwrap();
+
+        let skewed_remote = RemoteManifest {
+            chromium_version: Some("160.0.9999.1".into()),
+            grease_brand: Some("FutureBrand".into()),
+            grease_version: Some("99".into()),
+            engine_build: Some("2".into()),
+            ..Default::default()
+        };
+        ensure_profiles_migrated_with(&skewed_remote);
+        let after_skew: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&prof_path).unwrap()).unwrap();
+        assert_eq!(after_skew["webauthn"]["uvpa"], false, "upstream version skew must still run local MIGRATION_REV");
+        assert_eq!(
+            after_skew["client_hints"]["brand_full_version"], "159.0.8154.58",
+            "must NOT bump profile UA/client_hints ahead of the installed engine"
+        );
+        assert_eq!(
+            after_skew["navigator"]["user_agent"],
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+        );
+        let final_m = load_manifest();
+        assert_eq!(final_m.applied_chromium_version.as_deref(), Some("159.0.8154.58"));
+        assert_eq!(
+            final_m.applied_target.as_ref().and_then(|t| t.grease_brand.as_deref()),
+            Some("Not/A)Brand")
+        );
     }
 }
 

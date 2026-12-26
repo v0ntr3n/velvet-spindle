@@ -45,12 +45,22 @@ pub(crate) fn is_android_release(version: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn platform_of(payload: &Map<String, Value>) -> &str {
-    payload
+fn platform_of(payload: &Map<String, Value>) -> &'static str {
+    if crate::space::profile::claims_mobile(payload) {
+        return "Android";
+    }
+    let raw = payload
         .get("navigator")
         .and_then(|n| n.get("platform"))
         .and_then(|v| v.as_str())
-        .unwrap_or("")
+        .unwrap_or("");
+    match crate::space::templates::os_of(raw).as_str() {
+        "Windows" => "Windows",
+        "macOS" => "macOS",
+        "Linux" => "Linux",
+        "Android" => "Android",
+        _ => "",
+    }
 }
 
 /// The first macOS major the claimed Apple chip shipped with: M4 came with 15, M5 with 26.
@@ -249,16 +259,18 @@ fn settled_macos(version: &str, first_major: u32) -> String {
 
 /// A Windows or macOS platform_version Chrome could not report, replaced by the nearest one it
 /// can, in navigator and client_hints alike. On a Windows 10 host (`0 < build < 22000`), desktop
-/// Windows profiles claiming Windows 11 (major >= 13) are clamped to `"10.0.0"` and any
-/// `WINDOWS11_WEBGPU_FEATURES` are stripped. Deterministic, so it is safe on every start.
+/// Windows profiles claiming Windows 11 (major >= 13) are clamped to `"10.0.0"`. Any Windows
+/// profile claiming Windows 10 (on any host) loses `WINDOWS11_WEBGPU_FEATURES`. Deterministic,
+/// so it is safe on every start.
 pub(crate) fn settle_platform_version_for_host(
     payload: &mut Map<String, Value>,
     host_win_build: Option<u32>,
 ) -> bool {
     let current = current_version(payload);
-    let is_windows = platform_of(payload) == "Windows";
+    let os = platform_of(payload);
+    let is_windows = os == "Windows";
     let win10_host = is_windows_10_host_build(host_win_build);
-    let mut settled = match platform_of(payload) {
+    let mut settled = match os {
         "Windows" => settled_windows(&current).to_string(),
         "macOS" => settled_macos(&current, mac_first_major(payload)),
         _ => return false,
@@ -267,9 +279,7 @@ pub(crate) fn settle_platform_version_for_host(
         settled = "10.0.0".to_string();
     }
     let mut changed = write(payload, &settled);
-    if is_windows && win10_host {
-        changed |= drop_windows11_webgpu_features(payload);
-    }
+    changed |= drop_windows11_webgpu_features(payload);
     changed
 }
 
@@ -521,5 +531,63 @@ mod tests {
             }
             assert!(saw_win10 && saw_win11, "{host:?}: saw_win10={saw_win10} saw_win11={saw_win11}");
         }
+    }
+
+    #[test]
+    fn win10_profiles_lose_win11_webgpu_features_on_win11_and_non_windows_hosts() {
+        for host in [Some(22631), Some(26100), None] {
+            for from in ["10.0.0", "5.0.0", "12.0.0"] {
+                let mut p = with_features(from);
+                assert!(settle_platform_version_for_host(&mut p, host), "{host:?} {from}");
+                assert_eq!(pv(&p), ("10.0.0".into(), "10.0.0".into()), "{host:?} {from}");
+                assert_eq!(
+                    p["webgpu"]["features"],
+                    json!(["subgroups", "shader-f16"]),
+                    "{host:?} {from}"
+                );
+                assert!(!settle_platform_version_for_host(&mut p, host), "idempotent: {host:?} {from}");
+            }
+        }
+    }
+
+    #[test]
+    fn navigator_platform_js_aliases_are_normalized() {
+        // Win32 / Win64 aliases normalize to Windows across settle, randomize, and Win10 WebGPU stripping.
+        for alias in ["Win32", "Win64", "win32"] {
+            let mut ten = with_features_for_platform(alias, "10.0.0", "ANGLE (NVIDIA)");
+            assert!(claims_windows10(&ten), "{alias}");
+            assert!(settle_platform_version_for_host(&mut ten, Some(22631)), "{alias}");
+            assert_eq!(ten["webgpu"]["features"], json!(["subgroups", "shader-f16"]), "{alias}");
+
+            let mut clamped = with_features_for_platform(alias, "19.0.0", "ANGLE (NVIDIA)");
+            assert!(settle_platform_version_for_host(&mut clamped, Some(19045)), "{alias}");
+            assert_eq!(pv(&clamped), ("10.0.0".into(), "10.0.0".into()), "{alias}");
+            assert_eq!(clamped["webgpu"]["features"], json!(["subgroups", "shader-f16"]), "{alias}");
+
+            let mut rand_p = with_features_for_platform(alias, "19.0.0", "ANGLE (NVIDIA)");
+            randomize_platform_version_for_host(&mut rand_p, Some(19045));
+            assert_eq!(pv(&rand_p), ("10.0.0".into(), "10.0.0".into()), "{alias}");
+            assert_eq!(rand_p["webgpu"]["features"], json!(["subgroups", "shader-f16"]), "{alias}");
+        }
+
+        // MacIntel / Darwin aliases normalize to macOS.
+        for alias in ["MacIntel", "Darwin"] {
+            let mut mac = profile(alias, "14.7", "ANGLE (Apple, Apple M4 Pro)");
+            assert!(settle_platform_version_for_host(&mut mac, None), "{alias}");
+            assert_eq!(pv(&mac), ("15.8.2".into(), "15.8.2".into()), "{alias}");
+        }
+
+        // Linux x86_64 randomizes from Linux pool and is untouched by settle.
+        let mut lin = profile("Linux x86_64", "6.8.0", "Mesa Intel");
+        assert!(!settle_platform_version_for_host(&mut lin, Some(19045)));
+        randomize_platform_version_for_host(&mut lin, Some(19045));
+        assert!(LINUX_PLATFORM_VERSIONS.contains(&pv(&lin).1.as_str()));
+
+        // Android phone reporting "Linux armv8l" stays untouched.
+        let mut phone = profile("Linux armv8l", "16.0.0", "Adreno");
+        let before = phone.clone();
+        randomize_platform_version_for_host(&mut phone, Some(19045));
+        assert_eq!(phone, before);
+        assert!(!settle_platform_version_for_host(&mut phone, Some(19045)));
     }
 }

@@ -203,6 +203,22 @@ function Compat({ entry }: { entry: FingerprintEntry }) {
   const compat = useGpuCompat((s) => s.byId[entry.id]);
   // No verdict is not a clean one: say so rather than "can run it".
   if (!loaded || !compat) return <p className="m-0 text-secondary text-text-soft-400">{t("fingerprintPeek.notChecked")}</p>;
-  if (compat.compatible) return <p className="m-0 text-secondary text-success-text">{t("fingerprintPeek.compatible")}</p>;
+  if (compat.compatible) {
+    return (
+      <div className="flex flex-col gap-2">
+        <p className="m-0 text-secondary text-success-text">{t("fingerprintPeek.compatible")}</p>
+        {compat.vendor_mismatch && (
+          <div className="rounded-control bg-bg-weak-50 p-3 text-secondary">
+            <div className="mb-1 font-medium text-text-strong-950">
+              {t("incompatibleNotice.vendorMismatchTitle")}
+            </div>
+            <p className="m-0 text-text-sub-600">
+              {t("incompatibleNotice.vendorMismatchNote")}
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  }
   return <IncompatibleExplainer compat={compat} />;
 }

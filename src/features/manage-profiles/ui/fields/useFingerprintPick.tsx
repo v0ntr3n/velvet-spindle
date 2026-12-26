@@ -5,7 +5,7 @@ import { useDialogLife } from "../../../../shared/lib/useDialogLife";
 import { matchesOs, osIdFor } from "../../../../shared/constants";
 import { enrichPicksForPreset, pickedPlatformVersion, type ProfileForm } from "../../../../entities/profile";
 import type { FingerprintEntry } from "../../../../entities/fingerprint";
-import { useGpuCompat, verdictsLoaded } from "../../../../shared/model/gpuCompat";
+import { selectCompatTier, useGpuCompat, verdictsLoaded } from "../../../../shared/model/gpuCompat";
 import { IncompatibleWarningModal } from "../../../gpu-compat";
 
 export type FingerprintPick = {
@@ -118,8 +118,7 @@ export function useFingerprintPick(
       await checked();
       const verdicts = useGpuCompat.getState().byId;
       const sameOs = fingerprints.filter((g) => matchesOs(g.platform, os));
-      const fitting = sameOs.filter((g) => verdicts[g.id]?.compatible !== false);
-      const pool = fitting.length > 0 ? fitting : sameOs;
+      const pool = selectCompatTier(sameOs, verdicts);
       const pick = pool[Math.floor(Math.random() * pool.length)];
       if (pick) await setGpu(pick.id);
     })();
