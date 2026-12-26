@@ -423,9 +423,10 @@ struct NewFingerprintQuery {
 }
 
 /// Extract the safe, non-sensitive `_meta` fields from a fingerprint JSON map
-/// (`gpu_preset_id`, `screen_custom`, `android_media`, `real_gpu`) so API calls
-/// preserve template provenance and GPU/display preferences without accepting
-/// internal fields (`id`, `rev`, `lock`, `temporary`, etc.).
+/// (`gpu_preset_id`, `screen_custom`, `android_media`, `real_gpu`,
+/// `media_devices_custom`) so API calls preserve template provenance and
+/// GPU/display/media preferences without accepting internal fields (`id`,
+/// `rev`, `lock`, `temporary`, etc.).
 fn safe_meta_fields(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
     let mut out = serde_json::Map::new();
     let Some(meta) = cfg.get("_meta").and_then(Value::as_object) else {
@@ -439,7 +440,7 @@ fn safe_meta_fields(cfg: &serde_json::Map<String, Value>) -> serde_json::Map<Str
     {
         out.insert("gpu_preset_id".into(), json!(id));
     }
-    for flag in ["screen_custom", "android_media", "real_gpu"] {
+    for flag in ["screen_custom", "android_media", "real_gpu", "media_devices_custom"] {
         if meta.get(flag).and_then(Value::as_bool) == Some(true) {
             out.insert(flag.into(), json!(true));
         }
@@ -911,6 +912,9 @@ async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
             }
             if let Some(am) = meta.get("android_media").and_then(Value::as_bool) {
                 stored.meta.android_media = am;
+            }
+            if let Some(mdc) = meta.get("media_devices_custom").and_then(Value::as_bool) {
+                stored.meta.media_devices_custom = mdc;
             }
             if let Some(rg) = meta.get("real_gpu").and_then(Value::as_bool) {
                 fp_real_gpu = Some(rg);
@@ -3706,5 +3710,99 @@ mod tests {
                 "version": env!("CARGO_PKG_VERSION"),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn media_devices_custom_preserved_across_create_folder_and_patch() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-media-devices-custom").with_config();
+
+        // Direct safe_meta_fields check: keeps media_devices_custom: true and drops unsafe/false fields.
+        let sample = json!({
+            "_meta": {
+                "gpu_preset_id": "win-a",
+                "media_devices_custom": true,
+                "id": "smuggled",
+                "temporary": true
+            }
+        });
+        let extracted = safe_meta_fields(sample.as_object().unwrap());
+        assert_eq!(
+            Value::Object(extracted),
+            json!({ "gpu_preset_id": "win-a", "media_devices_custom": true })
+        );
+        let sample_false = json!({ "_meta": { "media_devices_custom": false } });
+        assert!(safe_meta_fields(sample_false.as_object().unwrap()).is_empty());
+
+        // POST /profiles preserves _meta.media_devices_custom = true.
+        let fp_custom = json!({
+            "_meta": { "media_devices_custom": true, "id": "ignored" },
+            "navigator": { "platform": "Win32" },
+            "media_devices": { "audio_inputs": 2, "audio_outputs": 1, "video_inputs": 1 }
+        });
+        let (status, _, created) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "CustomMedia", "fingerprint": fp_custom })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id1 = created["id"].as_str().unwrap();
+        let (_, _, stored1) = authed("GET", &format!("/profiles/{id1}"), None).await;
+        assert_eq!(stored1["_meta"]["media_devices_custom"], json!(true), "{stored1}");
+
+        // POST /folders/:folder/profiles preserves _meta.media_devices_custom = true.
+        let (status, _, created_folder) = authed(
+            "POST",
+            "/folders/Media/profiles",
+            Some(json!({ "name": "FolderMedia", "fingerprint": fp_custom })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created_folder}");
+        let id2 = created_folder["id"].as_str().unwrap();
+        let (_, _, stored2) = authed("GET", &format!("/profiles/{id2}"), None).await;
+        assert_eq!(stored2["_meta"]["folder"], json!("Media"), "{stored2}");
+        assert_eq!(stored2["_meta"]["media_devices_custom"], json!(true), "{stored2}");
+
+        // PATCH /profiles/:id toggles media_devices_custom false -> true -> false.
+        let (status, _, plain) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({ "name": "PlainMedia", "fingerprint": { "navigator": { "platform": "Win32" } } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plain}");
+        let id3 = plain["id"].as_str().unwrap();
+        let (_, _, before) = authed("GET", &format!("/profiles/{id3}"), None).await;
+        assert!(before["_meta"].get("media_devices_custom").is_none(), "{before}");
+
+        let (status, _, patched_on) = authed(
+            "PATCH",
+            &format!("/profiles/{id3}"),
+            Some(json!({
+                "fingerprint": {
+                    "_meta": { "media_devices_custom": true },
+                    "navigator": { "platform": "Win32" },
+                    "media_devices": { "audio_inputs": 3, "audio_outputs": 2, "video_inputs": 1 }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched_on}");
+        assert_eq!(patched_on["_meta"]["media_devices_custom"], json!(true), "{patched_on}");
+
+        let (status, _, patched_off) = authed(
+            "PATCH",
+            &format!("/profiles/{id3}"),
+            Some(json!({
+                "fingerprint": {
+                    "_meta": { "media_devices_custom": false },
+                    "navigator": { "platform": "Win32" }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched_off}");
+        assert!(patched_off["_meta"].get("media_devices_custom").is_none(), "{patched_off}");
     }
 }
