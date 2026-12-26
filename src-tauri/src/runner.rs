@@ -295,28 +295,33 @@ fn param_f64(params: &Value, name: &str, vars: &HashMap<String, String>) -> Opti
 
 /// Viewport centre of the element a selector matches.
 async fn center_of(profile: &str, selector: &str) -> Result<(f64, f64)> {
-    // Through the piercing resolver, so a selector recorded inside a shadow
-    // root still finds its element on replay.
-    let node = *cdp::query_piercing(profile, selector)
-        .await?
-        .first()
-        .ok_or_else(|| anyhow!("no element matches {selector}"))?;
+    // Scoped DOM session so nodeId remains valid through DOM.getBoxModel and
+    // DOM.disable runs immediately afterwards.
+    let sel = selector.to_string();
+    cdp::with_dom(profile, move |dom| async move {
+        let node = *dom
+            .query_piercing(&sel)
+            .await?
+            .first()
+            .ok_or_else(|| anyhow!("no element matches {sel}"))?;
 
-    let box_model = cdp::page_call(profile, "DOM.getBoxModel", json!({ "nodeId": node })).await?;
-    let quad = box_model
-        .get("model")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_array())
-        .ok_or_else(|| anyhow!("{selector} has no box"))?;
-    if quad.len() < 8 {
-        return Err(anyhow!("{selector} has no box"));
-    }
-    let n = |i: usize| quad[i].as_f64().unwrap_or(0.0);
-    // The content quad is four corners; the centre is the mean of the x's and
-    // the y's, which is right for a rotated element too.
-    let x = (n(0) + n(2) + n(4) + n(6)) / 4.0;
-    let y = (n(1) + n(3) + n(5) + n(7)) / 4.0;
-    Ok((x, y))
+        let box_model = dom.call("DOM.getBoxModel", json!({ "nodeId": node })).await?;
+        let quad = box_model
+            .get("model")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
+            .ok_or_else(|| anyhow!("{sel} has no box"))?;
+        if quad.len() < 8 {
+            return Err(anyhow!("{sel} has no box"));
+        }
+        let n = |i: usize| quad[i].as_f64().unwrap_or(0.0);
+        // The content quad is four corners; the centre is the mean of the x's and
+        // the y's, which is right for a rotated element too.
+        let x = (n(0) + n(2) + n(4) + n(6)) / 4.0;
+        let y = (n(1) + n(3) + n(5) + n(7)) / 4.0;
+        Ok((x, y))
+    })
+    .await
 }
 
 /// The visible page's size, from the browser. A finger's stroke is bounded by
@@ -649,9 +654,89 @@ fn bound_is_mobile(id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Makes a profile from a random fingerprint of the wanted platform, exactly
-/// the way the temporary-profile API does — same enrichment, same noise
-/// defaults — so a profile a project made is not a lesser one.
+/// Normalize a platform string or JS alias (`Win32`, `MacIntel`, `Linux x86_64`,
+/// `Linux armv8l`, `win`, `darwin`, `phone`, `mobile`, ...) to library OS vocabulary.
+fn normalize_platform(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let os = crate::space::templates::os_of(trimmed);
+    if !os.is_empty() {
+        return os;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "phone" | "mobile" => "Android".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// 4-tier host GPU compatibility selector (mirrors `api.rs::select_compat_tier`):
+/// - Tier 1: `compatible && !subgroup_mismatch && !vendor_mismatch`
+/// - Tier 2: `compatible && !subgroup_mismatch`
+/// - Tier 3: `compatible`
+/// - Tier 4: all candidates
+fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
+    let t1: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch)
+        .map(|(e, _)| e)
+        .collect();
+    if !t1.is_empty() {
+        return t1;
+    }
+    let t2: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch)
+        .map(|(e, _)| e)
+        .collect();
+    if !t2.is_empty() {
+        return t2;
+    }
+    let t3: Vec<&T> = items
+        .iter()
+        .filter(|(_, c)| c.compatible)
+        .map(|(e, _)| e)
+        .collect();
+    if !t3.is_empty() {
+        return t3;
+    }
+    items.iter().map(|(e, _)| e).collect()
+}
+
+/// Filter library entries for `platform` (defaulting to `host_os`), applying
+/// host-aware 4-tier GPU compatibility filtering when `host_caps` is present
+/// and the target platform matches `host_os`.
+fn filter_fingerprint_candidates<'a>(
+    all: &'a [crate::fingerprints::LibraryEntry],
+    platform: Option<&str>,
+    host_os: &str,
+    host_caps: Option<&crate::gpu_caps::HostGlCaps>,
+) -> Vec<&'a crate::fingerprints::LibraryEntry> {
+    let host_norm = normalize_platform(host_os);
+    let want = platform
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_platform)
+        .unwrap_or_else(|| host_norm.clone());
+    let matching: Vec<&crate::fingerprints::LibraryEntry> = all
+        .iter()
+        .filter(|e| normalize_platform(&e.platform).eq_ignore_ascii_case(&want))
+        .collect();
+    let pool: Vec<&crate::fingerprints::LibraryEntry> = if matching.is_empty() {
+        all.iter().collect()
+    } else {
+        matching
+    };
+    let Some(caps) = host_caps.filter(|_| want.eq_ignore_ascii_case(&host_norm)) else {
+        return pool;
+    };
+    let evaluated: Vec<(&crate::fingerprints::LibraryEntry, crate::gpu_caps::Compat)> = pool
+        .into_iter()
+        .map(|e| (e, crate::gpu_caps::compat(&e.payload, caps)))
+        .collect();
+    select_compat_tier(&evaluated).into_iter().copied().collect()
+}
+
+/// Makes a profile from a random fingerprint of the wanted platform, using
+/// host-aware GPU compatibility filtering and preserving `_meta.gpu_preset_id`.
 fn make_profile(
     name: &str,
     folder: &str,
@@ -663,26 +748,33 @@ fn make_profile(
     if all.is_empty() {
         return Err(anyhow!("the fingerprint library is empty"));
     }
-    let want = platform
-        .map(|p| p.trim().to_lowercase())
-        .unwrap_or_else(crate::host_platform);
-    let pool: Vec<_> = all
-        .iter()
-        .filter(|e| e.platform.eq_ignore_ascii_case(&want))
-        .cloned()
-        .collect();
-    let pool = if pool.is_empty() { all } else { pool };
+    let host_os = crate::host_platform();
+    let host_caps = crate::gpu_caps::cached_host_caps();
+    let pool = filter_fingerprint_candidates(&all, platform, &host_os, host_caps.as_ref());
     let idx = (uuid::Uuid::new_v4().as_bytes()[0] as usize) % pool.len();
     let fid = pool[idx].id.clone();
 
-    let mut cfg = crate::build_fingerprint_config(None, &fid).map_err(|e| anyhow!(e))?;
+    let win = crate::main_window();
+    let mut cfg = crate::build_fingerprint_config(win.as_ref(), &fid).map_err(|e| anyhow!(e))?;
+    let gpu_preset_id = cfg
+        .get("_meta")
+        .and_then(|m| m.get("gpu_preset_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fid.clone());
     cfg.remove("_meta");
     if !name.is_empty() {
         cfg.insert("name".into(), json!(name));
     }
     crate::ensure_default_noise(&mut cfg);
 
-    let mut meta = json!({ "id": "", "folder": folder, "temporary": temporary });
+    let mut meta = json!({
+        "id": "",
+        "folder": folder,
+        "temporary": temporary,
+        "gpu_preset_id": gpu_preset_id,
+    });
     if let Some(pstr) = inline_proxy {
         // Deliberately inline: a proxy a project generated belongs to that
         // profile, not to the operator's proxy library, which is theirs to
@@ -694,7 +786,8 @@ fn make_profile(
     cfg.insert("_meta".into(), meta);
 
     // A run writes only this machine's own profiles; in a team this is refused.
-    let pm = crate::save_profile_here(None, Value::Object(cfg), false).map_err(|e| anyhow!(e))?;
+    let pm = crate::save_profile_here(win.as_ref(), Value::Object(cfg), false)
+        .map_err(|e| anyhow!(e))?;
     Ok(pm.id)
 }
 
@@ -878,21 +971,26 @@ fn gather_text(node: &Value, out: &mut String) {
 
 /// The text under the first element a selector matches.
 async fn element_text(profile: &str, selector: &str) -> Result<String> {
-    let node = *cdp::query_piercing(profile, selector)
-        .await?
-        .first()
-        .ok_or_else(|| anyhow!("no element matches {selector}"))?;
-    let described = cdp::page_call(
-        profile,
-        "DOM.describeNode",
-        json!({ "nodeId": node, "depth": -1, "pierce": true }),
-    )
-    .await?;
-    let mut text = String::new();
-    if let Some(node) = described.get("node") {
-        gather_text(node, &mut text);
-    }
-    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    let sel = selector.to_string();
+    cdp::with_dom(profile, move |dom| async move {
+        let node = *dom
+            .query_piercing(&sel)
+            .await?
+            .first()
+            .ok_or_else(|| anyhow!("no element matches {sel}"))?;
+        let described = dom
+            .call(
+                "DOM.describeNode",
+                json!({ "nodeId": node, "depth": -1, "pierce": true }),
+            )
+            .await?;
+        let mut text = String::new();
+        if let Some(node) = described.get("node") {
+            gather_text(node, &mut text);
+        }
+        Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    })
+    .await
 }
 
 /// Where the page is now. Empty when the browser will not say.
@@ -910,11 +1008,70 @@ async fn current_url(profile: &str) -> String {
         .to_string()
 }
 
-/// Waits for a navigation to settle. Primarily the load event — but an instant
-/// synthetic response (a `fulfill` rule) can fire it before the watcher gets to
-/// poll, so also finish when document.readyState reaches "complete" at a URL
-/// that is no longer `before`. Returns on either, or when the window closes (a
-/// slow page still gets the whole timeout).
+struct TopFrameSnapshot {
+    loader_id: Option<String>,
+    url: String,
+    unreachable: bool,
+}
+
+async fn top_frame_snapshot(profile: &str) -> Option<TopFrameSnapshot> {
+    let tree = cdp::page_call(profile, "Page.getFrameTree", json!({})).await.ok()?;
+    let frame = tree.pointer("/frameTree/frame")?;
+    let loader_id = frame
+        .get("loaderId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let url = frame
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let unreachable = frame
+        .get("unreachableUrl")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    Some(TopFrameSnapshot { loader_id, url, unreachable })
+}
+
+/// Maps CDP `Page.*` event state plus `Page.getFrameTree` onto `document.readyState`
+/// vocabulary (`"loading"`, `"interactive"`, `"complete"`) with zero JS execution.
+fn derive_ready_state(
+    load: Option<&cdp::PageLoadState>,
+    frame: &TopFrameSnapshot,
+) -> &'static str {
+    if frame.unreachable {
+        return "complete";
+    }
+    if let Some(st) = load {
+        let same_loader = match (st.loader_id.as_deref(), frame.loader_id.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        if same_loader && st.load_fired && !st.loading {
+            return "complete";
+        }
+        if same_loader && st.loading {
+            return if st.dom_content_loaded { "interactive" } else { "loading" };
+        }
+        if same_loader && st.dom_content_loaded {
+            return "interactive";
+        }
+        // Attached to a tab that already finished loading before Page.enable ran.
+        if !st.saw_event && !frame.url.is_empty() && frame.loader_id.is_some() {
+            return "complete";
+        }
+        return "loading";
+    }
+    if !frame.url.is_empty() && frame.loader_id.is_some() {
+        "complete"
+    } else {
+        "loading"
+    }
+}
+
+/// Waits for a navigation to settle using only CDP `Page` domain events and
+/// `Page.getFrameTree` (zero `Runtime.evaluate`).
 async fn await_load(
     profile: &str,
     wait: Option<cdp::EventWait>,
@@ -935,7 +1092,7 @@ async fn await_load(
     match wait {
         Some(w) => {
             tokio::select! {
-                _ = w.until("Page.loadEventFired", timeout) => {}
+                _ = w.until_load(timeout) => {}
                 _ = poll => {}
                 _ = tokio::time::sleep(timeout) => {}
             }
@@ -946,41 +1103,88 @@ async fn await_load(
     }
 }
 
+/// Page load readiness without running `Runtime.evaluate`: combines tracked
+/// `Page.lifecycleEvent` / `Page.loadEventFired` / `Page.domContentEventFired`
+/// / `Page.frameStoppedLoading` state with `Page.getFrameTree`.
 async fn ready_state(profile: &str) -> Option<String> {
-    cdp::page_call(
-        profile,
-        "Runtime.evaluate",
-        json!({ "expression": "document.readyState", "returnByValue": true }),
-    )
-    .await
-    .ok()
-    .and_then(|v| {
-        v.get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(|s| s.as_str().map(str::to_string))
-    })
+    let frame = top_frame_snapshot(profile).await?;
+    let load = cdp::page_load_state(profile);
+    Some(derive_ready_state(load.as_ref(), &frame).to_string())
 }
+
+/// Quiet settle window when attaching to a tab that may have already finished
+/// loading before `Page.enable` subscribed to its events.
+#[cfg(not(test))]
+const PRE_ATTACH_QUIET: Duration = Duration::from_millis(350);
+#[cfg(test)]
+const PRE_ATTACH_QUIET: Duration = Duration::from_millis(20);
 
 /// Waits for a tab the run just moved to: loaded, and past the blank page a new tab starts on.
 /// A popup the page writes into itself stays blank, so blank and loaded for 3 s is settled too.
+/// Uses purely `Page.*` events and `Page.getFrameTree` (zero `Runtime.evaluate`).
 async fn settle_tab(profile: &str, timeout: Duration) {
+    let mut wait = cdp::watch(profile);
     let deadline = Instant::now() + timeout;
     let mut blank_since: Option<Instant> = None;
+    let mut quiet_since: Option<(Instant, Option<String>, String)> = None;
+
     while Instant::now() < deadline {
-        let ready = ready_state(profile).await.as_deref() == Some("complete");
-        let url = current_url(profile).await;
+        let load = cdp::page_load_state(profile);
+        let frame = top_frame_snapshot(profile).await;
+        let url = match frame.as_ref().map(|f| f.url.as_str()).filter(|u| !u.is_empty()) {
+            Some(u) => u.to_string(),
+            None => current_url(profile).await,
+        };
         let blank = url.is_empty() || url == "about:blank";
-        if ready && !blank {
-            return;
-        }
-        if ready {
-            if blank_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+        let state = frame
+            .as_ref()
+            .map(|f| derive_ready_state(load.as_ref(), f))
+            .unwrap_or("loading");
+        let observed_load = load.as_ref().is_some_and(|st| st.saw_event && st.load_fired && !st.loading);
+
+        if state == "complete" && !blank {
+            if observed_load || frame.as_ref().is_some_and(|f| f.unreachable) {
                 return;
             }
+            // No Page.* events arrived since attach: hold briefly so an in-flight
+            // stream can emit its load/lifecycle events before assuming pre-loaded.
+            let loader = frame.as_ref().and_then(|f| f.loader_id.clone());
+            match &quiet_since {
+                Some((since, prev_loader, prev_url))
+                    if *prev_loader == loader && *prev_url == url =>
+                {
+                    if since.elapsed() >= PRE_ATTACH_QUIET {
+                        return;
+                    }
+                }
+                _ => {
+                    quiet_since = Some((Instant::now(), loader, url));
+                }
+            }
         } else {
-            blank_since = None;
+            quiet_since = None;
+            if state == "complete" && blank {
+                if blank_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(3) {
+                    return;
+                }
+            } else {
+                blank_since = None;
+            }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let step = left.min(Duration::from_millis(150));
+        match wait.as_mut() {
+            Some(w) => {
+                let _ = w.next_page_event(step).await;
+            }
+            None => {
+                tokio::time::sleep(step).await;
+            }
+        }
     }
 }
 
@@ -2550,17 +2754,22 @@ async fn run_block(
             let name = expand(param(p, "name").context("no attribute")?, vars);
             let into = check_var_name(param(p, "into").context("no name to save into")?)?;
             center_waiting(profile, &sel, wait_for(p, vars)).await?;
-            let node = *cdp::query_piercing(profile, &sel)
-                .await?
-                .first()
-                .ok_or_else(|| anyhow!("no element matches {sel}"))?;
-            let got = cdp::page_call(profile, "DOM.getAttributes", json!({ "nodeId": node })).await?;
+            let sel_dom = sel.clone();
+            let flat: Vec<String> = cdp::with_dom(profile, move |dom| async move {
+                let node = *dom
+                    .query_piercing(&sel_dom)
+                    .await?
+                    .first()
+                    .ok_or_else(|| anyhow!("no element matches {sel_dom}"))?;
+                let got = dom.call("DOM.getAttributes", json!({ "nodeId": node })).await?;
+                Ok(got
+                    .get("attributes")
+                    .and_then(|a| a.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default())
+            })
+            .await?;
             // Attributes arrive as one flat list: name, value, name, value.
-            let flat: Vec<String> = got
-                .get("attributes")
-                .and_then(|a| a.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-                .unwrap_or_default();
             let value = flat
                 .chunks(2)
                 .find(|c| c.first().map(|n| n.eq_ignore_ascii_case(&name)).unwrap_or(false))
@@ -2601,25 +2810,7 @@ async fn run_block(
             // Same wait as a click: the text is usually the thing that arrives
             // last.
             center_waiting(profile, &sel, wait_for(p, vars)).await?;
-            let node = *cdp::query_piercing(profile, &sel)
-                .await?
-                .first()
-                .ok_or_else(|| anyhow!("no element matches {sel}"))?;
-            // The whole subtree, shadow roots included. The old version took
-            // the first direct text child and nothing else, so <div>Hello
-            // <b>World</b></div> came back as "Hello" and <div><span>Hello
-            // </span></div> came back empty.
-            let described = cdp::page_call(
-                profile,
-                "DOM.describeNode",
-                json!({ "nodeId": node, "depth": -1, "pierce": true }),
-            )
-            .await?;
-            let mut text = String::new();
-            if let Some(node) = described.get("node") {
-                gather_text(node, &mut text);
-            }
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = element_text(profile, &sel).await?;
             // Required, not optional: without a name the step reads the page
             // and throws the answer away, which looks exactly like a step that
             // did not run.
@@ -3927,5 +4118,285 @@ mod tests {
         assert_eq!(outcome(&s), "stopped");
         s.workers.push(WorkerState { status: "failed".into(), ..s.workers[0].clone() });
         assert_eq!(outcome(&s), "failed");
+    }
+
+    fn mock_library_entry(id: &str, platform: &str, payload: Value) -> crate::fingerprints::LibraryEntry {
+        crate::fingerprints::LibraryEntry {
+            id: id.into(),
+            label: id.into(),
+            platform: platform.into(),
+            chrome: "159".into(),
+            gpu: String::new(),
+            tag_color: String::new(),
+            builtin: false,
+            payload,
+        }
+    }
+
+    #[test]
+    fn normalize_platform_handles_os_aliases() {
+        assert_eq!(normalize_platform("Win32"), "Windows");
+        assert_eq!(normalize_platform("win"), "Windows");
+        assert_eq!(normalize_platform("Windows"), "Windows");
+        assert_eq!(normalize_platform("MacIntel"), "macOS");
+        assert_eq!(normalize_platform("darwin"), "macOS");
+        assert_eq!(normalize_platform("osx"), "macOS");
+        assert_eq!(normalize_platform("Linux x86_64"), "Linux");
+        assert_eq!(normalize_platform("Linux armv8l"), "Android");
+        assert_eq!(normalize_platform("android"), "Android");
+        assert_eq!(normalize_platform("phone"), "Android");
+        assert_eq!(normalize_platform("mobile"), "Android");
+    }
+
+    #[test]
+    fn filter_fingerprint_candidates_applies_four_tier_host_gpu_compat() {
+        let amd_host = crate::gpu_caps::HostGlCaps {
+            renderer: "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11, D3D11)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["shader-f16".into(), "subgroups".into()]),
+            webgpu_vendor: Some("amd".into()),
+            webgpu_architecture: Some("gcn-5".into()),
+            webgpu_subgroup_min_size: Some(64),
+            webgpu_subgroup_max_size: Some(64),
+            webgpu_compute_subgroup_size: Some(64),
+            engine_version: "159.0.8154.58".into(),
+        };
+
+        let tier1_amd = mock_library_entry(
+            "win-amd",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, RX 590)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "amd", "features": ["shader-f16", "subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+            }),
+        );
+        let tier2_cross_vendor = mock_library_entry(
+            "win-intel-ok",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (Intel)", "renderer": "ANGLE (Intel, Iris)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "intel", "features": ["shader-f16"], "subgroupMinSize": 0, "subgroupMaxSize": 0 }
+            }),
+        );
+        let incompat_nv = mock_library_entry(
+            "win-nv-wave32",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (NVIDIA)", "renderer": "ANGLE (NVIDIA, RTX)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "nvidia", "features": ["shader-f16", "subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+            }),
+        );
+        let mac_entry = mock_library_entry(
+            "mac-m2",
+            "macOS",
+            json!({
+                "webgl": { "vendor": "Google Inc. (Apple)", "renderer": "ANGLE (Apple, M2)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "apple", "features": ["shader-f16", "subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+            }),
+        );
+
+        // Tier 1: prefers same-vendor + compatible + matching subgroup on host OS (via Win32 alias too).
+        let all = vec![tier1_amd.clone(), tier2_cross_vendor.clone(), incompat_nv.clone(), mac_entry.clone()];
+        let picked = filter_fingerprint_candidates(&all, Some("Win32"), "Windows", Some(&amd_host));
+        assert_eq!(picked.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["win-amd"]);
+
+        // Tier 2: without same-vendor match, prefers compatible cross-vendor over subgroup-mismatch.
+        let no_t1 = vec![tier2_cross_vendor.clone(), incompat_nv.clone()];
+        let picked2 = filter_fingerprint_candidates(&no_t1, Some("Windows"), "Windows", Some(&amd_host));
+        assert_eq!(picked2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["win-intel-ok"]);
+
+        // Tier 4 fallback: when none are compatible, returns all platform entries rather than empty.
+        let only_bad = vec![incompat_nv.clone()];
+        let picked4 = filter_fingerprint_candidates(&only_bad, Some("Windows"), "Windows", Some(&amd_host));
+        assert_eq!(picked4.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["win-nv-wave32"]);
+
+        // Cross-OS request (MacIntel on Windows host) does not apply Windows host_caps.
+        let picked_mac = filter_fingerprint_candidates(&all, Some("MacIntel"), "Windows", Some(&amd_host));
+        assert_eq!(picked_mac.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["mac-m2"]);
+    }
+
+    #[test]
+    fn make_profile_preserves_gpu_preset_id_and_respects_platform_alias() {
+        let _root = crate::store::test_root("runner-make-profile");
+        let tpl = json!({
+            "name": "Win AMD Template",
+            "navigator": {
+                "platform": "Win32",
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
+                "hardware_concurrency": 8,
+                "device_memory": 8
+            },
+            "client_hints": {
+                "platform": "Windows",
+                "platform_version": "10.0.0",
+                "mobile": false
+            },
+            "screen": {
+                "width": 1920,
+                "height": 1080,
+                "avail_width": 1920,
+                "avail_height": 1040,
+                "device_pixel_ratio": 1.0
+            },
+            "webgl": {
+                "vendor": "Google Inc. (AMD)",
+                "renderer": "ANGLE (AMD, Radeon RX 590)",
+                "extensions": ["EXT_float_blend"],
+                "extensions_v2": ["EXT_float_blend"]
+            }
+        });
+        let imported = crate::fingerprints::import(&tpl.to_string(), Some("runner-win-amd".into()))
+            .expect("import test template");
+        let pid = make_profile("Runner Test", "Auto", Some("Win32"), None, true)
+            .expect("make_profile succeeds");
+        let stored = crate::space::profile::load_raw(&pid).expect("profile readable");
+        assert_eq!(
+            stored.meta.gpu_preset_id.as_deref(),
+            Some(imported.id.as_str()),
+            "_meta.gpu_preset_id must be preserved by make_profile"
+        );
+        assert!(stored.meta.temporary);
+        assert_eq!(stored.meta.folder, "Auto");
+    }
+
+    #[test]
+    fn derive_ready_state_uses_page_events_and_frame_tree_without_runtime_evaluate() {
+        let blank = TopFrameSnapshot {
+            loader_id: Some("L0".into()),
+            url: "about:blank".into(),
+            unreachable: false,
+        };
+        let committed = TopFrameSnapshot {
+            loader_id: Some("L1".into()),
+            url: "https://example.com/".into(),
+            unreachable: false,
+        };
+        let mut st = cdp::PageLoadState::default();
+        // Before any Page.* events arrive on a committed non-blank frame -> complete (pre-loaded before attach).
+        assert_eq!(derive_ready_state(Some(&st), &committed), "complete");
+
+        // Navigation started -> loading.
+        st.apply_event(
+            "Page.frameNavigated",
+            &json!({ "frame": { "id": "F1", "loaderId": "L1", "url": "https://example.com/" } }),
+        );
+        assert_eq!(derive_ready_state(Some(&st), &committed), "loading");
+
+        // DOMContentLoaded -> interactive.
+        st.apply_event("Page.domContentEventFired", &json!({ "timestamp": 1.0 }));
+        assert_eq!(derive_ready_state(Some(&st), &committed), "interactive");
+
+        // Load event -> complete.
+        st.apply_event("Page.loadEventFired", &json!({ "timestamp": 2.0 }));
+        assert_eq!(derive_ready_state(Some(&st), &committed), "complete");
+
+        // Mismatched newer loaderId in Page.getFrameTree -> loading until its load fires.
+        let newer = TopFrameSnapshot {
+            loader_id: Some("L2".into()),
+            url: "https://example.com/next".into(),
+            unreachable: false,
+        };
+        assert_eq!(derive_ready_state(Some(&st), &newer), "loading");
+
+        // Unreachable error page -> complete.
+        let err_frame = TopFrameSnapshot {
+            loader_id: Some("L3".into()),
+            url: "chrome-error://chromewebdata/".into(),
+            unreachable: true,
+        };
+        assert_eq!(derive_ready_state(Some(&st), &err_frame), "complete");
+        assert_eq!(derive_ready_state(None, &blank), "complete");
+    }
+
+    #[tokio::test]
+    async fn ready_state_await_load_and_settle_tab_never_call_runtime_evaluate() {
+        let pid = format!("runner-cdp-load-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid, |method, _| match method {
+            "Page.getFrameTree" => Ok(json!({
+                "frameTree": {
+                    "frame": { "id": "F1", "loaderId": "L1", "url": "https://example.com/app" }
+                }
+            })),
+            "Page.getNavigationHistory" => Ok(json!({
+                "currentIndex": 0,
+                "entries": [{ "id": 1, "url": "https://example.com/app" }]
+            })),
+            other => Err(format!("unexpected method: {other}")),
+        });
+
+        cdp::tests::push_mock_page_event(
+            &pid,
+            "Page.frameNavigated",
+            json!({ "frame": { "id": "F1", "loaderId": "L1", "url": "https://example.com/app" } }),
+        );
+        assert_eq!(ready_state(&pid).await.as_deref(), Some("loading"));
+
+        cdp::tests::push_mock_page_event(&pid, "Page.domContentEventFired", json!({ "timestamp": 1.0 }));
+        assert_eq!(ready_state(&pid).await.as_deref(), Some("interactive"));
+
+        let wait = cdp::watch(&pid);
+        let pid_bg = pid.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cdp::tests::push_mock_page_event(
+                &pid_bg,
+                "Page.lifecycleEvent",
+                json!({ "frameId": "F1", "loaderId": "L1", "name": "load" }),
+            );
+        });
+        await_load(&pid, wait, "about:blank", Duration::from_secs(2)).await;
+        assert_eq!(ready_state(&pid).await.as_deref(), Some("complete"));
+
+        settle_tab(&pid, Duration::from_secs(2)).await;
+        cdp::tests::remove_mock_session(&pid);
+
+        let sent = calls.lock().unwrap().clone();
+        assert!(
+            !sent.iter().any(|m| m == "Runtime.evaluate"),
+            "runner must NEVER call Runtime.evaluate during load/settle: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|m| m == "Page.getFrameTree"),
+            "expected Page.getFrameTree calls: {sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn center_of_and_element_text_scope_dom_enable_and_disable() {
+        let pid = format!("runner-cdp-dom-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid, |method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelectorAll" => Ok(json!({ "nodeIds": [7] })),
+            "DOM.getBoxModel" => Ok(json!({
+                "model": { "content": [10.0, 20.0, 30.0, 20.0, 30.0, 40.0, 10.0, 40.0] }
+            })),
+            "DOM.describeNode" => Ok(json!({
+                "node": {
+                    "nodeName": "DIV",
+                    "children": [{ "nodeType": 3, "nodeValue": "Hello World" }]
+                }
+            })),
+            other => Err(format!("unexpected method: {other}")),
+        });
+
+        let (x, y) = center_of(&pid, "#btn").await.expect("center_of succeeds");
+        assert_eq!((x, y), (20.0, 30.0));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["DOM.enable", "DOM.getDocument", "DOM.querySelectorAll", "DOM.getBoxModel", "DOM.disable"]
+        );
+
+        calls.lock().unwrap().clear();
+        let txt = element_text(&pid, "#btn").await.expect("element_text succeeds");
+        assert_eq!(txt, "Hello World");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["DOM.enable", "DOM.getDocument", "DOM.querySelectorAll", "DOM.describeNode", "DOM.disable"]
+        );
+
+        cdp::tests::remove_mock_session(&pid);
     }
 }
