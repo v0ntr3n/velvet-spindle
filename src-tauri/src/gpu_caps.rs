@@ -118,6 +118,13 @@ pub struct Compat {
     /// `!vendor_mismatch` (Tier 1) before falling back to cross-vendor templates.
     #[serde(default)]
     pub vendor_mismatch: bool,
+    /// True when the template is compatible with no subgroup mismatch AND either
+    /// matches the host's non-empty `webgpu_architecture` (ASCII case-insensitive)
+    /// or claims a fixed subgroup size matching the host's observed/fixed subgroup
+    /// size (`tpl_min == tpl_max == host_sg`). Host-aware template selection
+    /// prefers Tier 0 (`arch_exact`) before wider same-vendor range matches.
+    #[serde(default)]
+    pub arch_exact: bool,
     /// The profile's own GPU string, so the UI can say "this is a Mali profile
     /// on an Apple GPU" without a second lookup.
     pub profile_renderer: String,
@@ -1038,13 +1045,14 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
     let tpl_claims_subgroups = payload["webgpu"]["features"]
         .as_array()
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("subgroups")));
-    let host_has_positive_subgroup = host_subgroup_size(caps).is_some()
+    let host_sg = host_subgroup_size(caps);
+    let host_has_positive_subgroup = host_sg.is_some()
         || caps.webgpu_subgroup_min_size.is_some_and(|s| s > 0)
         || caps.webgpu_subgroup_max_size.is_some_and(|s| s > 0);
     let subgroup_mismatch = if tpl_zero_subgroup {
         host_has_positive_subgroup || tpl_claims_subgroups
     } else {
-        match (host_subgroup_size(caps), raw_min, raw_max) {
+        match (host_sg, raw_min, raw_max) {
             (Some(host_sg), Some(tpl_min), Some(tpl_max)) if tpl_min > 0 && tpl_max >= tpl_min => {
                 host_sg < tpl_min || host_sg > tpl_max
             }
@@ -1069,18 +1077,38 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
         (Some(h), Some(t)) => h != t,
         _ => false,
     };
+    let compatible = missing_webgl1.is_empty()
+        && missing_webgl2.is_empty()
+        && missing_webgpu.is_empty()
+        && !software_host
+        && !subgroup_mismatch;
+    let host_arch = caps
+        .webgpu_architecture
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tpl_arch = payload["webgpu"]["architecture"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let arch_matches = matches!(
+        (host_arch, tpl_arch),
+        (Some(h), Some(t)) if h.eq_ignore_ascii_case(t)
+    );
+    let subgroup_exact = matches!(
+        (host_sg, raw_min, raw_max),
+        (Some(sg), Some(mn), Some(mx)) if mn > 0 && mn == mx && mn == sg
+    );
+    let arch_exact = compatible && !subgroup_mismatch && (arch_matches || subgroup_exact);
     Compat {
-        compatible: missing_webgl1.is_empty()
-            && missing_webgl2.is_empty()
-            && missing_webgpu.is_empty()
-            && !software_host
-            && !subgroup_mismatch,
+        compatible,
         missing_webgl1,
         missing_webgl2,
         missing_webgpu,
         software_host,
         subgroup_mismatch,
         vendor_mismatch,
+        arch_exact,
         profile_renderer,
     }
 }
@@ -1489,6 +1517,7 @@ mod tests {
         assert!(!qc.compatible);
         assert!(qc.subgroup_mismatch);
         assert!(qc.vendor_mismatch);
+        assert!(!qc.arch_exact);
 
         // AMD GCN-5 (64..=64) -> exact match.
         let amd_gcn = json!({
@@ -1507,9 +1536,9 @@ mod tests {
             }
         });
         let gc = compat(&amd_gcn, &amd_host);
-        assert!(gc.compatible && !gc.subgroup_mismatch && !gc.vendor_mismatch);
+        assert!(gc.compatible && !gc.subgroup_mismatch && !gc.vendor_mismatch && gc.arch_exact);
 
-        // AMD RDNA-3 (32..=64) covers 64 -> compatible & same vendor.
+        // AMD RDNA-3 (32..=64) covers 64 -> compatible & same vendor, but not arch_exact.
         let amd_rdna = json!({
             "webgl": {
                 "vendor": "Google Inc. (AMD)",
@@ -1526,7 +1555,7 @@ mod tests {
             }
         });
         let rc = compat(&amd_rdna, &amd_host);
-        assert!(rc.compatible && !rc.subgroup_mismatch && !rc.vendor_mismatch);
+        assert!(rc.compatible && !rc.subgroup_mismatch && !rc.vendor_mismatch && !rc.arch_exact);
 
         // Fallback when compute subgroup probe didn't run but adapter min==max==64.
         let mut fallback_host = amd_host.clone();
@@ -1666,6 +1695,74 @@ mod tests {
         .unwrap();
         assert!(!legacy_compat.subgroup_mismatch);
         assert!(!legacy_compat.vendor_mismatch);
+        assert!(!legacy_compat.arch_exact);
+    }
+
+    #[test]
+    fn arch_exact_matches_architecture_or_fixed_subgroup_only_when_compatible() {
+        let amd_host = HostGlCaps {
+            renderer: "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["shader-f16".into(), "subgroups".into()]),
+            webgpu_vendor: Some("amd".into()),
+            webgpu_architecture: Some("gcn-5".into()),
+            webgpu_subgroup_min_size: Some(64),
+            webgpu_subgroup_max_size: Some(64),
+            webgpu_compute_subgroup_size: Some(64),
+            engine_version: "159.0.8154.58".into(),
+        };
+
+        // Case-insensitive architecture match sets arch_exact even when template advertises a range.
+        let same_arch_range = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "GCN-5", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+        });
+        assert!(compat(&same_arch_range, &amd_host).arch_exact);
+
+        // Exact fixed subgroup (64..=64) matching host_sg sets arch_exact even when architecture differs/omitted.
+        let fixed_sg_only = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "gcn-4", "features": ["subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+        });
+        assert!(compat(&fixed_sg_only, &amd_host).arch_exact);
+
+        // Different architecture + range (rdna-3 32..=64) is compatible but NOT arch_exact.
+        let rdna_range = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "rdna-3", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+        });
+        let r = compat(&rdna_range, &amd_host);
+        assert!(r.compatible && !r.subgroup_mismatch && !r.vendor_mismatch && !r.arch_exact);
+
+        // Matching architecture with missing WebGPU feature (compatible = false) must NOT be arch_exact.
+        let missing_feat = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["timestamp-query"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+        });
+        let mf = compat(&missing_feat, &amd_host);
+        assert!(!mf.compatible && !mf.arch_exact);
+
+        // Matching architecture with subgroup mismatch must NOT be arch_exact.
+        let bad_sg = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+        });
+        let bs = compat(&bad_sg, &amd_host);
+        assert!(!bs.compatible && bs.subgroup_mismatch && !bs.arch_exact);
+
+        // Empty/blank architectures on both host and template do not count as a match.
+        let mut blank_host = amd_host;
+        blank_host.webgpu_architecture = Some("   ".into());
+        blank_host.webgpu_compute_subgroup_size = None;
+        blank_host.webgpu_subgroup_min_size = Some(32);
+        blank_host.webgpu_subgroup_max_size = Some(64);
+        let blank_tpl = json!({
+            "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+            "webgpu": { "vendor": "amd", "architecture": "", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
+        });
+        assert!(!compat(&blank_tpl, &blank_host).arch_exact);
     }
 
     use std::sync::atomic::AtomicUsize;

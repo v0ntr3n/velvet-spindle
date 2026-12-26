@@ -668,41 +668,18 @@ fn normalize_platform(raw: &str) -> String {
     }
 }
 
-/// 4-tier host GPU compatibility selector (mirrors `api.rs::select_compat_tier`):
+/// 5-tier host GPU compatibility selector (delegates to `api::select_compat_tier`):
+/// - Tier 0: `compatible && !subgroup_mismatch && !vendor_mismatch && arch_exact`
 /// - Tier 1: `compatible && !subgroup_mismatch && !vendor_mismatch`
 /// - Tier 2: `compatible && !subgroup_mismatch`
 /// - Tier 3: `compatible`
 /// - Tier 4: all candidates
 fn select_compat_tier<'a, T>(items: &'a [(T, crate::gpu_caps::Compat)]) -> Vec<&'a T> {
-    let t1: Vec<&T> = items
-        .iter()
-        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch && !c.vendor_mismatch)
-        .map(|(e, _)| e)
-        .collect();
-    if !t1.is_empty() {
-        return t1;
-    }
-    let t2: Vec<&T> = items
-        .iter()
-        .filter(|(_, c)| c.compatible && !c.subgroup_mismatch)
-        .map(|(e, _)| e)
-        .collect();
-    if !t2.is_empty() {
-        return t2;
-    }
-    let t3: Vec<&T> = items
-        .iter()
-        .filter(|(_, c)| c.compatible)
-        .map(|(e, _)| e)
-        .collect();
-    if !t3.is_empty() {
-        return t3;
-    }
-    items.iter().map(|(e, _)| e).collect()
+    crate::api::select_compat_tier(items)
 }
 
 /// Filter library entries for `platform` (defaulting to `host_os`), applying
-/// host-aware 4-tier GPU compatibility filtering when `host_caps` is present
+/// host-aware 5-tier GPU compatibility filtering when `host_caps` is present
 /// and the target platform matches `host_os`.
 fn filter_fingerprint_candidates<'a>(
     all: &'a [crate::fingerprints::LibraryEntry],
@@ -4167,12 +4144,20 @@ mod tests {
             engine_version: "159.0.8154.58".into(),
         };
 
-        let tier1_amd = mock_library_entry(
-            "win-amd",
+        let tier0_amd_gcn = mock_library_entry(
+            "win-amd-gcn5",
             "Windows",
             json!({
                 "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, RX 590)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
-                "webgpu": { "vendor": "amd", "features": ["shader-f16", "subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+                "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["shader-f16", "subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+            }),
+        );
+        let tier1_amd_rdna = mock_library_entry(
+            "win-amd-rdna3",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, RX 7800 XT)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "amd", "architecture": "rdna-3", "features": ["shader-f16", "subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
             }),
         );
         let tier2_cross_vendor = mock_library_entry(
@@ -4200,10 +4185,21 @@ mod tests {
             }),
         );
 
-        // Tier 1: prefers same-vendor + compatible + matching subgroup on host OS (via Win32 alias too).
-        let all = vec![tier1_amd.clone(), tier2_cross_vendor.clone(), incompat_nv.clone(), mac_entry.clone()];
-        let picked = filter_fingerprint_candidates(&all, Some("Win32"), "Windows", Some(&amd_host));
-        assert_eq!(picked.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["win-amd"]);
+        // Tier 0: on AMD GCN-5 64..64 host, prefers gcn-5 64..64 over rdna-3 32..64 (via Win32 alias too).
+        let all = vec![
+            tier0_amd_gcn.clone(),
+            tier1_amd_rdna.clone(),
+            tier2_cross_vendor.clone(),
+            incompat_nv.clone(),
+            mac_entry.clone(),
+        ];
+        let picked0 = filter_fingerprint_candidates(&all, Some("Win32"), "Windows", Some(&amd_host));
+        assert_eq!(picked0.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["win-amd-gcn5"]);
+
+        // Tier 1: without an arch_exact match, falls back to same-vendor covering range over cross-vendor.
+        let no_t0 = vec![tier1_amd_rdna.clone(), tier2_cross_vendor.clone(), incompat_nv.clone()];
+        let picked1 = filter_fingerprint_candidates(&no_t0, Some("Windows"), "Windows", Some(&amd_host));
+        assert_eq!(picked1.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["win-amd-rdna3"]);
 
         // Tier 2: without same-vendor match, prefers compatible cross-vendor over subgroup-mismatch.
         let no_t1 = vec![tier2_cross_vendor.clone(), incompat_nv.clone()];

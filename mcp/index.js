@@ -8,8 +8,8 @@
 //      (a stealth-patched Playwright) so the automation stays undetected.
 //
 // Config via env:
-//   SHARDX_API    base URL of the launcher API  (default http://127.0.0.1:40325)
-//   SHARDX_TOKEN  Bearer token from Settings → Automation API  (required)
+//   SHARDX_API    base URL of the launcher API  (default http://127.0.0.1:40325; enable in Settings → API & MCP)
+//   SHARDX_TOKEN  Bearer token from Settings → API & MCP  (required)
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -228,7 +228,7 @@ server.tool(
     } catch (e) {
       return text({
         ok: false, api: API,
-        reason: "nothing answered — is the launcher running, and is SHARDX_API right?",
+        reason: "nothing answered — is the launcher running with the local API enabled in Settings → API & MCP, and is SHARDX_API right?",
         detail: String(e && e.message ? e.message : e),
       });
     }

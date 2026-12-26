@@ -108,7 +108,7 @@ fn default_minimize_to_tray() -> bool {
 }
 
 fn default_api_enabled() -> bool {
-    true
+    false
 }
 
 fn default_api_port() -> u16 {
@@ -285,4 +285,30 @@ pub fn save(s: &Settings) -> Result<()> {
         *g = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_defaults_have_api_disabled_and_port_40325() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("settings-defaults").with_config();
+        let s = load().expect("load defaults on missing file");
+        assert!(!s.api_enabled, "local API must be opt-in (off by default)");
+        assert_eq!(s.api_port, 40325);
+    }
+
+    #[test]
+    fn serde_defaults_keep_api_opt_in_and_respect_explicit_opt_in() {
+        let missing: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!missing.api_enabled);
+        assert_eq!(missing.api_port, 40325);
+
+        let enabled: Settings =
+            serde_json::from_str(r#"{"api_enabled":true,"api_port":41234}"#).unwrap();
+        assert!(enabled.api_enabled);
+        assert_eq!(enabled.api_port, 41234);
+    }
 }
