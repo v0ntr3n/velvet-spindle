@@ -282,28 +282,52 @@ export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
     const l = (v as Record<string, unknown>)["lang"];
     return typeof l === "string" ? l : "";
   };
+  const isLocal = (v: unknown): boolean | null => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const ls = (v as Record<string, unknown>)["local_service"];
+    return typeof ls === "boolean" ? ls : null;
+  };
+  const findMatch = (filter: (v: unknown) => boolean): number => {
+    let idx = voices!.findIndex((v) => filter(v) && normBcp47(voiceLang(v)) === targetNorm);
+    if (idx >= 0) return idx;
+    idx = voices!.findIndex((v) => filter(v) && primaryLanguage(voiceLang(v)) === targetPrimary);
+    if (idx >= 0) return idx;
+    idx = voices!.findIndex((v) => filter(v) && normBcp47(voiceLang(v)) === "en-us");
+    if (idx >= 0) return idx;
+    return voices!.findIndex((v) => filter(v) && primaryLanguage(voiceLang(v)) === "en");
+  };
 
-  let targetIdx = voices.findIndex((v) => normBcp47(voiceLang(v)) === targetNorm);
-  if (targetIdx < 0) {
-    targetIdx = voices.findIndex((v) => primaryLanguage(voiceLang(v)) === targetPrimary);
-  }
-  if (targetIdx < 0) {
-    targetIdx = voices.findIndex((v) => normBcp47(voiceLang(v)) === "en-us");
-  }
-  if (targetIdx < 0) {
-    targetIdx = voices.findIndex((v) => primaryLanguage(voiceLang(v)) === "en");
-  }
+  const targetIdx = findMatch(() => true);
   if (targetIdx < 0) return populated;
 
-  const alreadyAligned = targetIdx === 0
-    && Boolean((voices[0] as Record<string, unknown> | undefined)?.["is_default"] === true)
+  let changed = populated;
+  const defaultsOk = Boolean((voices[0] as Record<string, unknown> | undefined)?.["is_default"] === true)
     && voices.slice(1).every((v) => (v as Record<string, unknown> | undefined)?.["is_default"] !== true);
-  if (alreadyAligned) return populated;
 
   if (targetIdx !== 0) {
     const [picked] = voices.splice(targetIdx, 1);
     voices.unshift(picked);
+    changed = true;
   }
+
+  // On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
+  // voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
+  // Promote the locale-matching remote voice to the first `local_service: false` slot so
+  // `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
+  if (isLocal(voices[0]) === true) {
+    const firstRemoteIdx = voices.findIndex((v) => isLocal(v) === false);
+    if (firstRemoteIdx > 0) {
+      const remoteMatchIdx = findMatch((v) => isLocal(v) === false);
+      if (remoteMatchIdx > firstRemoteIdx) {
+        const [pickedRemote] = voices.splice(remoteMatchIdx, 1);
+        voices.splice(firstRemoteIdx, 0, pickedRemote);
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed && defaultsOk) return false;
+
   for (let i = 0; i < voices.length; i++) {
     const item = voices[i];
     if (item && typeof item === "object" && !Array.isArray(item)) {

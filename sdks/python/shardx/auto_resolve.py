@@ -530,28 +530,56 @@ def align_speech_default_voice(cfg: dict) -> bool:
         val = v.get("lang")
         return val if isinstance(val, str) else ""
 
-    target_idx = next((i for i, v in enumerate(voices) if _norm_bcp47(voice_lang(v)) == target_norm), None)
-    if target_idx is None:
-        target_idx = next((i for i, v in enumerate(voices) if _primary_language(voice_lang(v)) == target_primary), None)
-    if target_idx is None:
-        target_idx = next((i for i, v in enumerate(voices) if _norm_bcp47(voice_lang(v)) == "en-us"), None)
-    if target_idx is None:
-        target_idx = next((i for i, v in enumerate(voices) if _primary_language(voice_lang(v)) == "en"), None)
+    def is_local(v: object) -> Optional[bool]:
+        if not isinstance(v, dict):
+            return None
+        val = v.get("local_service")
+        return val if isinstance(val, bool) else None
+
+    def find_match(pred) -> Optional[int]:
+        idx = next((i for i, v in enumerate(voices) if pred(v) and _norm_bcp47(voice_lang(v)) == target_norm), None)
+        if idx is not None:
+            return idx
+        idx = next((i for i, v in enumerate(voices) if pred(v) and _primary_language(voice_lang(v)) == target_primary), None)
+        if idx is not None:
+            return idx
+        idx = next((i for i, v in enumerate(voices) if pred(v) and _norm_bcp47(voice_lang(v)) == "en-us"), None)
+        if idx is not None:
+            return idx
+        return next((i for i, v in enumerate(voices) if pred(v) and _primary_language(voice_lang(v)) == "en"), None)
+
+    target_idx = find_match(lambda _v: True)
     if target_idx is None:
         return populated
 
-    already_aligned = (
-        target_idx == 0
-        and isinstance(voices[0], dict)
+    changed = populated
+    defaults_ok = (
+        isinstance(voices[0], dict)
         and voices[0].get("is_default") is True
         and all(not (isinstance(v, dict) and v.get("is_default") is True) for v in voices[1:])
     )
-    if already_aligned:
-        return populated
 
     if target_idx != 0:
         picked = voices.pop(target_idx)
         voices.insert(0, picked)
+        changed = True
+
+    # On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
+    # voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
+    # Promote the locale-matching remote voice to the first `local_service: false` slot so
+    # `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
+    if is_local(voices[0]) is True:
+        first_remote_idx = next((i for i, v in enumerate(voices) if is_local(v) is False), None)
+        if first_remote_idx is not None and first_remote_idx > 0:
+            remote_match_idx = find_match(lambda v: is_local(v) is False)
+            if remote_match_idx is not None and remote_match_idx > first_remote_idx:
+                picked_remote = voices.pop(remote_match_idx)
+                voices.insert(first_remote_idx, picked_remote)
+                changed = True
+
+    if not changed and defaults_ok:
+        return False
+
     for i, v in enumerate(voices):
         if isinstance(v, dict):
             v["is_default"] = (i == 0)

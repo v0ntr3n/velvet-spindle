@@ -433,3 +433,48 @@ fn engine_config_sanitizes_without_mutating_source() {
     assert_eq!(src["webgpu"]["subgroupMinSize"], 0);
     assert_eq!(src["connection"]["save_data"], json!(false));
 }
+
+#[test]
+fn macos_remote_voice_block_promotion_and_idempotency() {
+    // macOS-style list: Samantha [en-US] already at index 0 (local_service: true),
+    // but Google Deutsch [de-DE] sits first in the local_service: false remote block (#81).
+    let mut mac_en = json!({
+        "navigator": { "platform": "macOS", "language": "en-US" },
+        "speech": {
+            "voices": [
+                { "name": "Samantha", "lang": "en-US", "local_service": true, "is_default": true },
+                { "name": "Anna", "lang": "de-DE", "local_service": true, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false }
+            ]
+        }
+    });
+    assert!(align_speech_default_voice(&mut mac_en));
+    let voices = mac_en["speech"]["voices"].as_array().unwrap();
+    assert_eq!(voices[0]["name"], "Samantha");
+    assert_eq!(voices[0]["is_default"], true);
+    assert_eq!(voices[2]["name"], "Google US English");
+    assert_eq!(voices[2]["local_service"], false);
+    assert_eq!(voices[2]["is_default"], false);
+    assert!(voices[1..].iter().all(|v| v["is_default"] == false));
+    assert!(!align_speech_default_voice(&mut mac_en), "idempotent");
+
+    // Unmatched remote locale (vi-VN) promotes en-US fallback to first remote slot.
+    let mut mac_vi = json!({
+        "navigator": { "platform": "macOS", "language": "vi-VN" },
+        "speech": {
+            "voices": [
+                { "name": "Linh", "lang": "vi-VN", "local_service": true, "is_default": true },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false }
+            ]
+        }
+    });
+    assert!(align_speech_default_voice(&mut mac_vi));
+    assert_eq!(mac_vi["speech"]["voices"][0]["name"], "Linh");
+    assert_eq!(mac_vi["speech"]["voices"][0]["is_default"], true);
+    assert_eq!(mac_vi["speech"]["voices"][1]["name"], "Google US English");
+    assert_eq!(mac_vi["speech"]["voices"][1]["is_default"], false);
+    assert!(!align_speech_default_voice(&mut mac_vi), "idempotent");
+}

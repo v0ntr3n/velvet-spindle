@@ -427,6 +427,49 @@ class SanitizeFingerprintTest(unittest.TestCase):
         self.assertEqual(src["webgpu"]["subgroupMinSize"], 0)
         self.assertIs(src["connection"]["save_data"], False)
 
+    def test_macos_remote_voice_block_promotion_and_idempotency(self):
+        # macOS-style list: Samantha [en-US] already at index 0 (local_service: True),
+        # but Google Deutsch [de-DE] sits first in the local_service: False remote block (#81).
+        mac_en = {
+            "navigator": {"platform": "macOS", "language": "en-US"},
+            "speech": {
+                "voices": [
+                    {"name": "Samantha", "lang": "en-US", "local_service": True, "is_default": True},
+                    {"name": "Anna", "lang": "de-DE", "local_service": True, "is_default": False},
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": False},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                    {"name": "Google français", "lang": "fr-FR", "local_service": False, "is_default": False},
+                ],
+            },
+        }
+        self.assertTrue(auto_resolve.align_speech_default_voice(mac_en))
+        voices = mac_en["speech"]["voices"]
+        self.assertEqual(voices[0]["name"], "Samantha")
+        self.assertIs(voices[0]["is_default"], True)
+        self.assertEqual(voices[2]["name"], "Google US English")
+        self.assertIs(voices[2]["local_service"], False)
+        self.assertIs(voices[2]["is_default"], False)
+        self.assertTrue(all(v["is_default"] is False for v in voices[1:]))
+        self.assertFalse(auto_resolve.align_speech_default_voice(mac_en))
+
+        # Unmatched remote locale (vi-VN) promotes en-US fallback to first remote slot.
+        mac_vi = {
+            "navigator": {"platform": "macOS", "language": "vi-VN"},
+            "speech": {
+                "voices": [
+                    {"name": "Linh", "lang": "vi-VN", "local_service": True, "is_default": True},
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": False},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                ],
+            },
+        }
+        self.assertTrue(auto_resolve.align_speech_default_voice(mac_vi))
+        self.assertEqual(mac_vi["speech"]["voices"][0]["name"], "Linh")
+        self.assertIs(mac_vi["speech"]["voices"][0]["is_default"], True)
+        self.assertEqual(mac_vi["speech"]["voices"][1]["name"], "Google US English")
+        self.assertIs(mac_vi["speech"]["voices"][1]["is_default"], False)
+        self.assertFalse(auto_resolve.align_speech_default_voice(mac_vi))
+
 
 if __name__ == "__main__":
     unittest.main()
