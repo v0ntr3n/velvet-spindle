@@ -140,12 +140,34 @@ jobs:
           rm -rf "$STAGE_DIR" "$DL_DIR" "$FULL_ROOT"
           mkdir -p "$STAGE_DIR" "$DL_DIR" "$FULL_DIR/runtime"
 
-          # 1. Download ShardX browser engine + fingerprint library for this OS.
-          echo "Downloading ${ENGINE_ZIP} and ShardX-Fingerprints.zip..."
+          # 1. Download ShardX browser engine for this OS and build (or fall back to R2 for) the fingerprint library.
+          echo "Downloading ${ENGINE_ZIP}..."
           curl -fsSL --retry 3 --retry-delay 5 -D "$DL_DIR/engine.hdr" \
             -o "$DL_DIR/$ENGINE_ZIP" "${PUB_BASE}/${ENGINE_ZIP}"
-          curl -fsSL --retry 3 --retry-delay 5 -D "$DL_DIR/fp.hdr" \
-            -o "$DL_DIR/ShardX-Fingerprints.zip" "${PUB_BASE}/ShardX-Fingerprints.zip"
+
+          FP_ZIP="$DL_DIR/ShardX-Fingerprints.zip"
+          FP_ZIP_NODE="$FP_ZIP"
+          if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+            FP_ZIP_NODE=$(cygpath -w "$FP_ZIP")
+          fi
+
+          if [ -d "fingerprints" ]; then
+            FP_SOURCE="repo"
+            echo "Validating repo fingerprints/ and building ShardX-Fingerprints.zip..."
+            node scripts/validate-fingerprints.mjs
+            node scripts/build-fingerprints.mjs --out "$FP_ZIP_NODE"
+          else
+            FP_SOURCE="r2"
+            echo "fingerprints/ directory absent — falling back to upstream ${PUB_BASE}/ShardX-Fingerprints.zip..."
+            curl -fsSL --retry 3 --retry-delay 5 -D "$DL_DIR/fp.hdr" \
+              -o "$FP_ZIP" "${PUB_BASE}/ShardX-Fingerprints.zip"
+          fi
+
+          if [ ! -s "$FP_ZIP" ]; then
+            echo "Expected non-empty fingerprint archive at $FP_ZIP" >&2
+            exit 1
+          fi
+
           curl -fsSL --retry 2 --max-time 10 \
             -o "$DL_DIR/remote-runtime.json" "${MANIFEST_URL}" || cp runtime.json "$DL_DIR/remote-runtime.json"
 
@@ -154,7 +176,7 @@ jobs:
             SEVENZ=$(command -v 7z || echo "/c/Program Files/7-Zip/7z.exe")
             RT_WIN=$(cygpath -w "$FULL_DIR/runtime")
             "$SEVENZ" x -y "-o${RT_WIN}" "$(cygpath -w "$DL_DIR/$ENGINE_ZIP")" > /dev/null
-            "$SEVENZ" x -y "-o${RT_WIN}" "$(cygpath -w "$DL_DIR/ShardX-Fingerprints.zip")" > /dev/null
+            "$SEVENZ" x -y "-o${RT_WIN}" "$(cygpath -w "$FP_ZIP")" > /dev/null
           else
             safe_unzip() {
               local rc=0
@@ -165,7 +187,7 @@ jobs:
               fi
             }
             safe_unzip "$DL_DIR/$ENGINE_ZIP" "$FULL_DIR/runtime"
-            safe_unzip "$DL_DIR/ShardX-Fingerprints.zip" "$FULL_DIR/runtime"
+            safe_unzip "$FP_ZIP" "$FULL_DIR/runtime"
           fi
 
           if [ ! -f "$FULL_DIR/runtime/$ENGINE_BIN" ]; then
@@ -177,17 +199,47 @@ jobs:
             chmod +x "$FULL_DIR/runtime/$ENGINE_BIN"
           fi
 
+          FP_COUNT=0
+          if [ -d "$FULL_DIR/runtime/shardx-fingerprints" ]; then
+            FP_COUNT=$(find "$FULL_DIR/runtime/shardx-fingerprints" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')
+          fi
+          if [ "$FP_COUNT" -eq 0 ]; then
+            echo "Expected extracted fingerprint templates in $FULL_DIR/runtime/shardx-fingerprints/" >&2
+            find "$FULL_DIR/runtime" -maxdepth 2 >&2
+            exit 1
+          fi
+          echo "Extracted ${FP_COUNT} fingerprint templates (source: ${FP_SOURCE})"
+
           # 3. Write pre-populated runtime/manifest.json so first boot skips re-downloading.
-          MANIFEST_OUT="$FULL_DIR/runtime/manifest.json" \
-          REMOTE_MANIFEST="$DL_DIR/remote-runtime.json" \
-          ENGINE_HDR="$DL_DIR/engine.hdr" \
-          FP_HDR="$DL_DIR/fp.hdr" \
+          MANIFEST_OUT_NODE="$FULL_DIR/runtime/manifest.json"
+          REMOTE_MANIFEST_NODE="$DL_DIR/remote-runtime.json"
+          ENGINE_HDR_NODE="$DL_DIR/engine.hdr"
+          FP_HDR_NODE="$DL_DIR/fp.hdr"
+          if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+            MANIFEST_OUT_NODE=$(cygpath -w "$MANIFEST_OUT_NODE")
+            REMOTE_MANIFEST_NODE=$(cygpath -w "$REMOTE_MANIFEST_NODE")
+            ENGINE_HDR_NODE=$(cygpath -w "$ENGINE_HDR_NODE")
+            FP_HDR_NODE=$(cygpath -w "$FP_HDR_NODE")
+          fi
+
+          MANIFEST_OUT="$MANIFEST_OUT_NODE" \
+          REMOTE_MANIFEST="$REMOTE_MANIFEST_NODE" \
+          ENGINE_HDR="$ENGINE_HDR_NODE" \
+          FP_HDR="$FP_HDR_NODE" \
+          FP_ZIP="$FP_ZIP_NODE" \
+          FP_SOURCE="$FP_SOURCE" \
           node - <<'JS'
-          const fs = require('fs');
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
           function readEtag(hdrPath) {
+            if (!hdrPath || !fs.existsSync(hdrPath)) return null;
             const raw = fs.readFileSync(hdrPath, 'utf8');
             const matches = [...raw.matchAll(/^etag:\s*"?([^"\r\n]+)"?/gim)];
             return matches.length ? matches[matches.length - 1][1].trim() : null;
+          }
+          function sha256File(filePath) {
+            if (!filePath || !fs.existsSync(filePath)) return null;
+            return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
           }
           let rt = {};
           try { rt = JSON.parse(fs.readFileSync(process.env.REMOTE_MANIFEST, 'utf8')); } catch {}
@@ -195,10 +247,14 @@ jobs:
           try { localRt = JSON.parse(fs.readFileSync('runtime.json', 'utf8')); } catch {}
           const archives = Object.assign({}, localRt.archives || {}, rt.archives || {});
           const engineKey = process.env.ENGINE_ZIP;
+          const fpSha256 = sha256File(process.env.FP_ZIP);
+          const fingerprintsEtag = process.env.FP_SOURCE === 'repo'
+            ? fpSha256
+            : (readEtag(process.env.FP_HDR) || archives['ShardX-Fingerprints.zip'] || fpSha256);
           const manifest = {
             browser_etag: readEtag(process.env.ENGINE_HDR) || archives[engineKey] || null,
             widevine_etag: null,
-            fingerprints_etag: readEtag(process.env.FP_HDR) || archives['ShardX-Fingerprints.zip'] || null,
+            fingerprints_etag: fingerprintsEtag,
             installed_chromium_version: rt.chromium_version || localRt.chromium_version || null,
             installed_engine_build: rt.engine_build || localRt.engine_build || null,
           };
@@ -253,6 +309,8 @@ jobs:
             find "$REL/bundle/deb" -type f -name '*.deb' -exec cp -v {} "$STAGE_DIR/" \;
             tar -czf "$STAGE_DIR/shardbrowser-launcher-${LABEL}.tar.gz" -C "$REL" "$PKG"
             tar -czf "$STAGE_DIR/shardx-node-sdk.tar.gz" -C sdks/node dist package.json package-lock.json
+            # Stage platform-independent ShardX-Fingerprints.zip once (Linux leg) to avoid download-artifact merge collisions.
+            cp -v "$FP_ZIP" "$STAGE_DIR/ShardX-Fingerprints.zip"
 
             cp -v "$BIN" "$FULL_DIR/$PKG"
             chmod +x "$FULL_DIR/$PKG"
@@ -291,10 +349,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for archive in ShardX-Windows.zip ShardX-Mac-arm64.zip ShardX-Linux.zip ShardX-Fingerprints.zip; do
+          for archive in ShardX-Windows.zip ShardX-Mac-arm64.zip ShardX-Linux.zip; do
             echo "Fetching ${archive}..."
             curl -fsSL --retry 3 --retry-delay 5 -o "dist/${archive}" "${PUB_BASE}/${archive}"
           done
+          if [ ! -s "dist/ShardX-Fingerprints.zip" ]; then
+            if [ -d "fingerprints" ]; then
+              echo "Expected rebuilt ShardX-Fingerprints.zip staged from build job" >&2
+              exit 1
+            fi
+            echo "Fetching fallback ShardX-Fingerprints.zip from R2..."
+            curl -fsSL --retry 3 --retry-delay 5 -o "dist/ShardX-Fingerprints.zip" "${PUB_BASE}/ShardX-Fingerprints.zip"
+          fi
+          unzip -tqq "dist/ShardX-Fingerprints.zip"
+          echo "Verified dist/ShardX-Fingerprints.zip ($(du -h dist/ShardX-Fingerprints.zip | cut -f1))"
 
       - name: Normalize filenames and compute SHA256SUMS
         shell: bash
@@ -317,10 +385,17 @@ jobs:
           VER=$(jq -r '.version' src-tauri/tauri.conf.json)
           CR_VER=$(jq -r '.chromium_version' runtime.json)
           SHA_SHORT="${GITHUB_SHA:0:7}"
+          FP_COUNT=220
+          if [ -d "fingerprints" ]; then
+            FOUND_FPS=$(find fingerprints -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')
+            if [ "$FOUND_FPS" -gt 0 ]; then
+              FP_COUNT="$FOUND_FPS"
+            fi
+          fi
           cat > release-notes.md <<EOF
           Automated unsigned multi-platform CI build from \`main\` (\`${SHA_SHORT}\`) — Launcher **v${VER}** + **ShardX Chromium ${CR_VER}**.
 
-          ### Option 1 — All-in-One Ready-to-Run Bundles (Launcher + Browser Engine + 220 Fingerprints)
+          ### Option 1 — All-in-One Ready-to-Run Bundles (Launcher + Browser Engine + ${FP_COUNT} Verified Fingerprints)
           Extract and launch immediately — auto-detects the bundled \`runtime/\` folder and seeds fingerprints locally with **zero first-launch download**:
           * **Windows x64**: \`ShardBrowser-Full-win-x64.zip\` → unzip and run \`ShardBrowser-Launcher.exe\` *(SmartScreen: More info → Run anyway)*
           * **macOS Apple Silicon (arm64)**: \`ShardBrowser-Full-mac-arm64.tar.gz\` → extract, clear unsigned quarantine with \`xattr -cr "ShardBrowser Launcher.app" runtime\`, then open \`ShardBrowser Launcher.app\`
