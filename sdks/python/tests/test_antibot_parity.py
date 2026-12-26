@@ -44,7 +44,7 @@ def _load(name):
 
 for _m in (
     "host", "languages", "proxy_tls", "engine_caps", "proxy", "geo",
-    "auto_resolve", "randomize", "runtime", "profile", "screen", "widevine",
+    "auto_resolve", "randomize", "runtime", "profile", "sanitize", "screen", "widevine",
     "motion", "stealth_cdp", "browser",
 ):
     _load(_m)
@@ -97,15 +97,15 @@ class AntiBotParityTest(unittest.TestCase):
         self.assertEqual(cfg["window"], {
             "keep_focus": True,
             "outer_width": 1920,
-            "outer_height": 1079,
+            "outer_height": 1078,
             "inner_width": 1920,
-            "inner_height": 992,
+            "inner_height": 991,
         })
         self.assertFalse(screen_mod.fill_window_from_screen(cfg))
-        self.assertEqual(screen_mod.real_screen_window_size(cfg), (1920, 1079))
+        self.assertEqual(screen_mod.real_screen_window_size(cfg), (1920, 1078))
         self.assertEqual(
             screen_mod.real_screen_window_size({"screen": {"width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1040}}),
-            (1920, 1039),
+            (1920, 1038),
         )
         self.assertTrue(screen_mod.apply_screen_strategy_with_host(copy.deepcopy(cfg), "use_host", (1920, 1080), 1.0))
         self.assertFalse(screen_mod.apply_screen_strategy_with_host(copy.deepcopy(cfg), "use_host", None, None))

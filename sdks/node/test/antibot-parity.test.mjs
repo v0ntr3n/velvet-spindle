@@ -57,15 +57,15 @@ test("fillWindowFromScreen derives fitted landscape window and realScreenWindowS
   assert.deepEqual(cfg.window, {
     keep_focus: true,
     outer_width: 1920,
-    outer_height: 1079,
+    outer_height: 1078,
     inner_width: 1920,
-    inner_height: 992,
+    inner_height: 991,
   });
   assert.equal(fillWindowFromScreen(cfg), false, "already populated window stays");
-  assert.deepEqual(realScreenWindowSize(cfg), [1920, 1079]);
+  assert.deepEqual(realScreenWindowSize(cfg), [1920, 1078]);
 
   // Fallback to screen when window is absent.
-  assert.deepEqual(realScreenWindowSize({ screen: { width: 1920, height: 1080, avail_width: 1920, avail_height: 1040 } }), [1920, 1039]);
+  assert.deepEqual(realScreenWindowSize({ screen: { width: 1920, height: 1080, avail_width: 1920, avail_height: 1040 } }), [1920, 1038]);
 
   // applyScreenStrategyWithHost reports whether a real host screen was applied.
   assert.equal(applyScreenStrategyWithHost(structuredClone(cfg), "use_host", [1920, 1080], 1), true);

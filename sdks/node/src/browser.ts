@@ -27,6 +27,7 @@ import { checksProxyRoots } from "./engineCaps.js";
 import { parseProxy, probeProxy, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach, type ParsedProxy } from "./proxy.js";
 import { settlePlatformVersion } from "./randomize.js";
 import { defaultLauncherConfigDir, waitProfileReleased, type Runtime } from "./runtime.js";
+import { sanitizeFingerprintConfig } from "./sanitize.js";
 import { applyScreenStrategy, defaultScreenModeFor, realScreenWindowSize, type ScreenStrategy } from "./screen.js";
 import { ensureWidevine, harvestWidevine, installWidevine, seedWidevineFromLauncher } from "./widevine.js";
 
@@ -103,15 +104,17 @@ function applyNoiseSeeds(config: Record<string, unknown>, id: string): void {
 
 /**
  * The profile config as the engine reads it, mirroring `engine_config()` in
- * `src-tauri/src/launch.rs`: strips `_meta`, and strips `ui_language` unless
- * explicitly `"profile"`. Returns a shallow copy without mutating `config`.
+ * `src-tauri/src/launch.rs`: strips `_meta`, strips `ui_language` unless
+ * explicitly `"profile"`, and runs `sanitizeFingerprintConfig()`. Returns a
+ * deep clone without mutating `config`.
  */
 export function engineConfig(config: Record<string, unknown>): Record<string, unknown> {
-  const raw: Record<string, unknown> = { ...config };
+  const raw = JSON.parse(JSON.stringify(config)) as Record<string, unknown>;
   delete raw["_meta"];
   if (raw["ui_language"] !== "profile") {
     delete raw["ui_language"];
   }
+  sanitizeFingerprintConfig(raw);
   return raw;
 }
 
@@ -500,6 +503,7 @@ export class Browser {
     if (useRealGpu) applyRealGpu(profile.config);
     alignSpeechDefaultVoice(profile.config);
     applyNoiseSeeds(profile.config, profile.id);
+    sanitizeFingerprintConfig(profile.config);
     const fpFile = join(udd, "fingerprint.json");
     writeFileSync(fpFile, JSON.stringify(engineConfig(profile.config)));
 

@@ -10,6 +10,7 @@ import { geoCheckVia, type GeoInfo } from "./geo.js";
 import { acceptLanguageHeader, chromeLanguages } from "./languages.js";
 import { configClaimsMobile } from "./profile.js";
 import type { ParsedProxy } from "./proxy.js";
+import { normalizePlatform } from "./randomize.js";
 
 
 /** ISO-3166 alpha-2 → the language a Chrome there shows.  Ported 1:1 from
@@ -143,76 +144,100 @@ function hostLocale(): string {
 }
 
 function normBcp47(tag: string): string {
-  return tag.trim().replace(/_/g, "-").toLowerCase();
+  const base = tag.trim().split("#", 1)[0].replace(/[_-]+$/, "");
+  const normalized = base.replace(/_/g, "-").toLowerCase();
+  const parts = normalized.split("-").filter(Boolean);
+  if (parts.length === 0) return "";
+  const first = parts[0] === "iw" ? "he" : parts[0] === "in" ? "id" : parts[0] === "tl" ? "fil" : parts[0];
+  return parts.length === 1 ? first : `${first}-${parts.slice(1).join("-")}`;
 }
 
 function primaryLanguage(tag: string): string {
   return normBcp47(tag).split("-")[0] ?? "";
 }
 
-const ANDROID_VOICE_DISPLAY: Readonly<Record<string, string>> = {
-  "en-us": "English United States",
-  "en-gb": "English United Kingdom",
-  "en-au": "English Australia",
-  "en-ca": "English Canada",
-  "en-in": "English India",
-  "de-de": "German Germany",
-  "de-at": "German Austria",
-  "de-ch": "German Switzerland",
-  "fr-fr": "French France",
-  "fr-ca": "French Canada",
-  "es-es": "Spanish Spain",
-  "es-419": "Spanish United States",
-  "it-it": "Italian Italy",
-  "nl-nl": "Dutch Netherlands",
-  "pl-pl": "Polish Poland",
-  "pt-br": "Portuguese Brazil",
-  "pt-pt": "Portuguese Portugal",
-  "ru-ru": "Russian Russia",
-  "uk-ua": "Ukrainian Ukraine",
-  "tr-tr": "Turkish Turkey",
-  "vi-vn": "Vietnamese Vietnam",
-  "th-th": "Thai Thailand",
-  "id-id": "Indonesian Indonesia",
-  "ms-my": "Malay Malaysia",
-  "fil-ph": "Filipino Philippines",
-  "ja-jp": "Japanese Japan",
-  "ko-kr": "Korean South Korea",
-  "zh-cn": "Chinese China",
-  "zh-tw": "Chinese Taiwan",
-  "zh-hk": "Chinese Hong Kong",
-  "ar": "Arabic",
-  "hi-in": "Hindi India",
-  "sv-se": "Swedish Sweden",
-  "nb-no": "Norwegian Norway",
-  "da-dk": "Danish Denmark",
-  "fi-fi": "Finnish Finland",
-  "cs-cz": "Czech Czechia",
-  "ro-ro": "Romanian Romania",
-  "hu-hu": "Hungarian Hungary",
-  "el-gr": "Greek Greece",
-  "he-il": "Hebrew Israel",
-};
-
-const ANDROID_SECONDARY_VOICES: ReadonlyArray<readonly [string, string]> = [
-  ["en-US", "English United States"],
-  ["en-GB", "English United Kingdom"],
-  ["de-DE", "German Germany"],
-  ["fr-FR", "French France"],
-  ["es-ES", "Spanish Spain"],
+/**
+ * Full 60-entry Android Google TTS voice catalog matching `ANDROID_TTS_VOICES`
+ * in `src-tauri/src/launch.rs` (prevents ShardX's engine from synthesizing its
+ * alphabetical fallback table starting with `as_IN`). `en-US` leads `en-*` so
+ * primary-language and fallback matches pick `en-US`.
+ */
+export const ANDROID_TTS_VOICES: ReadonlyArray<readonly [name: string, lang: string]> = [
+  ["English United States", "en-US"],
+  ["English United Kingdom", "en-GB"],
+  ["English Australia", "en-AU"],
+  ["English India", "en-IN"],
+  ["English Nigeria", "en-NG"],
+  ["Arabic", "ar"],
+  ["Belarusian Belarus", "be-BY"],
+  ["Bulgarian Bulgaria", "bg-BG"],
+  ["Bengali Bangladesh", "bn-BD"],
+  ["Bengali India", "bn-IN"],
+  ["Catalan Spain", "ca-ES"],
+  ["Czech Czechia", "cs-CZ"],
+  ["Welsh United Kingdom", "cy-GB"],
+  ["Danish Denmark", "da-DK"],
+  ["German Germany", "de-DE"],
+  ["Greek Greece", "el-GR"],
+  ["Spanish United States", "es-US"],
+  ["Spanish Spain", "es-ES"],
+  ["Estonian Estonia", "et-EE"],
+  ["Persian Iran", "fa-IR"],
+  ["Finnish Finland", "fi-FI"],
+  ["Filipino Philippines", "fil-PH"],
+  ["French France", "fr-FR"],
+  ["French Canada", "fr-CA"],
+  ["Hebrew Israel", "he-IL"],
+  ["Hindi India", "hi-IN"],
+  ["Croatian Croatia", "hr-HR"],
+  ["Hungarian Hungary", "hu-HU"],
+  ["Indonesian Indonesia", "id-ID"],
+  ["Icelandic Iceland", "is-IS"],
+  ["Italian Italy", "it-IT"],
+  ["Japanese Japan", "ja-JP"],
+  ["Korean South Korea", "ko-KR"],
+  ["Lithuanian Lithuania", "lt-LT"],
+  ["Latvian Latvia", "lv-LV"],
+  ["Malay Malaysia", "ms-MY"],
+  ["Norwegian Bokmål Norway", "nb-NO"],
+  ["Dutch Netherlands", "nl-NL"],
+  ["Dutch Belgium", "nl-BE"],
+  ["Polish Poland", "pl-PL"],
+  ["Portuguese Brazil", "pt-BR"],
+  ["Portuguese Portugal", "pt-PT"],
+  ["Romanian Romania", "ro-RO"],
+  ["Russian Russia", "ru-RU"],
+  ["Slovak Slovakia", "sk-SK"],
+  ["Slovenian Slovenia", "sl-SI"],
+  ["Albanian Albania", "sq-AL"],
+  ["Serbian Serbia", "sr-RS"],
+  ["Swedish Sweden", "sv-SE"],
+  ["Swahili Kenya", "sw-KE"],
+  ["Tamil India", "ta-IN"],
+  ["Telugu India", "te-IN"],
+  ["Thai Thailand", "th-TH"],
+  ["Turkish Turkey", "tr-TR"],
+  ["Ukrainian Ukraine", "uk-UA"],
+  ["Urdu Pakistan", "ur-PK"],
+  ["Vietnamese Vietnam", "vi-VN"],
+  ["Chinese China", "zh-CN"],
+  ["Chinese Hong Kong", "zh-HK"],
+  ["Chinese Taiwan", "zh-TW"],
 ];
 
-function buildAndroidVoices(locale: string): Array<Record<string, unknown>> {
-  const norm = normBcp47(locale);
-  const name = ANDROID_VOICE_DISPLAY[norm] ?? `Android Speech (${locale})`;
-  const voices: Array<Record<string, unknown>> = [
-    { name, lang: locale, local_service: true, is_default: true },
-  ];
-  for (const [lang, label] of ANDROID_SECONDARY_VOICES) {
-    if (normBcp47(lang) === norm) continue;
-    voices.push({ name: label, lang, local_service: true, is_default: false });
-  }
-  return voices;
+function seedAndroidVoices(): Array<Record<string, unknown>> {
+  return ANDROID_TTS_VOICES.map(([name, lang]) => ({
+    name,
+    lang,
+    local_service: true,
+    is_default: false,
+  }));
+}
+
+function claimsAndroidOrMobile(cfg: Record<string, unknown>): boolean {
+  if (configClaimsMobile(cfg)) return true;
+  const nav = cfg["navigator"] as Record<string, unknown> | undefined;
+  return typeof nav?.["platform"] === "string" && normalizePlatform(nav["platform"]) === "Android";
 }
 
 /**
@@ -224,8 +249,8 @@ function buildAndroidVoices(locale: string): Array<Record<string, unknown>> {
  *   `en-US` -> any `en-*`. Never leaves a foreign default (`ru-RU` / `de-DE`)
  *   for unsupported locales.
  * - On Android / mobile profiles where `speech.voices` is absent or empty,
- *   populates a locale-matched `speech.voices` list so the engine never falls
- *   back to its alphabetical `as_IN` default.
+ *   seeds the full 60-entry `ANDROID_TTS_VOICES` catalog and reorders the
+ *   matched locale to index 0 so the engine never falls back to `as_IN`.
  */
 export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
   const nav = cfg["navigator"] as Record<string, unknown> | undefined;
@@ -235,18 +260,21 @@ export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
   const targetPrimary = primaryLanguage(rawLang);
   if (!targetPrimary) return false;
 
-  const speech = cfg["speech"] as Record<string, unknown> | undefined;
-  const voices = speech && typeof speech === "object" && Array.isArray(speech["voices"])
+  let populated = false;
+  let speech = cfg["speech"] as Record<string, unknown> | undefined;
+  let voices = speech && typeof speech === "object" && Array.isArray(speech["voices"])
     ? (speech["voices"] as unknown[])
     : null;
 
   if (!voices || voices.length === 0) {
-    if (!configClaimsMobile(cfg)) return false;
-    const speechObj = (speech && typeof speech === "object" && !Array.isArray(speech))
-      ? speech
-      : ((cfg["speech"] = {}) as Record<string, unknown>);
-    speechObj["voices"] = buildAndroidVoices(rawLang);
-    return true;
+    if (!claimsAndroidOrMobile(cfg)) return false;
+    if (!speech || typeof speech !== "object" || Array.isArray(speech)) {
+      speech = {};
+      cfg["speech"] = speech;
+    }
+    voices = seedAndroidVoices();
+    speech["voices"] = voices;
+    populated = true;
   }
 
   const voiceLang = (v: unknown): string => {
@@ -265,12 +293,12 @@ export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
   if (targetIdx < 0) {
     targetIdx = voices.findIndex((v) => primaryLanguage(voiceLang(v)) === "en");
   }
-  if (targetIdx < 0) return false;
+  if (targetIdx < 0) return populated;
 
   const alreadyAligned = targetIdx === 0
     && Boolean((voices[0] as Record<string, unknown> | undefined)?.["is_default"] === true)
     && voices.slice(1).every((v) => (v as Record<string, unknown> | undefined)?.["is_default"] !== true);
-  if (alreadyAligned) return false;
+  if (alreadyAligned) return populated;
 
   if (targetIdx !== 0) {
     const [picked] = voices.splice(targetIdx, 1);

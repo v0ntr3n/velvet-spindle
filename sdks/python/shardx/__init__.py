@@ -38,7 +38,14 @@ from contextlib import asynccontextmanager
 
 from patchright.async_api import Browser as PatchrightBrowser, async_playwright
 
-from .auto_resolve import align_speech_default_voice, has_auto_fields, host_locale_from, resolve_auto_fields, windows_tz_to_iana
+from .auto_resolve import (
+    ANDROID_TTS_VOICES,
+    align_speech_default_voice,
+    has_auto_fields,
+    host_locale_from,
+    resolve_auto_fields,
+    windows_tz_to_iana,
+)
 from .browser import (
     SHADER_CACHE_META_FILE,
     SHADER_CACHE_SUBDIRS,
@@ -93,6 +100,16 @@ from .randomize import (
     x86_cores_for,
 )
 from .runtime import RUNTIME_DIR, Runtime, apply_engine_version, default_launcher_config_dir, remove_profile_dir
+from .sanitize import (
+    ADRENO_DESKTOP_WEBGL_EXTENSIONS,
+    ADRENO_DESKTOP_WEBGPU_PREFIX,
+    ANDROID_GREASE_BRAND,
+    ANDROID_GREASE_FULL_VERSION,
+    ANDROID_GREASE_VERSION,
+    DESKTOP_OUTER_HEIGHT_MARGIN,
+    sanitize_fingerprint_config,
+    windows_min_taskbar_height,
+)
 from .widevine import seed_widevine_from_launcher
 from .screen import (
     apply_screen_strategy,
@@ -386,6 +403,10 @@ __all__ = [
     "fill_window_from_screen", "fit_window_to_screen", "real_screen_window_size",
     "GeoInfo", "geo_check_via", "provider_chain",
     "has_auto_fields", "resolve_auto_fields", "align_speech_default_voice", "host_locale_from", "windows_tz_to_iana",
+    "ANDROID_TTS_VOICES",
+    "sanitize_fingerprint_config", "windows_min_taskbar_height",
+    "DESKTOP_OUTER_HEIGHT_MARGIN", "ADRENO_DESKTOP_WEBGPU_PREFIX", "ADRENO_DESKTOP_WEBGL_EXTENSIONS",
+    "ANDROID_GREASE_BRAND", "ANDROID_GREASE_VERSION", "ANDROID_GREASE_FULL_VERSION",
     "seed_widevine_from_launcher",
     "Motion",
     "StealthCdp",
