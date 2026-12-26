@@ -568,29 +568,68 @@ pub fn align_speech_default_voice(cfg: &mut Value) -> bool {
     fn voice_lang(v: &Value) -> &str {
         v.get("lang").and_then(|l| l.as_str()).unwrap_or("")
     }
-    let target_idx = voices
-        .iter()
-        .position(|v| norm_bcp47(voice_lang(v)) == target_norm)
-        .or_else(|| voices.iter().position(|v| primary_language(voice_lang(v)) == target_primary))
-        .or_else(|| voices.iter().position(|v| norm_bcp47(voice_lang(v)) == "en-us"))
-        .or_else(|| voices.iter().position(|v| primary_language(voice_lang(v)) == "en"));
-    let Some(target_idx) = target_idx else {
+    fn is_local(v: &Value) -> Option<bool> {
+        v.get("local_service").and_then(|b| b.as_bool())
+    }
+    let find_match = |voices: &[Value], pred: &dyn Fn(&Value) -> bool| -> Option<usize> {
+        voices
+            .iter()
+            .position(|v| pred(v) && norm_bcp47(voice_lang(v)) == target_norm)
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| pred(v) && primary_language(voice_lang(v)) == target_primary)
+            })
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| pred(v) && norm_bcp47(voice_lang(v)) == "en-us")
+            })
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| pred(v) && primary_language(voice_lang(v)) == "en")
+            })
+    };
+
+    let Some(target_idx) = find_match(voices, &|_| true) else {
         return populated;
     };
 
-    let already_aligned = target_idx == 0
-        && voices[0].get("is_default").and_then(|d| d.as_bool()) == Some(true)
+    let mut changed = populated;
+    let defaults_ok = voices[0].get("is_default").and_then(|d| d.as_bool()) == Some(true)
         && voices[1..]
             .iter()
             .all(|v| v.get("is_default").and_then(|d| d.as_bool()) != Some(true));
-    if already_aligned {
-        return populated;
-    }
 
     if target_idx != 0 {
         let picked = voices.remove(target_idx);
         voices.insert(0, picked);
+        changed = true;
     }
+
+    // On macOS profiles running on Windows hosts, ShardX hides/drops `local_service: true`
+    // voices and assigns `default = (index == 0)` to the first `local_service: false` voice.
+    // Promote the locale-matching remote voice to the first `local_service: false` slot so
+    // `Google Deutsch [de-DE]` never leaks as default on non-German macOS profiles (#81).
+    if is_local(&voices[0]) == Some(true) {
+        if let Some(first_remote_idx) = voices.iter().position(|v| is_local(v) == Some(false)) {
+            if first_remote_idx > 0 {
+                if let Some(remote_match_idx) = find_match(voices, &|v| is_local(v) == Some(false)) {
+                    if remote_match_idx > first_remote_idx {
+                        let picked_remote = voices.remove(remote_match_idx);
+                        voices.insert(first_remote_idx, picked_remote);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed && defaults_ok {
+        return false;
+    }
+
     for (i, v) in voices.iter_mut().enumerate() {
         if let Some(obj) = v.as_object_mut() {
             obj.insert("is_default".into(), Value::Bool(i == 0));

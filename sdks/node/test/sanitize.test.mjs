@@ -392,3 +392,46 @@ test("engineConfig automatically runs sanitizeFingerprintConfig without mutating
   assert.equal(src.webgpu.subgroupMinSize, 0);
   assert.equal(src.connection.save_data, false);
 });
+
+test("alignSpeechDefaultVoice promotes locale-matched remote voice to first local_service=false slot (#81)", () => {
+  // macOS-style list: Samantha [en-US] already at index 0 (local_service: true),
+  // but Google Deutsch [de-DE] sits first in the local_service: false remote block.
+  const macEn = {
+    navigator: { platform: "macOS", language: "en-US" },
+    speech: {
+      voices: [
+        { name: "Samantha", lang: "en-US", local_service: true, is_default: true },
+        { name: "Anna", lang: "de-DE", local_service: true, is_default: false },
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+        { name: "Google français", lang: "fr-FR", local_service: false, is_default: false },
+      ],
+    },
+  };
+  assert.equal(alignSpeechDefaultVoice(macEn), true);
+  assert.equal(macEn.speech.voices[0].name, "Samantha");
+  assert.equal(macEn.speech.voices[0].is_default, true);
+  assert.equal(macEn.speech.voices[2].name, "Google US English");
+  assert.equal(macEn.speech.voices[2].local_service, false);
+  assert.equal(macEn.speech.voices[2].is_default, false);
+  assert.ok(macEn.speech.voices.slice(1).every((v) => v.is_default === false));
+  assert.equal(alignSpeechDefaultVoice(macEn), false, "idempotent once remote block aligned");
+
+  // Unmatched remote locale (vi-VN) with local voice at index 0 promotes en-US fallback to first remote slot.
+  const macVi = {
+    navigator: { platform: "macOS", language: "vi-VN" },
+    speech: {
+      voices: [
+        { name: "Linh", lang: "vi-VN", local_service: true, is_default: true },
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: false },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      ],
+    },
+  };
+  assert.equal(alignSpeechDefaultVoice(macVi), true);
+  assert.equal(macVi.speech.voices[0].name, "Linh");
+  assert.equal(macVi.speech.voices[0].is_default, true);
+  assert.equal(macVi.speech.voices[1].name, "Google US English");
+  assert.equal(macVi.speech.voices[1].is_default, false);
+  assert.equal(alignSpeechDefaultVoice(macVi), false, "idempotent");
+});
