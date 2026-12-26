@@ -3313,6 +3313,10 @@ pub fn run() {
             // Each extension's source, before a profile's Chrome deletes `_metadata/`.
             space::extensions::at_launch();
 
+            // All-in-one bundled builds ship `runtime/shardx-fingerprints/`: seed
+            // an empty fingerprint library locally before migrations run.
+            runtime::seed_bundled_fingerprints_if_empty();
+
             // This machine's own profiles' UA + client_hints, moved to the
             // current engine version; a team's are not kept here.
             tauri::async_runtime::spawn(async {

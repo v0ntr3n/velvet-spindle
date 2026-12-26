@@ -1,0 +1,348 @@
+name: Build All Platforms (Launcher + Bundled Browser + SDKs)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: build-all-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  PUB_BASE: https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev
+  MANIFEST_URL: https://raw.githubusercontent.com/ProxyShard/ShardBrowser/main/runtime.json
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            label: mac-arm64
+            engine_zip: ShardX-Mac-arm64.zip
+            engine_bin: ShardX-Mac-arm64/ShardX.app/Contents/MacOS/ShardX
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: win-x64
+            engine_zip: ShardX-Windows.zip
+            engine_bin: ShardX-Windows/chrome.exe
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            label: linux-x64
+            engine_zip: ShardX-Linux.zip
+            engine_bin: ShardX-Linux/chrome
+
+    runs-on: ${{ matrix.os }}
+    name: build (${{ matrix.label }})
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui-kit/package-lock.json
+            sdks/node/package-lock.json
+
+      - name: Set up Rust (stable, ${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build targets
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+            sdks/rust/target
+          key: ${{ matrix.label }}-cargo-${{ hashFiles('src-tauri/Cargo.lock', 'sdks/rust/Cargo.toml') }}
+          restore-keys: |
+            ${{ matrix.label }}-cargo-
+
+      - name: Install Linux build deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf \
+            unzip
+
+      - name: Install launcher dependencies
+        run: npm ci
+
+      - name: Write unsigned Tauri config override
+        shell: bash
+        run: printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > tauri.unsigned.json
+
+      - name: Build unsigned Linux Tauri launcher
+        if: runner.os == 'Linux'
+        run: npx tauri build --config tauri.unsigned.json --target ${{ matrix.target }} --bundles deb
+
+      - name: Build unsigned macOS / Windows Tauri launcher
+        if: runner.os != 'Linux'
+        run: npx tauri build --config tauri.unsigned.json --target ${{ matrix.target }}
+
+      - name: Clean temporary Tauri config override
+        if: always()
+        shell: bash
+        run: rm -f tauri.unsigned.json
+
+      - name: Build and test Node SDK (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          npm --prefix sdks/node ci
+          npm --prefix sdks/node run build
+          npm --prefix sdks/node test
+
+      - name: Test Rust SDK and launcher runtime (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --manifest-path sdks/rust/Cargo.toml
+          cargo test --manifest-path src-tauri/Cargo.toml --lib -- runtime:: launch::tests
+
+      - name: Stage launchers and all-in-one browser bundle
+        shell: bash
+        env:
+          COPYFILE_DISABLE: 1
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+          ENGINE_ZIP: ${{ matrix.engine_zip }}
+          ENGINE_BIN: ${{ matrix.engine_bin }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          set -euo pipefail
+
+          STAGE_DIR="$PWD/staging"
+          DL_DIR="$RUNNER_TEMP/dl"
+          FULL_ROOT="$RUNNER_TEMP/full"
+          BUNDLE_NAME="ShardBrowser-Full-${LABEL}"
+          FULL_DIR="$FULL_ROOT/$BUNDLE_NAME"
+          REL="src-tauri/target/${TARGET}/release"
+          PKG=$(sed -n 's/^name *= *"\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+
+          rm -rf "$STAGE_DIR" "$DL_DIR" "$FULL_ROOT"
+          mkdir -p "$STAGE_DIR" "$DL_DIR" "$FULL_DIR/runtime"
+
+          # 1. Download ShardX browser engine + fingerprint library for this OS.
+          echo "Downloading ${ENGINE_ZIP} and ShardX-Fingerprints.zip..."
+          curl -fsSL --retry 3 --retry-delay 5 -D "$DL_DIR/engine.hdr" \
+            -o "$DL_DIR/$ENGINE_ZIP" "${PUB_BASE}/${ENGINE_ZIP}"
+          curl -fsSL --retry 3 --retry-delay 5 -D "$DL_DIR/fp.hdr" \
+            -o "$DL_DIR/ShardX-Fingerprints.zip" "${PUB_BASE}/ShardX-Fingerprints.zip"
+          curl -fsSL --retry 2 --max-time 10 \
+            -o "$DL_DIR/remote-runtime.json" "${MANIFEST_URL}" || cp runtime.json "$DL_DIR/remote-runtime.json"
+
+          # 2. Extract engine + fingerprints into $FULL_DIR/runtime/.
+          if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+            SEVENZ=$(command -v 7z || echo "/c/Program Files/7-Zip/7z.exe")
+            RT_WIN=$(cygpath -w "$FULL_DIR/runtime")
+            "$SEVENZ" x -y "-o${RT_WIN}" "$(cygpath -w "$DL_DIR/$ENGINE_ZIP")" > /dev/null
+            "$SEVENZ" x -y "-o${RT_WIN}" "$(cygpath -w "$DL_DIR/ShardX-Fingerprints.zip")" > /dev/null
+          else
+            safe_unzip() {
+              local rc=0
+              unzip -q -o "$1" -d "$2" || rc=$?
+              if [ "$rc" -gt 1 ]; then
+                echo "unzip failed for $1 (exit $rc)" >&2
+                exit "$rc"
+              fi
+            }
+            safe_unzip "$DL_DIR/$ENGINE_ZIP" "$FULL_DIR/runtime"
+            safe_unzip "$DL_DIR/ShardX-Fingerprints.zip" "$FULL_DIR/runtime"
+          fi
+
+          if [ ! -f "$FULL_DIR/runtime/$ENGINE_BIN" ]; then
+            echo "Expected engine binary not found at $FULL_DIR/runtime/$ENGINE_BIN" >&2
+            find "$FULL_DIR/runtime" -maxdepth 3 >&2
+            exit 1
+          fi
+          if [ "$RUNNER_OS_NAME" != "Windows" ]; then
+            chmod +x "$FULL_DIR/runtime/$ENGINE_BIN"
+          fi
+
+          # 3. Write pre-populated runtime/manifest.json so first boot skips re-downloading.
+          MANIFEST_OUT="$FULL_DIR/runtime/manifest.json" \
+          REMOTE_MANIFEST="$DL_DIR/remote-runtime.json" \
+          ENGINE_HDR="$DL_DIR/engine.hdr" \
+          FP_HDR="$DL_DIR/fp.hdr" \
+          node - <<'JS'
+          const fs = require('fs');
+          function readEtag(hdrPath) {
+            const raw = fs.readFileSync(hdrPath, 'utf8');
+            const matches = [...raw.matchAll(/^etag:\s*"?([^"\r\n]+)"?/gim)];
+            return matches.length ? matches[matches.length - 1][1].trim() : null;
+          }
+          let rt = {};
+          try { rt = JSON.parse(fs.readFileSync(process.env.REMOTE_MANIFEST, 'utf8')); } catch {}
+          let localRt = {};
+          try { localRt = JSON.parse(fs.readFileSync('runtime.json', 'utf8')); } catch {}
+          const archives = Object.assign({}, localRt.archives || {}, rt.archives || {});
+          const engineKey = process.env.ENGINE_ZIP;
+          const manifest = {
+            browser_etag: readEtag(process.env.ENGINE_HDR) || archives[engineKey] || null,
+            widevine_etag: null,
+            fingerprints_etag: readEtag(process.env.FP_HDR) || archives['ShardX-Fingerprints.zip'] || null,
+            installed_chromium_version: rt.chromium_version || localRt.chromium_version || null,
+            installed_engine_build: rt.engine_build || localRt.engine_build || null,
+          };
+          fs.writeFileSync(process.env.MANIFEST_OUT, JSON.stringify(manifest, null, 2) + '\n');
+          console.log('Generated bundled runtime/manifest.json:', JSON.stringify(manifest));
+          JS
+
+          # 4. Stage standalone installers/binaries + assemble all-in-one bundle per OS.
+          if [ "$RUNNER_OS_NAME" = "Windows" ]; then
+            find "$REL/bundle" -type f \( -name '*.msi' -o -name '*.exe' \) -exec cp -v {} "$STAGE_DIR/" \;
+
+            WIN_EXE=""
+            for cand in "$REL/ShardBrowser Launcher.exe" "$REL/${PKG}.exe"; do
+              if [ -f "$cand" ]; then WIN_EXE="$cand"; break; fi
+            done
+            if [ -z "$WIN_EXE" ]; then
+              echo "Expected Windows launcher executable not found in $REL" >&2
+              ls -la "$REL" >&2
+              exit 1
+            fi
+            cp -v "$WIN_EXE" "$STAGE_DIR/ShardBrowser-Launcher-portable-${LABEL}.exe"
+            cp -v "$WIN_EXE" "$FULL_DIR/ShardBrowser-Launcher.exe"
+
+            SEVENZ=$(command -v 7z || echo "/c/Program Files/7-Zip/7z.exe")
+            (
+              cd "$FULL_ROOT"
+              "$SEVENZ" a -tzip -mx=5 "$(cygpath -w "$STAGE_DIR/${BUNDLE_NAME}.zip")" "$BUNDLE_NAME" > /dev/null
+            )
+
+          elif [ "$RUNNER_OS_NAME" = "macOS" ]; then
+            find "$REL/bundle/dmg" -type f -name '*.dmg' -exec cp -v {} "$STAGE_DIR/" \;
+
+            APP_SRC="$REL/bundle/macos/ShardBrowser Launcher.app"
+            if [ ! -d "$APP_SRC" ]; then
+              echo "Expected macOS app bundle not found at $APP_SRC" >&2
+              ls -la "$REL/bundle/macos" >&2
+              exit 1
+            fi
+            tar -czf "$STAGE_DIR/ShardBrowser-Launcher-${LABEL}.app.tar.gz" \
+              -C "$REL/bundle/macos" "ShardBrowser Launcher.app"
+
+            cp -a "$APP_SRC" "$FULL_DIR/"
+            tar -czf "$STAGE_DIR/${BUNDLE_NAME}.tar.gz" -C "$FULL_ROOT" "$BUNDLE_NAME"
+
+          else
+            BIN="$REL/${PKG}"
+            if [ ! -f "$BIN" ]; then
+              echo "Expected Linux launcher binary not found at $BIN" >&2
+              ls -la "$REL" >&2
+              exit 1
+            fi
+            find "$REL/bundle/deb" -type f -name '*.deb' -exec cp -v {} "$STAGE_DIR/" \;
+            tar -czf "$STAGE_DIR/shardbrowser-launcher-${LABEL}.tar.gz" -C "$REL" "$PKG"
+            tar -czf "$STAGE_DIR/shardx-node-sdk.tar.gz" -C sdks/node dist package.json package-lock.json
+
+            cp -v "$BIN" "$FULL_DIR/$PKG"
+            chmod +x "$FULL_DIR/$PKG"
+            tar -czf "$STAGE_DIR/${BUNDLE_NAME}.tar.gz" -C "$FULL_ROOT" "$BUNDLE_NAME"
+          fi
+
+          # Free temp space before uploading artifacts.
+          rm -rf "$DL_DIR" "$FULL_ROOT"
+          ls -lh "$STAGE_DIR/"
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: velvet-spindle-${{ matrix.label }}
+          path: staging/*
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-latest
+    name: publish release (ci-latest)
+
+    steps:
+      - name: Checkout (metadata)
+        uses: actions/checkout@v4
+
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: velvet-spindle-*
+          merge-multiple: true
+
+      - name: Download standalone ShardX browser engine archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          for archive in ShardX-Windows.zip ShardX-Mac-arm64.zip ShardX-Linux.zip ShardX-Fingerprints.zip; do
+            echo "Fetching ${archive}..."
+            curl -fsSL --retry 3 --retry-delay 5 -o "dist/${archive}" "${PUB_BASE}/${archive}"
+          done
+
+      - name: Normalize filenames and compute SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in *' '*; do
+            if [ -e "$f" ]; then
+              mv -v "$f" "${f// /.}"
+            fi
+          done
+          sha256sum * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          ls -lh
+
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(jq -r '.version' src-tauri/tauri.conf.json)
+          CR_VER=$(jq -r '.chromium_version' runtime.json)
+          SHA_SHORT="${GITHUB_SHA:0:7}"
+          cat > release-notes.md <<EOF
+          Automated unsigned multi-platform CI build from \`main\` (\`${SHA_SHORT}\`) — Launcher **v${VER}** + **ShardX Chromium ${CR_VER}**.
+
+          ### Option 1 — All-in-One Ready-to-Run Bundles (Launcher + Browser Engine + 220 Fingerprints)
+          Extract and launch immediately — auto-detects the bundled \`runtime/\` folder and seeds fingerprints locally with **zero first-launch download**:
+          * **Windows x64**: \`ShardBrowser-Full-win-x64.zip\` → unzip and run \`ShardBrowser-Launcher.exe\` *(SmartScreen: More info → Run anyway)*
+          * **macOS Apple Silicon (arm64)**: \`ShardBrowser-Full-mac-arm64.tar.gz\` → extract, clear unsigned quarantine with \`xattr -cr "ShardBrowser Launcher.app" runtime\`, then open \`ShardBrowser Launcher.app\`
+          * **Linux x64**: \`ShardBrowser-Full-linux-x64.tar.gz\` → extract and run \`./shardbrowser-launcher\`
+
+          ### Option 2 — Standalone Launcher Installers & SDK
+          * **Windows x64**: \`.msi\`, \`-setup.exe\` (NSIS), or portable \`ShardBrowser-Launcher-portable-win-x64.exe\`
+          * **macOS arm64**: \`.dmg\` or \`ShardBrowser-Launcher-mac-arm64.app.tar.gz\` *(unsigned — run \`xattr -cr "/Applications/ShardBrowser Launcher.app"\` after copying to Applications)*
+          * **Linux x64**: \`.deb\` (\`sudo apt install ./ShardBrowser.Launcher_${VER}_amd64.deb\`), \`shardbrowser-launcher-linux-x64.tar.gz\`, and \`shardx-node-sdk.tar.gz\`
+
+          ### Option 3 — Standalone Browser Engine Archives (ShardX ${CR_VER})
+          For offline/manual installation alongside a standalone installer (unpack into your platform \`shardx-launcher/runtime/\` dir or point \`SHARDX_RUNTIME_DIR\` to it):
+          * \`ShardX-Windows.zip\`, \`ShardX-Mac-arm64.zip\`, \`ShardX-Linux.zip\`, and \`ShardX-Fingerprints.zip\`
+          EOF
+
+      - name: Publish rolling prerelease (ci-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ci-latest
+          name: CI Full Build (Win / macOS / Linux + Browser Engine)
+          body_path: release-notes.md
+          prerelease: true
+          make_latest: false
+          fail_on_unmatched_files: true
+          files: dist/*

@@ -74,32 +74,99 @@ pub fn host_spec() -> Option<PlatformSpec> {
     None
 }
 
-/// Runtime dir under the platform data dir; kept outside the launcher bundle.
+/// Path to the host engine binary inside a candidate `runtime` directory.
+fn engine_binary_in(base: &Path) -> PathBuf {
+    #[cfg(target_os = "macos")]
+    return base
+        .join("ShardX-Mac-arm64")
+        .join("ShardX.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("ShardX");
+    #[cfg(target_os = "windows")]
+    return base.join("ShardX-Windows").join("chrome.exe");
+    #[cfg(target_os = "linux")]
+    return base.join("ShardX-Linux").join("chrome");
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    return base.join("ShardX-Engine").join("shardx");
+}
+
+/// Candidate bundled `runtime/` folders derived from the running executable path:
+/// - `<exe_dir>/runtime` (portable Windows `.exe`, Linux binary, all-in-one bundle)
+/// - `<exe_dir>/../Resources/runtime` (inside a macOS `.app` bundle)
+/// - `<exe_dir>/../../../runtime` (beside a macOS `.app` bundle)
+fn bundled_runtime_candidates(exe_path: &Path) -> Vec<PathBuf> {
+    let Some(exe_dir) = exe_path.parent() else {
+        return Vec::new();
+    };
+    let mut out = vec![exe_dir.join("runtime")];
+    let is_macos_bundle = exe_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS")
+        && exe_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            == Some("Contents");
+    if is_macos_bundle {
+        if let Some(contents_dir) = exe_dir.parent() {
+            out.push(contents_dir.join("Resources").join("runtime"));
+            if let Some(app_parent) = contents_dir.parent().and_then(|app| app.parent()) {
+                out.push(app_parent.join("runtime"));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the runtime directory:
+/// 1. Explicit `SHARDX_RUNTIME_DIR` environment override when non-empty.
+/// 2. A bundled `runtime/` next to the launcher executable (or `.app` bundle)
+///    when it already contains the host engine binary.
+/// 3. The platform default data directory (`default_dir`).
+fn resolve_runtime_dir_from(
+    env_override: Option<&Path>,
+    exe_path: Option<&Path>,
+    default_dir: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        return dir.to_path_buf();
+    }
+    if let Some(exe) = exe_path {
+        for cand in bundled_runtime_candidates(exe) {
+            if engine_binary_in(&cand).is_file() {
+                return cand;
+            }
+        }
+    }
+    default_dir
+}
+
+/// Runtime dir under the platform data dir, or a sibling bundled `runtime/`
+/// folder (or `SHARDX_RUNTIME_DIR` override) for all-in-one portable builds.
 pub fn runtime_dir() -> Result<PathBuf> {
     // A test gets an empty one under its own root, never the installed engine.
     #[cfg(test)]
     return Ok(crate::store::test_config_or_panic("runtime dir").join("runtime"));
     #[allow(unreachable_code)]
-    Ok(dirs::data_dir()
-        .context("platform data dir not available")?
-        .join("shardx-launcher")
-        .join("runtime"))
+    {
+        let default_dir = dirs::data_dir()
+            .context("platform data dir not available")?
+            .join("shardx-launcher")
+            .join("runtime");
+        let env_override = std::env::var_os("SHARDX_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let exe_path = std::env::current_exe().ok();
+        Ok(resolve_runtime_dir_from(
+            env_override.as_deref(),
+            exe_path.as_deref(),
+            default_dir,
+        ))
+    }
 }
 
 /// Path to the chrome binary inside the extracted runtime.
 pub fn binary_path() -> Result<PathBuf> {
-    let base = runtime_dir()?;
-    #[cfg(target_os = "macos")]
-    return Ok(base
-        .join("ShardX-Mac-arm64")
-        .join("ShardX.app")
-        .join("Contents")
-        .join("MacOS")
-        .join("ShardX"));
-    #[cfg(target_os = "windows")]
-    return Ok(base.join("ShardX-Windows").join("chrome.exe"));
-    #[cfg(target_os = "linux")]
-    return Ok(base.join("ShardX-Linux").join("chrome"));
+    Ok(engine_binary_in(&runtime_dir()?))
 }
 
 fn manifest_path() -> Result<PathBuf> {
@@ -1814,18 +1881,15 @@ pub async fn runtime_status() -> Result<RuntimeStatus, String> {
         && spec
             .as_ref()
             .is_some_and(|s| engine_outdated(&m, &manifest, &s.browser.key));
-    // Stamp present AND dir has ≥1 .json (catches user-nuked dir).
-    let fingerprints_installed = m.fingerprints_etag.is_some()
+    seed_bundled_fingerprints_if_empty();
+    let has_bundled_fps = runtime_dir()
+        .ok()
+        .map(|rt| dir_has_json(&rt.join(FINGERPRINTS_TOP_DIR)))
+        .unwrap_or(false);
+    // Stamp present (or bundled templates alongside runtime) AND dir has ≥1 .json (catches user-nuked dir).
+    let fingerprints_installed = (m.fingerprints_etag.is_some() || has_bundled_fps)
         && crate::store::fingerprints_dir()
-            .map(|d| {
-                fs::read_dir(&d)
-                    .map(|it| {
-                        it.flatten().any(|e| {
-                            e.path().extension().and_then(|s| s.to_str()) == Some("json")
-                        })
-                    })
-                    .unwrap_or(false)
-            })
+            .map(|d| dir_has_json(&d))
             .unwrap_or(false);
     // A failure matters while its update is still due or nothing is installed.
     let install_error = load_install_error().filter(|_| update_available || !installed);
@@ -2136,6 +2200,67 @@ fn progress(window: &Window, spec: &ArchiveSpec, phase: &str, received: u64, tot
     );
 }
 
+fn dir_has_json(dir: &Path) -> bool {
+    fs::read_dir(dir)
+        .map(|it| {
+            it.flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        })
+        .unwrap_or(false)
+}
+
+/// Copy `.json` templates from `src` into `dst` when `dst` currently has none,
+/// skipping any retired templates. Returns the number of files copied.
+fn seed_fingerprints_from_dir(src: &Path, dst: &Path) -> Result<usize> {
+    if !src.is_dir() || dir_has_json(dst) {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst)?;
+    let mut copied = 0usize;
+    for ent in fs::read_dir(src)? {
+        let ent = ent?;
+        let p = ent.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if RETIRED_TEMPLATES.iter().any(|(old, _)| *old == stem) {
+            continue;
+        }
+        if let Some(name) = p.file_name() {
+            fs::copy(&p, dst.join(name))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// For all-in-one builds that ship `runtime/shardx-fingerprints/`: populate an
+/// empty fingerprint library locally so first launch works offline without
+/// re-downloading `ShardX-Fingerprints.zip`.
+pub fn seed_bundled_fingerprints_if_empty() -> usize {
+    let Ok(rt) = runtime_dir() else { return 0 };
+    let src = rt.join(FINGERPRINTS_TOP_DIR);
+    if !src.is_dir() {
+        return 0;
+    }
+    let Ok(dst) = crate::store::fingerprints_dir() else { return 0 };
+    match seed_fingerprints_from_dir(&src, &dst) {
+        Ok(n) if n > 0 => {
+            eprintln!(
+                "[runtime] seeded {n} bundled fingerprint template(s) from {}",
+                src.display()
+            );
+            n
+        }
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("[runtime] bundled fingerprint seed skipped: {e}");
+            0
+        }
+    }
+}
+
 /// Download + seed fingerprint library. Bundled templates are always
 /// overwritten (so version bumps propagate); user-added files are left in place.
 async fn install_fingerprints(
@@ -2145,6 +2270,7 @@ async fn install_fingerprints(
     remote_etag: Option<&str>,
 ) -> Result<Option<String>> {
     if !force {
+        seed_bundled_fingerprints_if_empty();
         if let (Some(local), Some(remote)) = (local_etag, remote_etag) {
             if local == remote {
                 return Ok(None);
@@ -2349,3 +2475,135 @@ pub async fn launcher_update_check(app: tauri::AppHandle) -> Result<LauncherVers
     };
     Ok(LauncherVersionInfo { current, latest, update_available, release_url })
 }
+
+#[cfg(test)]
+mod bundled_runtime_tests {
+    use super::*;
+
+    fn unique_tmp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "shardx-rt-test-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plant_engine(runtime_root: &Path) {
+        let bin = engine_binary_in(runtime_root);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"stub-engine").unwrap();
+    }
+
+    #[test]
+    fn env_override_wins_over_bundled_and_default() {
+        let root = unique_tmp("env");
+        let exe = root.join("shardbrowser-launcher");
+        let bundled = root.join("runtime");
+        plant_engine(&bundled);
+        let override_dir = root.join("custom-rt");
+        let default_dir = root.join("default-rt");
+
+        let got = resolve_runtime_dir_from(Some(&override_dir), Some(&exe), default_dir);
+        assert_eq!(got, override_dir);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_runtime_dir_auto_detected_only_when_engine_binary_exists() {
+        let root = unique_tmp("sibling");
+        let exe = root.join("shardbrowser-launcher");
+        let default_dir = root.join("default-rt");
+
+        // Empty sibling runtime/ should not hijack the platform default dir.
+        let bundled = root.join("runtime");
+        fs::create_dir_all(&bundled).unwrap();
+        assert_eq!(
+            resolve_runtime_dir_from(None, Some(&exe), default_dir.clone()),
+            default_dir
+        );
+
+        // Once the host engine binary is present inside sibling runtime/, it wins.
+        plant_engine(&bundled);
+        assert_eq!(
+            resolve_runtime_dir_from(None, Some(&exe), default_dir),
+            bundled
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_app_bundle_discovers_resources_and_sibling_runtime() {
+        let root = unique_tmp("macos-app");
+        let exe = root
+            .join("ShardBrowser Launcher.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("shardbrowser-launcher");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let default_dir = root.join("default-rt");
+
+        // Beside `.app`: `<root>/runtime/`
+        let beside_app = root.join("runtime");
+        plant_engine(&beside_app);
+        assert_eq!(
+            resolve_runtime_dir_from(None, Some(&exe), default_dir.clone()),
+            beside_app
+        );
+
+        // Inside `.app`: `<root>/ShardBrowser Launcher.app/Contents/Resources/runtime/`
+        // takes precedence over beside-app when both exist.
+        let inside_app = root
+            .join("ShardBrowser Launcher.app")
+            .join("Contents")
+            .join("Resources")
+            .join("runtime");
+        plant_engine(&inside_app);
+        assert_eq!(
+            resolve_runtime_dir_from(None, Some(&exe), default_dir),
+            inside_app
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn seed_fingerprints_populates_empty_dir_skips_retired_and_keeps_existing() {
+        let root = unique_tmp("fp-seed");
+        let src = root.join("shardx-fingerprints");
+        let dst = root.join("user-fingerprints");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("win-rtx3060.json"), br#"{"id":"win-rtx3060"}"#).unwrap();
+        fs::write(src.join("mac-m4.json"), br#"{"id":"mac-m4"}"#).unwrap();
+        fs::write(src.join("README.txt"), b"ignored").unwrap();
+        for (retired, _) in RETIRED_TEMPLATES {
+            fs::write(src.join(format!("{retired}.json")), br#"{"retired":true}"#).unwrap();
+        }
+
+        // First seed into empty dir copies only valid non-retired .json templates.
+        let copied = seed_fingerprints_from_dir(&src, &dst).unwrap();
+        assert_eq!(copied, 2);
+        assert!(dst.join("win-rtx3060.json").is_file());
+        assert!(dst.join("mac-m4.json").is_file());
+        assert!(!dst.join("README.txt").exists());
+        for (retired, _) in RETIRED_TEMPLATES {
+            assert!(!dst.join(format!("{retired}.json")).exists());
+        }
+
+        // Second seed is a no-op once dst already contains a template (does not clobber edits).
+        fs::write(dst.join("win-rtx3060.json"), br#"{"custom":true}"#).unwrap();
+        let second = seed_fingerprints_from_dir(&src, &dst).unwrap();
+        assert_eq!(second, 0);
+        assert_eq!(
+            fs::read_to_string(dst.join("win-rtx3060.json")).unwrap(),
+            r#"{"custom":true}"#
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
