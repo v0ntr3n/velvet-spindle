@@ -11,6 +11,7 @@
 // and in every mode a window bigger than its screen is fitted (fitWindowToScreen).
 import { hostScreenScale, hostScreenSize } from "./host.js";
 import { configClaimsMobile } from "./profile.js";
+import { normalizePlatform } from "./randomize.js";
 
 export type ScreenStrategy = "profile" | "cap_to_host" | "use_host";
 
@@ -204,7 +205,8 @@ function useHost(cfg: Record<string, unknown>, hw: number, hh: number): void {
  *  whatever its platform says: an imported one can say plain "Linux". */
 export function defaultScreenModeFor(platform: string, mobile = false): ScreenStrategy {
   if (mobile) return "profile";
-  if (platform === "macOS") return "cap_to_host";
-  if (platform === "Windows" || platform === "Linux") return "use_host";
+  const os = normalizePlatform(platform);
+  if (os === "macOS") return "cap_to_host";
+  if (os === "Windows" || os === "Linux") return "use_host";
   return "profile";
 }

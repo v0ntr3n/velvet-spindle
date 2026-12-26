@@ -16,7 +16,7 @@ import math
 from typing import Any, Optional, Tuple
 
 from . import host as _host
-from .runtime import config_claims_mobile
+from .runtime import _normalize_platform, config_claims_mobile
 
 
 def apply_screen_strategy(config: dict, mode: str) -> bool:
@@ -234,8 +234,9 @@ def default_mode_for(platform: str, mobile: bool = False) -> str:
     "profile" whatever its platform says: an imported one can say plain "Linux"."""
     if mobile:
         return "profile"
-    if platform == "macOS":
+    os_name = _normalize_platform(platform)
+    if os_name == "macOS":
         return "cap_to_host"
-    if platform in ("Windows", "Linux"):
+    if os_name in ("Windows", "Linux"):
         return "use_host"
     return "profile"

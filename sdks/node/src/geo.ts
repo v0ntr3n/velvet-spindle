@@ -9,7 +9,7 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 
 import type { ParsedProxy } from "./proxy.js";
-import { connectProxyTls } from "./proxyTls.js";
+import { ProxyTlsError, connectProxyTls } from "./proxyTls.js";
 
 /**
  * undici through an https proxy: the connection to the proxy is ours (connectProxyTls: the
@@ -114,45 +114,51 @@ async function fetchJson(url: string, proxy: ParsedProxy | null, timeoutMs: numb
   }
 }
 
-/**
- * Probe the geo `proxy` exits at, or direct geo when `proxy` is null.
- * Throws on network error or provider-level fail (e.g. ip-api.com status=fail).
- */
-export async function geoCheckVia(
-  proxy: ParsedProxy | null,
-  provider: GeoProvider | string = "ip-api.com",
-): Promise<GeoInfo> {
-  const url = URLS[provider] ?? URLS["ip-api.com"];
-  const body = await fetchJson(url, proxy, 8000) as Record<string, any>;
+const ALL_PROVIDERS: readonly GeoProvider[] = ["ip-api.com", "ipapi.co", "ipwho.is"];
 
+/** Ordered geo provider chain: chosen first, followed by HTTPS fallbacks. */
+export function providerChain(chosen: string = "ip-api.com"): string[] {
+  const first = chosen.trim() || "ip-api.com";
+  return [first, ...ALL_PROVIDERS.filter((p) => p !== first)];
+}
+
+export type GeoJsonFetcher = (url: string, proxy: ParsedProxy | null, timeoutMs: number) => Promise<unknown>;
+
+function parseProviderBody(provider: string, body: Record<string, any>): GeoInfo {
+  if (!body || typeof body !== "object") {
+    throw new Error(`${provider}: response was not a JSON object`);
+  }
   const s = (k: string): string => (typeof body[k] === "string" ? body[k] : "");
   const f = (k: string): number => {
     const v = body[k];
     const n = typeof v === "number" ? v : Number(v);
     return Number.isFinite(n) ? n : 0;
   };
+  if (body["error"] === true || body["success"] === false) {
+    const why = s("reason") || s("message") || "refused";
+    throw new Error(`${provider}: ${why}`);
+  }
 
+  let info: GeoInfo;
   if (provider === "ip-api.com") {
     if (s("status") === "fail") throw new Error(`ip-api.com: ${s("message") || "unknown error"}`);
-    return {
+    info = {
       ip: s("query"), country: s("country"), countryCode: s("countryCode"),
       region: s("regionName"), city: s("city"), isp: s("isp"),
       timezone: s("timezone"), latitude: f("lat"), longitude: f("lon"),
       provider,
     };
-  }
-  if (provider === "ipapi.co") {
-    return {
+  } else if (provider === "ipapi.co") {
+    info = {
       ip: s("ip"), country: s("country_name"), countryCode: s("country_code"),
       region: s("region"), city: s("city"), isp: s("org"),
       timezone: s("timezone"), latitude: f("latitude"), longitude: f("longitude"),
       provider, languages: s("languages"),
     };
-  }
-  if (provider === "ipwho.is") {
+  } else if (provider === "ipwho.is") {
     const conn = (body["connection"] && typeof body["connection"] === "object") ? body["connection"] : {};
     const tz = (body["timezone"] && typeof body["timezone"] === "object") ? body["timezone"] : {};
-    return {
+    info = {
       ip: s("ip"), country: s("country"), countryCode: s("country_code"),
       region: s("region"), city: s("city"),
       isp: (typeof conn.isp === "string" ? conn.isp : "") || "",
@@ -160,10 +166,51 @@ export async function geoCheckVia(
       latitude: f("latitude"), longitude: f("longitude"),
       provider,
     };
+  } else {
+    info = {
+      ip: s("query") || s("ip"), country: s("country"), countryCode: s("countryCode") || s("country_code"),
+      region: "", city: "", isp: "", timezone: s("timezone"),
+      latitude: 0, longitude: 0, provider,
+    };
   }
-  return {
-    ip: s("query"), country: s("country"), countryCode: s("countryCode"),
-    region: "", city: "", isp: "", timezone: "",
-    latitude: 0, longitude: 0, provider,
-  };
+  if (!info.ip.trim()) {
+    throw new Error(`${provider}: answered without an IP`);
+  }
+  return info;
+}
+
+function isProxyTlsRefusal(err: unknown, proxy: ParsedProxy | null): boolean {
+  if (!proxy || proxy.scheme !== "https") return false;
+  if (err instanceof ProxyTlsError) return true;
+  const cause = (err as { cause?: unknown } | null)?.cause;
+  return cause instanceof ProxyTlsError;
+}
+
+/**
+ * Probe the geo `proxy` exits at, or direct geo when `proxy` is null.
+ * Tries `provider` first, then falls back through the remaining HTTPS
+ * providers (`ipapi.co`, `ipwho.is`) — matching launcher `geo_check_via`.
+ * Throws if every provider in the chain fails (or immediately on a proxy TLS
+ * certificate refusal).
+ */
+export async function geoCheckVia(
+  proxy: ParsedProxy | null,
+  provider: GeoProvider | string = "ip-api.com",
+  fetcher: GeoJsonFetcher = fetchJson,
+): Promise<GeoInfo> {
+  const failures: string[] = [];
+  for (const p of providerChain(provider)) {
+    const url = URLS[p] ?? URLS["ip-api.com"];
+    try {
+      const body = await fetcher(url, proxy, 8000) as Record<string, any>;
+      return parseProviderBody(p, body);
+    } catch (err) {
+      if (isProxyTlsRefusal(err, proxy)) throw err;
+      const msg = (err as { cause?: { message?: string }; message?: string })?.cause?.message
+        ?? (err as Error)?.message
+        ?? String(err);
+      failures.push(`${p}: ${msg}`);
+    }
+  }
+  throw new Error(`every geo source failed — ${failures.join("; ")}`);
 }

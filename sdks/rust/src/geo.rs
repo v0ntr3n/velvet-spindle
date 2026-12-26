@@ -24,6 +24,24 @@ pub struct GeoInfo {
     pub provider: String,
 }
 
+const ALL_PROVIDERS: &[&str] = &["ip-api.com", "ipapi.co", "ipwho.is"];
+
+/// Ordered geo provider chain: chosen first, followed by HTTPS fallbacks.
+pub fn provider_chain(chosen: &str) -> Vec<String> {
+    let first = if chosen.trim().is_empty() {
+        "ip-api.com"
+    } else {
+        chosen.trim()
+    };
+    let mut out = vec![first.to_string()];
+    for &p in ALL_PROVIDERS {
+        if p != first {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
 fn url_for(provider: &str) -> &'static str {
     match provider {
         "ipapi.co" => "https://ipapi.co/json/",
@@ -32,43 +50,42 @@ fn url_for(provider: &str) -> &'static str {
     }
 }
 
-/// Probe the geo `proxy` exits at, or direct geo when `proxy` is `None`.
-pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Result<GeoInfo> {
-    let provider = if provider.is_empty() { "ip-api.com" } else { provider };
-    let url = url_for(provider);
-
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
-    if let Some(p) = proxy {
-        let scheme = match p.scheme {
-            ProxyScheme::Socks5 => "socks5h", // DNS via proxy
-            ProxyScheme::Http => "http",
-            ProxyScheme::Https => "https",
-        };
-        let proxy_url = if p.username.is_empty() && p.password.is_empty() {
-            format!("{scheme}://{}:{}", p.host, p.port)
-        } else {
-            let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
-            format!(
-                "{scheme}://{}:{}@{}:{}",
-                enc(&p.username),
-                enc(&p.password),
-                p.host,
-                p.port
-            )
-        };
-        builder = builder.proxy(reqwest::Proxy::all(&proxy_url).context("bad proxy URL")?);
-        // An https proxy: TLS to it checked as its probe checks it; the site keeps the public roots.
-        builder = p.tls_for_reqwest(builder)?;
+/// Build the reqwest proxy URL with RFC 3986 percent-encoding (`%20` for space, never `+`).
+pub(crate) fn proxy_url_for_reqwest(p: &ParsedProxy) -> String {
+    let scheme = match p.scheme {
+        ProxyScheme::Socks5 => "socks5h", // DNS via proxy
+        ProxyScheme::Http => "http",
+        ProxyScheme::Https => "https",
+    };
+    if p.username.is_empty() && p.password.is_empty() {
+        format!("{scheme}://{}:{}", p.host, p.port)
     } else {
-        builder = builder.no_proxy();
+        format!(
+            "{scheme}://{}:{}@{}:{}",
+            crate::proxy::percent_encode_userinfo(&p.username),
+            crate::proxy::percent_encode_userinfo(&p.password),
+            p.host,
+            p.port
+        )
     }
+}
 
-    let body: Value = builder.build()?.get(url).send().await?.json().await?;
-
+fn parse_provider_body(provider: &str, body: &Value) -> Result<GeoInfo> {
     let s = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let f = |k: &str| body.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-    Ok(match provider {
+    if body.get("error").and_then(|v| v.as_bool()) == Some(true)
+        || body.get("success").and_then(|v| v.as_bool()) == Some(false)
+    {
+        let why = body
+            .get("reason")
+            .or_else(|| body.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("refused");
+        return Err(anyhow!("{provider}: {why}"));
+    }
+
+    let info = match provider {
         "ip-api.com" => {
             if s("status") == "fail" {
                 return Err(anyhow!("ip-api.com: {}", s("message")));
@@ -121,11 +138,142 @@ pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Resul
             provider: provider.into(),
         },
         _ => GeoInfo {
-            ip: s("query"),
+            ip: {
+                let q = s("query");
+                if q.is_empty() { s("ip") } else { q }
+            },
             country: s("country"),
-            country_code: s("countryCode"),
+            country_code: {
+                let cc = s("countryCode");
+                if cc.is_empty() { s("country_code") } else { cc }
+            },
+            timezone: s("timezone"),
             provider: provider.into(),
             ..Default::default()
         },
-    })
+    };
+    if info.ip.trim().is_empty() {
+        return Err(anyhow!("{provider}: answered without an IP"));
+    }
+    Ok(info)
+}
+
+async fn geo_check_one(client: &reqwest::Client, provider: &str, url: &str) -> Result<GeoInfo> {
+    let body: Value = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_provider_body(provider, &body)
+}
+
+fn is_proxy_tls_refusal(err: &anyhow::Error, proxy: Option<&ParsedProxy>, url: &str) -> bool {
+    if !proxy.is_some_and(|p| p.scheme == ProxyScheme::Https) {
+        return false;
+    }
+    if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<crate::proxy_tls::VerifyError>().is_some())
+    {
+        return true;
+    }
+    if url.starts_with("http://")
+        && err
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|re| re.is_connect())
+    {
+        return true;
+    }
+    let chain = format!("{err:#}");
+    chain.contains("certificate of the proxy:")
+        || chain.contains("intermediate generation ")
+        || chain.contains("intermediate without a generation")
+}
+
+/// Probe the geo `proxy` exits at, or direct geo when `proxy` is `None`.
+/// Tries `provider` first, then falls back through the remaining HTTPS
+/// providers (`ipapi.co`, `ipwho.is`) — matching launcher `geo_check_via`.
+pub async fn geo_check_via(proxy: Option<&ParsedProxy>, provider: &str) -> Result<GeoInfo> {
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8));
+    if let Some(p) = proxy {
+        let proxy_url = proxy_url_for_reqwest(p);
+        builder = builder.proxy(reqwest::Proxy::all(&proxy_url).context("bad proxy URL")?);
+        // An https proxy: TLS to it checked as its probe checks it; the site keeps the public roots.
+        builder = p.tls_for_reqwest(builder)?;
+    } else {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
+
+    let mut failures = Vec::new();
+    for p in provider_chain(provider) {
+        let url = url_for(&p);
+        match geo_check_one(&client, &p, url).await {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                if is_proxy_tls_refusal(&e, proxy, url) {
+                    return Err(e);
+                }
+                failures.push(format!("{p}: {e:#}"));
+            }
+        }
+    }
+    Err(anyhow!("every geo source failed — {}", failures.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::parse_proxy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn proxy_url_percent_encodes_space_as_percent20_never_plus() {
+        let p = parse_proxy("socks5://user%20name:pass%20with%2Ccomma%2Bplus@127.0.0.1:1080").unwrap();
+        let url = proxy_url_for_reqwest(&p);
+        assert_eq!(url, "socks5h://user%20name:pass%20with%2Ccomma%2Bplus@127.0.0.1:1080");
+        assert!(!url.contains('+'), "must encode space as %20, not +: {url}");
+    }
+
+    #[test]
+    fn provider_chain_includes_https_fallbacks() {
+        assert_eq!(provider_chain("ip-api.com"), vec!["ip-api.com", "ipapi.co", "ipwho.is"]);
+        assert_eq!(provider_chain("ipapi.co"), vec!["ipapi.co", "ip-api.com", "ipwho.is"]);
+        assert_eq!(provider_chain(""), vec!["ip-api.com", "ipapi.co", "ipwho.is"]);
+    }
+
+    #[tokio::test]
+    async fn geo_check_one_rejects_quota_errors_and_empty_ip_and_accepts_ipwho() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = vec![
+            r#"{"status":"fail","message":"quota"}"#,
+            r#"{"error":true,"reason":"RateLimited"}"#,
+            r#"{"success":true,"ip":"198.51.100.7","country":"Germany","country_code":"DE","region":"Berlin","city":"Berlin","connection":{"isp":"ExampleNet"},"timezone":{"id":"Europe/Berlin"},"latitude":52.52,"longitude":13.4}"#,
+        ];
+        tokio::spawn(async move {
+            for body in bodies {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{port}/");
+        assert!(geo_check_one(&client, "ip-api.com", &base).await.is_err());
+        assert!(geo_check_one(&client, "ipapi.co", &base).await.is_err());
+        let ok = geo_check_one(&client, "ipwho.is", &base).await.unwrap();
+        assert_eq!(ok.provider, "ipwho.is");
+        assert_eq!(ok.ip, "198.51.100.7");
+        assert_eq!(ok.timezone, "Europe/Berlin");
+        assert_eq!(ok.country_code, "DE");
+    }
 }

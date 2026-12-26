@@ -17,18 +17,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
-import { hasAutoFields, resolveAutoFields } from "./autoResolve.js";
+import { alignSpeechDefaultVoice, hasAutoFields, resolveAutoFields } from "./autoResolve.js";
 import { geoCheckVia, type GeoInfo } from "./geo.js";
 import { Profile, userDataDir, adoptLibraryFields, applyAppleWebGpuFeatures, applyChromeBrand, applyEngineVersion, applyRealGpu } from "./profile.js";
 import { checksProxyRoots } from "./engineCaps.js";
 import { parseProxy, probeProxy, proxyTlsArgs, proxyToArg, proxyViaTls, udpReach, type ParsedProxy } from "./proxy.js";
 import { settlePlatformVersion } from "./randomize.js";
-import { waitProfileReleased, type Runtime } from "./runtime.js";
+import { defaultLauncherConfigDir, waitProfileReleased, type Runtime } from "./runtime.js";
 import { applyScreenStrategy, defaultScreenModeFor, realScreenWindowSize, type ScreenStrategy } from "./screen.js";
-import { ensureWidevine, harvestWidevine, installWidevine } from "./widevine.js";
+import { ensureWidevine, harvestWidevine, installWidevine, seedWidevineFromLauncher } from "./widevine.js";
 
 export type WebRtcMode   = "auto" | "block" | "tcp_only";
 /** Legacy alias retained for back-compat; prefer `ScreenStrategy`. */
@@ -101,6 +101,111 @@ function applyNoiseSeeds(config: Record<string, unknown>, id: string): void {
   }
 }
 
+/**
+ * The profile config as the engine reads it, mirroring `engine_config()` in
+ * `src-tauri/src/launch.rs`: strips `_meta`, and strips `ui_language` unless
+ * explicitly `"profile"`. Returns a shallow copy without mutating `config`.
+ */
+export function engineConfig(config: Record<string, unknown>): Record<string, unknown> {
+  const raw: Record<string, unknown> = { ...config };
+  delete raw["_meta"];
+  if (raw["ui_language"] !== "profile") {
+    delete raw["ui_language"];
+  }
+  return raw;
+}
+
+/** Chromium/Dawn GPU shader cache subdirs relative to `<udd>`, matching `gpu_caps.rs`. */
+export const SHADER_CACHE_SUBDIRS: readonly string[] = [
+  "GPUPersistentCache",
+  "Default/DawnWebGPUCache",
+  "Default/DawnGraphiteCache",
+  "Default/GPUCache",
+];
+
+export const SHADER_CACHE_META_FILE = "meta.json";
+
+function isOsLitter(name: string): boolean {
+  return name.startsWith("._") || name === ".DS_Store" || name === "Thumbs.db" || name === "desktop.ini";
+}
+
+function copyTree(src: string, dst: string): void {
+  mkdirSync(dst, { recursive: true });
+  for (const name of readdirSync(src)) {
+    if (isOsLitter(name)) continue;
+    const from = join(src, name);
+    const to = join(dst, name);
+    const st = lstatSync(from);
+    if (st.isDirectory()) {
+      copyTree(from, to);
+    } else if (st.isSymbolicLink()) {
+      const target = resolve(dirname(from), readlinkSync(from));
+      if (statSync(target).isDirectory()) copyTree(target, to);
+      else copyFileSync(target, to);
+    } else if (st.isFile()) {
+      copyFileSync(from, to);
+    }
+  }
+}
+
+/**
+ * Seed missing GPU/Dawn shader cache subdirs from `cacheDir` into `<udd>` when
+ * `meta.json` matches `(engineVersion, engineBuild)`. Never overwrites an
+ * existing subdir in `<udd>`. Returns the number of subdirs seeded (fail-soft).
+ */
+export function prewarmGpuShaderCacheFrom(
+  cacheDir: string,
+  udd: string,
+  engineVersion: string,
+  engineBuild: string,
+): number {
+  try {
+    if (!existsSync(cacheDir)) return 0;
+    const metaPath = join(cacheDir, SHADER_CACHE_META_FILE);
+    if (!existsSync(metaPath)) return 0;
+    const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+    if (meta["engine_version"] !== engineVersion || meta["engine_build"] !== engineBuild) {
+      return 0;
+    }
+    let seeded = 0;
+    for (const rel of SHADER_CACHE_SUBDIRS) {
+      const segs = rel.split("/");
+      const src = join(cacheDir, ...segs);
+      try {
+        if (!statSync(src).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const dst = join(udd, ...segs);
+      if (existsSync(dst)) continue;
+      try {
+        mkdirSync(dirname(dst), { recursive: true });
+        copyTree(src, dst);
+        seeded += 1;
+      } catch {
+        try { rmSync(dst, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    }
+    return seeded;
+  } catch {
+    return 0;
+  }
+}
+
+/** Fail-soft pre-warm from the first matching GPU shader cache dir (SDK or launcher). */
+export function prewarmGpuShaderCache(
+  udd: string,
+  engineVersion: string,
+  engineBuild: string,
+  cacheDirs: readonly string[],
+): number {
+  for (const dir of cacheDirs) {
+    const n = prewarmGpuShaderCacheFrom(dir, udd, engineVersion, engineBuild);
+    if (n > 0) return n;
+  }
+  return 0;
+}
+
 export interface LaunchOptions {
   proxy?: string;
   cdp?: boolean;
@@ -113,6 +218,8 @@ export interface LaunchOptions {
   androidMedia?: boolean;
   /** No profile name in the address bar and the window title. */
   hideProfileName?: boolean;
+  /** Virtual camera switch (`--shardx-camera`). Enabled by default matching the launcher; pass `false` to opt out. */
+  camera?: boolean;
   /** Pass through the host's real GPU (strip spoofed webgl/webgpu and keep WebGPU enabled). */
   realGpu?: boolean;
   env?: Record<string, string>;
@@ -147,6 +254,30 @@ export interface BuildLaunchArgsInput {
   x11?: boolean;
 }
 
+/** Merge a feature into the final `--disable-features=...` switch so operator
+ *  `extraArgs` cannot clobber `--disable-features=WebGPUService` (Chromium only
+ *  honors the last `--disable-features` flag). */
+function mergeDisableFeature(argv: string[], feature: string): void {
+  let idx = -1;
+  for (let i = argv.length - 1; i >= 0; i--) {
+    if (argv[i].startsWith("--disable-features=")) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    argv.push(`--disable-features=${feature}`);
+    return;
+  }
+  const existing = argv[idx]
+    .slice("--disable-features=".length)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!existing.includes(feature)) existing.push(feature);
+  argv[idx] = `--disable-features=${existing.join(",")}`;
+}
+
 /** Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`. */
 export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
   const { profile, fpFile, udd, opts, useRealScreen, useRealGpu } = input;
@@ -156,10 +287,9 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
     `--user-data-dir=${udd}`,
     "--no-first-run",
   ];
-  // A Linux profile keeps navigator.gpu and answers the adapter request with
-  // nothing, as Chrome on Linux does; realGpu keeps real host WebGPU enabled.
-  if (!useRealGpu && !profile.hasWebGPU && !profile.claimsLinuxDesktop) {
-    argv.push("--disable-features=WebGPU");
+  const disableWebGpu = !useRealGpu && !profile.hasWebGPU && !profile.claimsLinuxDesktop;
+  if (opts.camera !== false) {
+    argv.push("--shardx-camera");
   }
   if (opts.androidMedia && profile.claimsMobile) {
     argv.push("--shardx-android-media");
@@ -200,8 +330,10 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
     // goes through. Without it `Motion.createPointer` comes back as "wasn't
     // found": the domain is absent from Schema.getDomains and
     // /json/protocol rather than merely disabled, which is what keeps it
-    // free when nobody uses it. The launcher passes the same flag.
-    argv.push("--remote-debugging-port=0", "--remote-allow-origins=*", "--shardx-automation");
+    // free when nobody uses it. `--remote-allow-origins=*` is intentionally
+    // omitted so web pages cannot connect cross-origin to the ephemeral CDP port
+    // while local CDP clients (no Origin header) still connect cleanly.
+    argv.push("--remote-debugging-port=0", "--shardx-automation");
   }
   if (opts.headless) {
     argv.push("--headless=new");
@@ -214,6 +346,14 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
     argv.push("--ozone-platform=x11");
   }
   if (extra.length) argv.push(...extra);
+  // A Linux profile keeps navigator.gpu and answers the adapter request with
+  // nothing, as Chrome on Linux does; realGpu keeps real host WebGPU enabled.
+  // Chromium 159 honors `--disable-features=WebGPUService` (makes requestAdapter()
+  // return null while preserving WebGL). Merged after `extraArgs` so an
+  // operator `--disable-features=...` flag never overrides `WebGPUService`.
+  if (disableWebGpu) {
+    mergeDisableFeature(argv, "WebGPUService");
+  }
   return argv;
 }
 
@@ -358,17 +498,30 @@ export class Browser {
     if (profile.claimsMobile) applyChromeBrand(profile.config);
     const useRealGpu = Boolean(opts.realGpu) || profile.usesRealGpu;
     if (useRealGpu) applyRealGpu(profile.config);
+    alignSpeechDefaultVoice(profile.config);
     applyNoiseSeeds(profile.config, profile.id);
     const fpFile = join(udd, "fingerprint.json");
-    writeFileSync(fpFile, JSON.stringify(profile.config));
+    writeFileSync(fpFile, JSON.stringify(engineConfig(profile.config)));
 
     // Widevine from Google before the first start, through this profile's proxy:
-    // Chrome ships with its CDM and this engine does not.
+    // Chrome ships with its CDM and this engine does not. Fail-soft seed from
+    // the launcher's shared cache first if present.
     const cdm = this.runtime.widevineCacheDir;
+    const launcherCdm = join(defaultLauncherConfigDir(), "widevine-cdm");
+    seedWidevineFromLauncher(cdm, launcherCdm);
     await ensureWidevine(cdm, this.runtime.chromiumVersion, route);
     // Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
     try { harvestWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine harvest skipped: ${(e as Error).message}`); }
-    try { installWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine not put in place: ${(e as Error).message}`); }
+    let widevineInstalled: string | undefined;
+    try { widevineInstalled = installWidevine(cdm, udd); } catch (e) { console.warn(`[shardx] Widevine not put in place: ${(e as Error).message}`); }
+    if (!widevineInstalled) {
+      try { installWidevine(launcherCdm, udd); } catch { /* fail-soft */ }
+    }
+    // Fail-soft GPU/Dawn shader cache pre-warm if harvested by SDK or launcher.
+    prewarmGpuShaderCache(udd, this.runtime.chromiumVersion, this.runtime.engineBuild, [
+      this.runtime.gpuShaderCacheDir,
+      join(defaultLauncherConfigDir(), "gpu-shader-cache"),
+    ]);
 
     let webrtcPublicIp: string | undefined;
     if (webrtcMode === "tcp_only") {

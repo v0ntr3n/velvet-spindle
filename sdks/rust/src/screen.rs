@@ -24,7 +24,7 @@ pub enum ScreenStrategy {
 /// Default screen mode for a `navigator.platform`, matching the launcher. A phone
 /// keeps its own screen whatever its platform says: [`apply_screen_strategy`] leaves it.
 pub fn default_screen_mode_for(platform: &str) -> ScreenStrategy {
-    match platform {
+    match crate::randomize::normalize_platform(platform) {
         "macOS" => ScreenStrategy::CapToHost,
         "Windows" | "Linux" => ScreenStrategy::UseHost,
         _ => ScreenStrategy::Profile,

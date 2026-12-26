@@ -1,15 +1,17 @@
 """Minimal stdlib-only stealth CDP client (RFC 6455 over plain TCP sockets).
 
-Enables ONLY `Page` and `DOM` — never `Runtime.enable`, `Network.enable`,
+Enables ONLY `Page` persistently — never `Runtime.enable`, `Network.enable`,
 `Performance.enable`, `Log.enable`, or `Target.setAutoAttach(waitForDebuggerOnStart=True)`.
 
-Unlike Patchright (which enables `Network.enable`, causing a ~4.7x WebSocket
-timing spike on anti-bot probes), this stays indistinguishable from zero-CDP
-while still driving navigation, DOM inspection, and `Motion.*` commands.
+`DOM.enable` (InspectorDOMAgent) is NEVER held open across idle browsing because
+leaving it active slows DOM mutations 2.5x–5x (flagged by anti.bot `st-aut = 90`).
+Instead, `DOM.*` commands and `with cdp.dom():` scopes enable `DOM` only for the
+duration of the query and immediately call `DOM.disable` in `finally`.
 """
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -17,13 +19,13 @@ import socket
 import struct
 import time
 import urllib.parse
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 class StealthCdp:
-    """Minimal stealth CDP client enabling only `Page` and `DOM`."""
+    """Minimal stealth CDP client enabling only `Page` persistently and scoping `DOM`."""
 
     def __init__(self, sock: socket.socket, buf: bytearray, timeout: float = 30.0) -> None:
         self._sock = sock
@@ -32,11 +34,14 @@ class StealthCdp:
         self._next_id = 0
         self._session_id: Optional[str] = None
         self._closed = False
+        self._dom_depth = 0
+        self._manual_dom_enabled = False
 
     @classmethod
     def connect(cls, cdp_url: str, *, timeout: float = 30.0) -> "StealthCdp":
         """Connect to a browser-level (`/devtools/browser/...`) or page-level
-        (`/devtools/page/...`) CDP WebSocket URL and enable only `Page` and `DOM`."""
+        (`/devtools/page/...`) CDP WebSocket URL and enable only `Page`
+        persistently (`DOM` is enabled strictly on demand and disabled right after)."""
         u = urllib.parse.urlparse(cdp_url)
         if u.scheme != "ws":
             raise ValueError(f"StealthCdp only supports ws:// URLs, got {cdp_url!r}")
@@ -117,9 +122,9 @@ class StealthCdp:
                     raise RuntimeError("Target.attachToTarget returned no sessionId")
                 client._session_id = sid
 
-            # Enable ONLY Page and DOM — never Runtime.enable or Network.enable.
+            # Enable ONLY Page persistently — never Runtime.enable, Network.enable,
+            # or persistent DOM.enable (which causes 2.5x–5x DOM mutation slowdown).
             client._raw_send("Page.enable", {}, session_id=client._session_id, timeout=timeout)
-            client._raw_send("DOM.enable", {}, session_id=client._session_id, timeout=timeout)
             return client
         except Exception:
             try:
@@ -137,14 +142,49 @@ class StealthCdp:
         """Navigate the active page to `url` via `Page.navigate`."""
         return self.send("Page.navigate", {"url": url})
 
+    @contextmanager
+    def dom(self) -> Iterator["StealthCdp"]:
+        """Context manager scoping `DOM.enable` -> DOM operations -> `DOM.disable`
+        so multi-step DOM queries (`DOM.getDocument`, `DOM.querySelector`,
+        `DOM.getBoxModel`) share valid `nodeId`s while always disabling `DOM`
+        in `finally` (even on exception)."""
+        should_toggle = self._dom_depth == 0 and not self._manual_dom_enabled
+        if should_toggle:
+            self._raw_send("DOM.enable", {}, session_id=self._session_id, timeout=self._timeout)
+        self._dom_depth += 1
+        try:
+            yield self
+        finally:
+            self._dom_depth -= 1
+            if self._dom_depth == 0 and not self._manual_dom_enabled:
+                try:
+                    self._raw_send("DOM.disable", {}, session_id=self._session_id, timeout=self._timeout)
+                except Exception:
+                    pass
+
     def send(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Send an arbitrary CDP command and return its `result` dict.
 
         Browser-level `Browser.*` and `Target.*` commands omit `sessionId`;
         page-level commands (including `Page.*`, `DOM.*`, `Motion.*`) include it.
+
+        Single `DOM.*` commands outside a `with cdp.dom():` scope are
+        automatically wrapped in `DOM.enable` -> command -> `DOM.disable`
+        (in `finally`) so `InspectorDOMAgent` is never left active.
         """
+        payload = {} if params is None else params
+        if method == "DOM.enable":
+            res = self._raw_send(method, payload, session_id=self._session_id, timeout=self._timeout)
+            self._manual_dom_enabled = True
+            return res
+        if method == "DOM.disable":
+            self._manual_dom_enabled = False
+            return self._raw_send(method, payload, session_id=self._session_id, timeout=self._timeout)
+        if method.startswith("DOM.") and self._dom_depth == 0 and not self._manual_dom_enabled:
+            with self.dom():
+                return self._raw_send(method, payload, session_id=self._session_id, timeout=self._timeout)
         sid = None if (method.startswith("Browser.") or method.startswith("Target.")) else self._session_id
-        return self._raw_send(method, {} if params is None else params, session_id=sid, timeout=self._timeout)
+        return self._raw_send(method, payload, session_id=sid, timeout=self._timeout)
 
     def close(self) -> None:
         """Request `Browser.close` (best-effort) and close the underlying WebSocket."""

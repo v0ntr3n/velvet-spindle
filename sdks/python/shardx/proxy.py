@@ -257,46 +257,145 @@ def probe_udp_reach(proxy: ParsedProxy, timeout: float = 6.0, both: bool = True)
     return reach if reach.ms is not None else UdpReach(error="no UDP came back through the SOCKS5 relay")
 
 
+def _unwrap_mapped_ipv4(ip: str) -> str:
+    """Unwrap IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4` -> `1.2.3.4`)."""
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        return ip.strip()
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def is_reachable_relay_ip(ip: str) -> bool:
+    """True when `ip` is a publicly routable relay address (not unspecified,
+    loopback, RFC1918 private, link-local, or IPv6 unique-local).
+    Mirrors `reachable` in `src-tauri/src/space/local/proxy.rs`."""
+    try:
+        addr = ipaddress.ip_address(_unwrap_mapped_ipv4(ip))
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address):
+        if addr.is_unspecified or addr.is_loopback or addr.is_link_local:
+            return False
+        # Explicitly reject RFC1918 (10/8, 172.16/12, 192.168/16) even across Python versions.
+        o0, o1 = addr.packed[0], addr.packed[1]
+        if o0 == 0 or o0 == 10 or o0 == 127:
+            return False
+        if o0 == 172 and 16 <= o1 <= 31:
+            return False
+        if o0 == 192 and o1 == 168:
+            return False
+        if o0 == 169 and o1 == 254:
+            return False
+        return True
+    # IPv6: reject unspecified, loopback, unique-local (fc00::/7), link-local (fe80::/10).
+    if addr.is_unspecified or addr.is_loopback or addr.is_link_local:
+        return False
+    if (addr.packed[0] & 0xFE) == 0xFC:
+        return False
+    return True
+
+
+def resolve_socks5_bind_host(
+    atyp: int,
+    raw_addr: bytes,
+    peer_ip: str,
+    lookup=None,
+) -> Optional[str]:
+    """Resolve a SOCKS5 `UDP_ASSOCIATE` reply's `(atyp, raw_addr)` into a
+    reachable UDP relay host. Replaces unspecified / loopback / RFC1918 /
+    link-local `BND.ADDR` with `peer_ip`, and handles `ATYP=0x03` domains."""
+    peer = _unwrap_mapped_ipv4(peer_ip)
+    if atyp == 0x01 and len(raw_addr) == 4:
+        ip = ".".join(str(b) for b in raw_addr)
+        return ip if is_reachable_relay_ip(ip) else peer
+    if atyp == 0x04 and len(raw_addr) == 16:
+        ip = _unwrap_mapped_ipv4(socket.inet_ntop(socket.AF_INET6, raw_addr))
+        return ip if is_reachable_relay_ip(ip) else peer
+    if atyp == 0x03:
+        name = raw_addr.decode("utf-8", errors="replace").strip()
+        if not name:
+            return peer
+        try:
+            ipaddress.ip_address(name)
+            norm = _unwrap_mapped_ipv4(name)
+            return norm if is_reachable_relay_ip(norm) else peer
+        except ValueError:
+            pass
+        try:
+            if lookup is not None:
+                ips = list(lookup(name))
+            else:
+                infos = socket.getaddrinfo(name, None, type=socket.SOCK_DGRAM)
+                ips = [info[4][0] for info in infos]
+            for cand in ips:
+                norm = _unwrap_mapped_ipv4(cand)
+                if is_reachable_relay_ip(norm):
+                    return norm
+        except OSError:
+            pass
+        return peer
+    return None
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def _probe_socks5(proxy: ParsedProxy, timeout: float, both: bool) -> UdpReach:
     started = time.monotonic()
     tcp = None
     try:
         tcp = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+        tcp.settimeout(timeout)
 
         # Greet: ver=5, nmethods=2, methods=[0x00 no-auth, 0x02 user/pass]
         tcp.sendall(bytes([0x05, 0x02, 0x00, 0x02]))
-        g = tcp.recv(2)
-        if len(g) < 2 or g[0] != 0x05:
+        g = _recv_exact(tcp, 2)
+        if g[0] != 0x05:
             return UdpReach()
         if g[1] == 0x02:
-            if not (proxy.username and proxy.password):
+            if not (proxy.username or proxy.password):
                 return UdpReach()
-            u = proxy.username.encode()
-            p = proxy.password.encode()
+            u = (proxy.username or "").encode()
+            p = (proxy.password or "").encode()
+            if len(u) > 255 or len(p) > 255:
+                return UdpReach()
             tcp.sendall(bytes([0x01, len(u)]) + u + bytes([len(p)]) + p)
-            a = tcp.recv(2)
-            if len(a) < 2 or a[1] != 0x00:
+            a = _recv_exact(tcp, 2)
+            if a[1] != 0x00:
                 return UdpReach()
         elif g[1] != 0x00:
             return UdpReach()
 
         # UDP_ASSOCIATE: ver=5, cmd=3, rsv=0, atyp=1, BND=0.0.0.0:0
         tcp.sendall(bytes([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
-        r = tcp.recv(64)
-        if len(r) < 10 or r[1] != 0x00:
+        hdr = _recv_exact(tcp, 4)
+        if hdr[1] != 0x00:
             return UdpReach()
 
-        atyp = r[3]
+        atyp = hdr[3]
         if atyp == 0x01:
-            relay_ip = ".".join(str(b) for b in r[4:8])
-            relay_port = struct.unpack("!H", r[8:10])[0]
-        elif atyp == 0x04 and len(r) >= 22:
-            relay_ip = socket.inet_ntop(socket.AF_INET6, r[4:20])
-            relay_port = struct.unpack("!H", r[20:22])[0]
+            raw_addr = _recv_exact(tcp, 4)
+        elif atyp == 0x04:
+            raw_addr = _recv_exact(tcp, 16)
+        elif atyp == 0x03:
+            dlen = _recv_exact(tcp, 1)[0]
+            raw_addr = _recv_exact(tcp, dlen)
         else:
             return UdpReach()
-        if relay_ip in ("0.0.0.0", "::"):
-            relay_ip = tcp.getpeername()[0]
+        relay_port = struct.unpack("!H", _recv_exact(tcp, 2))[0]
+        relay_ip = resolve_socks5_bind_host(atyp, raw_addr, tcp.getpeername()[0])
+        if not relay_ip:
+            return UdpReach()
 
         fam = socket.AF_INET6 if ":" in relay_ip else socket.AF_INET
         udp = socket.socket(fam, socket.SOCK_DGRAM)
@@ -305,7 +404,7 @@ def _probe_socks5(proxy: ParsedProxy, timeout: float, both: bool) -> UdpReach:
         finally:
             udp.close()
         return UdpReach(v4_ms=got.get(False), v6_ms=got.get(True))
-    except (OSError, socket.timeout):
+    except (OSError, EOFError, socket.timeout):
         return UdpReach()
     finally:
         if tcp is not None:

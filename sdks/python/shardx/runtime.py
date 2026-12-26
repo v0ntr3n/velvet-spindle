@@ -44,6 +44,31 @@ def _default_cache_dir() -> Path:
         return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "shardx-sdk"
     return Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "shardx-sdk"
 
+
+def default_launcher_config_dir() -> Path:
+    """Where ShardBrowser Launcher keeps its config and shared caches (`shardx-launcher`)."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "shardx-launcher"
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "shardx-launcher"
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "shardx-launcher"
+
+
+def _normalize_platform(platform_str: str) -> str:
+    """Normalize `navigator.platform` aliases ('Win32', 'MacIntel', 'Linux x86_64', etc.)."""
+    p = (platform_str or "").strip().lower()
+    if p.startswith("android") or p.startswith("linux arm"):
+        return "Android"
+    if p.startswith("linux") or p.startswith("x11"):
+        return "Linux"
+    if p.startswith("win"):
+        return "Windows"
+    if p.startswith("mac") or p in ("darwin", "osx"):
+        return "macOS"
+    return ""
+
 RUNTIME_DIR = _default_cache_dir()
 
 
@@ -243,7 +268,13 @@ def _claims_windows10(config: dict) -> bool:
     ch = config.get("client_hints") if isinstance(config.get("client_hints"), dict) else {}
     v = next((x for x in (ch.get("platform_version"), nav.get("platform_version")) if isinstance(x, str) and x), "")
     head = v.split(".")[0]
-    return nav.get("platform") == "Windows" and bool(re.fullmatch(r"\d+", head, re.ASCII)) and int(head) < 13
+    raw_plat = nav.get("platform")
+    return (
+        isinstance(raw_plat, str)
+        and _normalize_platform(raw_plat) == "Windows"
+        and bool(re.fullmatch(r"\d+", head, re.ASCII))
+        and int(head) < 13
+    )
 
 
 def _adopt_webgpu_features(config: dict, w: dict, sw: dict) -> None:
@@ -588,6 +619,16 @@ class Runtime:
         return self.root / "widevine-cdm"
 
     @property
+    def gpu_shader_cache_dir(self) -> Path:
+        """Shared GPU/Dawn shader cache dir (if harvested by probe/launcher)."""
+        return self.root / "gpu-shader-cache"
+
+    @property
+    def engine_build(self) -> str:
+        """Installed engine build stamp (empty string if absent)."""
+        return self._installed_engine_build(self._load_manifest()) or ""
+
+    @property
     def fingerprints_dir(self) -> Path:
         d = self.root / "fingerprints"
         d.mkdir(parents=True, exist_ok=True)
@@ -627,7 +668,9 @@ class Runtime:
         """The build a profile of this platform reports instead of `chromium_version`, if any."""
         if mobile:
             return self._android_version
-        v = (self._desktop_versions or {}).get(platform)
+        versions = self._desktop_versions or {}
+        norm = _normalize_platform(platform)
+        v = versions.get(platform) or (versions.get(norm) if norm else None)
         return v if isinstance(v, str) and v else None
 
     @property

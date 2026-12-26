@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { claimsWindows10, isAndroidRelease, WINDOWS11_WEBGPU_FEATURES } from "./randomize.js";
+import { claimsWindows10, isAndroidRelease, normalizePlatform, WINDOWS11_WEBGPU_FEATURES } from "./randomize.js";
 import { RETIRED_TEMPLATES, type Runtime } from "./runtime.js";
 
 const NOISE_VECTORS = ["canvas", "webgl", "audio", "client_rects", "sensors", "fonts"] as const;
@@ -159,11 +159,14 @@ export class FingerprintLibrary {
   }
 
   *filter(opts: { platform?: string } = {}): Generator<string> {
+    const wantNorm = opts.platform ? normalizePlatform(opts.platform) : "";
     for (const id of this.ids()) {
       if (opts.platform) {
         try {
           const p = this.load(id);
-          if (!p.platform.toLowerCase().includes(opts.platform.toLowerCase())) continue;
+          const gotNorm = normalizePlatform(p.platform);
+          const sameOs = Boolean(wantNorm && gotNorm && wantNorm === gotNorm);
+          if (!sameOs && !p.platform.toLowerCase().includes(opts.platform.toLowerCase())) continue;
         } catch { continue; }
       }
       yield id;
