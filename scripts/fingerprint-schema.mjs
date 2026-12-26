@@ -1068,6 +1068,60 @@ export function validateTemplate(config, meta = {}) {
           );
         }
       }
+
+      // Cross-host speech safety: when voices[0] is local_service: true and the list
+      // also carries local_service: false cloud voices, ShardX drops foreign local
+      // voices on non-matching host OSes and assigns default=(index==0) to the first
+      // remaining remote voice. Ensure the first remote voice matches the profile's
+      // language (exact BCP-47 -> primary language -> en-US fallback) with is_default: false.
+      if (isPlainObject(voices[0]) && voices[0].local_service === true && isConcreteBcp47(navLang)) {
+        const firstRemoteIdx = voices.findIndex((v) => isPlainObject(v) && v.local_service === false);
+        if (firstRemoteIdx !== -1) {
+          const firstRemote = voices[firstRemoteIdx];
+          if (firstRemote.is_default !== false) {
+            err(
+              "speech-remote-first-default",
+              `First remote voice speech.voices[${firstRemoteIdx}] must have "is_default": false`,
+              `speech.voices[${firstRemoteIdx}].is_default`,
+            );
+          }
+          const remoteWithLang = voices.filter((v) => isPlainObject(v) && v.local_service === false && isNonEmptyString(v.lang));
+          if (isNonEmptyString(firstRemote.lang) && remoteWithLang.length > 0) {
+            const targetNorm = normalizeBcp47(navLang);
+            const targetPrimary = primaryLanguage(navLang);
+            const firstRemoteNorm = normalizeBcp47(firstRemote.lang);
+            const firstRemotePrimary = primaryLanguage(firstRemote.lang);
+
+            const hasExactRemote = remoteWithLang.some((v) => normalizeBcp47(v.lang) === targetNorm);
+            const hasPrimaryRemote = remoteWithLang.some((v) => primaryLanguage(v.lang) === targetPrimary);
+            const hasEnUsRemote = remoteWithLang.some((v) => normalizeBcp47(v.lang) === "en-us");
+
+            if (hasExactRemote) {
+              if (firstRemoteNorm !== targetNorm) {
+                err(
+                  "speech-remote-first-lang-mismatch",
+                  `First remote voice speech.voices[${firstRemoteIdx}].lang (${JSON.stringify(firstRemote.lang)}) must match exact navigator.language (${JSON.stringify(navLang)}) because an exact remote voice exists`,
+                  `speech.voices[${firstRemoteIdx}].lang`,
+                );
+              }
+            } else if (hasPrimaryRemote) {
+              if (firstRemotePrimary !== targetPrimary) {
+                err(
+                  "speech-remote-first-lang-mismatch",
+                  `First remote voice speech.voices[${firstRemoteIdx}].lang (${JSON.stringify(firstRemote.lang)}) primary language "${firstRemotePrimary}" must match navigator.language (${JSON.stringify(navLang)}) "${targetPrimary}"`,
+                  `speech.voices[${firstRemoteIdx}].lang`,
+                );
+              }
+            } else if (hasEnUsRemote && firstRemoteNorm !== "en-us") {
+              err(
+                "speech-remote-first-lang-mismatch",
+                `First remote voice speech.voices[${firstRemoteIdx}].lang (${JSON.stringify(firstRemote.lang)}) must fall back to "en-US" when no remote voice matches ${JSON.stringify(navLang)}`,
+                `speech.voices[${firstRemoteIdx}].lang`,
+              );
+            }
+          }
+        }
+      }
     }
   }
 
