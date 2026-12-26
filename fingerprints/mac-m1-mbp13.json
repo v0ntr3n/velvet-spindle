@@ -1371,6 +1371,12 @@
         "is_default": false
       },
       {
+        "name": "Google français",
+        "lang": "fr-FR",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -1403,12 +1409,6 @@
       {
         "name": "Google español de Estados Unidos",
         "lang": "es-US",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google français",
-        "lang": "fr-FR",
         "local_service": false,
         "is_default": false
       },

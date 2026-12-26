@@ -1370,6 +1370,12 @@
         "is_default": false
       },
       {
+        "name": "Google UK English Female",
+        "lang": "en-GB",
+        "local_service": false,
+        "is_default": false
+      },
+      {
         "name": "Google Deutsch",
         "lang": "de-DE",
         "local_service": false,
@@ -1378,12 +1384,6 @@
       {
         "name": "Google US English",
         "lang": "en-US",
-        "local_service": false,
-        "is_default": false
-      },
-      {
-        "name": "Google UK English Female",
-        "lang": "en-GB",
         "local_service": false,
         "is_default": false
       },
