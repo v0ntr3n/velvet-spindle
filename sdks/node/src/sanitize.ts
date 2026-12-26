@@ -5,6 +5,7 @@
 // profiles, third-party imports, or raw upstream templates) satisfies all
 // anti-bot / Chromium 159 invariants without breaking idempotency.
 import { alignSpeechDefaultVoice } from "./autoResolve.js";
+import { hostOsName } from "./host.js";
 import { acceptLanguageHeader, chromeLanguages } from "./languages.js";
 import { configClaimsLinuxDesktop, configClaimsMobile } from "./profile.js";
 import { dropWindows11WebGpuFeatures, normalizePlatform } from "./randomize.js";
@@ -139,7 +140,10 @@ function isDesktopAdrenoWebglExt(ext: unknown): boolean {
  * Mutates `config` in place to enforce all fingerprint integrity invariants.
  * Idempotent: returns `true` if any field was modified, `false` otherwise.
  */
-export function sanitizeFingerprintConfig(config: Record<string, unknown>): boolean {
+export function sanitizeFingerprintConfig(
+  config: Record<string, unknown>,
+  hostOs: string = hostOsName(),
+): boolean {
   if (!isObj(config)) return false;
   let changed = false;
   const mobile = isMobileOrAndroid(config);
@@ -281,18 +285,18 @@ export function sanitizeFingerprintConfig(config: Record<string, unknown>): bool
       if (rawLang.toLowerCase() === "auto") {
         nav["language"] = effectiveLang;
         try {
-          if (alignSpeechDefaultVoice(config)) changed = true;
+          if (alignSpeechDefaultVoice(config, hostOs)) changed = true;
         } finally {
           nav["language"] = rawLang;
         }
-      } else if (alignSpeechDefaultVoice(config)) {
+      } else if (alignSpeechDefaultVoice(config, hostOs)) {
         changed = true;
       }
     }
   }
 
   // Align speech voices whenever concrete navigator.language + voices exist.
-  if (alignSpeechDefaultVoice(config)) changed = true;
+  if (alignSpeechDefaultVoice(config, hostOs)) changed = true;
 
   // 4. Float32 DPR noise rounding (e.g. 2.549999952316284 -> 2.55; preserves exact 1.0625 / 2.625).
   const scr = config["screen"];

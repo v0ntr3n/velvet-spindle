@@ -126,7 +126,7 @@ pub fn fill_window_from_screen(cfg: &mut Value) -> bool {
 
 /// Fitted landscape window size for `--window-size=W,H` when `--shardx-real-screen`
 /// is passed. Uses `window.outer_width`/`outer_height`, falling back to
-/// `screen.avail_width` × `screen.avail_height - 1`.
+/// `screen.avail_width` × `screen.avail_height - 2` (`DESKTOP_OUTER_HEIGHT_MARGIN`).
 pub fn real_screen_window_size(cfg: &Value) -> Option<(i64, i64)> {
     if let Some(win) = cfg.get("window").and_then(|v| v.as_object()) {
         let (ow, oh) = (as_int(win.get("outer_width")), as_int(win.get("outer_height")));

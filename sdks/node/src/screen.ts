@@ -89,7 +89,7 @@ export function fillWindowFromScreen(cfg: Record<string, unknown>): boolean {
  * Fitted landscape window size for `--window-size=W,H` when `--shardx-real-screen`
  * is passed (which bypasses the engine's auto-applied `--window-size`). Uses
  * `window.outer_width`/`outer_height`, falling back to `screen.avail_width` ×
- * `screen.avail_height - 1`.
+ * `screen.avail_height - 2` (`DESKTOP_OUTER_HEIGHT_MARGIN`).
  */
 export function realScreenWindowSize(cfg: Record<string, unknown>): readonly [number, number] | null {
   const win = cfg["window"] as Record<string, unknown> | undefined;

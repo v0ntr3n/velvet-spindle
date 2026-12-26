@@ -14,9 +14,10 @@ use std::path::Path;
 use serde_json::json;
 use shardx::{
     align_speech_default_voice, build_launch_args, claims_windows10, default_screen_mode_for,
-    engine_config, host_locale_from, is_reachable_relay_ip, normalize_platform,
-    prewarm_gpu_shader_cache, prewarm_gpu_shader_cache_from, randomize_device_claims,
-    randomize_hardware, randomize_platform_version_for_host, seed_widevine_from_launcher,
+    engine_config, engine_config_for_host, host_locale_from, host_screen_scale, host_screen_size,
+    is_reachable_relay_ip, normalize_platform, prewarm_gpu_shader_cache,
+    prewarm_gpu_shader_cache_from, randomize_device_claims, randomize_hardware,
+    randomize_platform_version_for_host, seed_widevine_from_launcher,
     settle_platform_version_for_host, valid_iana_timezone, windows_tz_to_iana,
     BuildLaunchArgsInput, LaunchOptions, Profile, ScreenStrategy, WebRtcMode,
     WINDOWS11_WEBGPU_FEATURES,
@@ -347,4 +348,173 @@ fn widevine_launcher_seed_and_gpu_shader_cache_prewarm() {
     assert!(!udd.join("GPUPersistentCache").join("blob.bin").exists());
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn build_launch_args_never_emits_webrtc_public_ip() {
+    let win = Profile::new(json!({ "navigator": { "platform": "Windows" } }), Some("webrtc-1".into()));
+    let opts = LaunchOptions {
+        webrtc: Some(WebRtcMode::TcpOnly),
+        webrtc_public_ip: Some("203.0.113.42".into()),
+        ..Default::default()
+    };
+    let args = build_launch_args(&BuildLaunchArgsInput {
+        profile: &win,
+        fp_file: Path::new("/tmp/fp.json"),
+        udd: Path::new("/tmp/udd"),
+        opts: &opts,
+        use_real_screen: false,
+        use_real_gpu: false,
+        proxy_arg: Some("socks5://127.0.0.1:1080"),
+        proxy_tls_flags: &[],
+        quic_enabled: false,
+        webrtc_mode: WebRtcMode::TcpOnly,
+        webrtc_public_ip: Some("203.0.113.42"),
+        x11: false,
+    });
+    assert!(args.iter().any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+    assert!(args.iter().any(|a| a == "--shardx-webrtc-policy=tcp_only"));
+    assert!(args.iter().any(|a| a == "--disable-quic"));
+    assert!(!args.iter().any(|a| a.starts_with("--shardx-webrtc-public-ip")));
+}
+
+#[test]
+fn build_launch_args_force_device_scale_factor_and_override() {
+    let opts = LaunchOptions::default();
+    for (dpr, expected) in [
+        (json!(1), "--force-device-scale-factor=1"),
+        (json!(2.0), "--force-device-scale-factor=2"),
+        (json!(1.25), "--force-device-scale-factor=1.25"),
+        (json!(2.8125), "--force-device-scale-factor=2.8125"),
+    ] {
+        let p = Profile::new(
+            json!({
+                "navigator": { "platform": "Windows" },
+                "screen": { "width": 1920, "height": 1080, "device_pixel_ratio": dpr }
+            }),
+            Some("dpr".into()),
+        );
+        let args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &p,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(args.iter().any(|a| a == expected), "expected {expected} in {args:?}");
+    }
+
+    // Invalid or missing DPR omits the flag.
+    for screen in [
+        json!({ "width": 1920, "height": 1080 }),
+        json!({ "width": 1920, "height": 1080, "device_pixel_ratio": 0 }),
+        json!({ "width": 1920, "height": 1080, "device_pixel_ratio": -1.25 }),
+    ] {
+        let p = Profile::new(
+            json!({ "navigator": { "platform": "Windows" }, "screen": screen }),
+            Some("dpr-bad".into()),
+        );
+        let args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &p,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(!args.iter().any(|a| a.starts_with("--force-device-scale-factor")));
+    }
+
+    // Explicit extra_args override prevents duplicate flag.
+    let p = Profile::new(
+        json!({
+            "navigator": { "platform": "macOS" },
+            "screen": { "width": 1710, "height": 1112, "device_pixel_ratio": 2 }
+        }),
+        Some("dpr-override".into()),
+    );
+    for extra in [
+        vec!["--force-device-scale-factor=1.5".to_string()],
+        vec!["--force-device-scale-factor".to_string(), "1.5".to_string()],
+    ] {
+        let ov_opts = LaunchOptions { extra_args: extra, ..Default::default() };
+        let args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &p,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &ov_opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        let matches = args
+            .iter()
+            .filter(|a| *a == "--force-device-scale-factor" || a.starts_with("--force-device-scale-factor="))
+            .count();
+        assert_eq!(matches, 1);
+        assert!(!args.iter().any(|a| a == "--force-device-scale-factor=2"));
+    }
+}
+
+#[test]
+fn engine_config_same_os_media_devices_omission() {
+    let md = json!({ "audio_input_count": 1, "audio_output_count": 1, "video_input_count": 1 });
+
+    // Same-OS desktop without _meta.media_devices_custom omits media_devices without mutating source.
+    let win_same = json!({ "navigator": { "platform": "Win32" }, "media_devices": md });
+    let win_out = engine_config_for_host(&win_same, "Windows");
+    assert!(win_out.get("media_devices").is_none());
+    assert_eq!(win_same["media_devices"], md);
+
+    // Same-OS desktop with _meta.media_devices_custom: true preserves media_devices.
+    let win_custom = json!({
+        "_meta": { "media_devices_custom": true },
+        "navigator": { "platform": "Windows" },
+        "media_devices": md
+    });
+    let win_custom_out = engine_config_for_host(&win_custom, "Windows");
+    assert!(win_custom_out.get("_meta").is_none());
+    assert_eq!(win_custom_out["media_devices"], md);
+
+    // Cross-OS desktop preserves media_devices; same-OS macOS omits it.
+    let mac_profile = json!({ "navigator": { "platform": "MacIntel" }, "media_devices": md });
+    assert_eq!(engine_config_for_host(&mac_profile, "Windows")["media_devices"], md);
+    assert!(engine_config_for_host(&mac_profile, "macOS").get("media_devices").is_none());
+
+    // Mobile/Android preserves media_devices.
+    let android = json!({
+        "navigator": { "platform": "Linux armv81", "user_agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8)" },
+        "client_hints": { "mobile": true, "platform": "Android" },
+        "media_devices": md
+    });
+    assert_eq!(engine_config_for_host(&android, "Linux")["media_devices"], md);
+    assert_eq!(engine_config_for_host(&android, "Windows")["media_devices"], md);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_host_screen_size_and_scale() {
+    let scale = host_screen_scale().expect("host_screen_scale on Windows");
+    let (w, h) = host_screen_size().expect("host_screen_size on Windows");
+    println!("RUST_LIVE_HOST: {w}x{h} @ {scale}");
+    assert!(scale.is_finite() && scale > 0.0, "scale={scale}");
+    assert!(w > 0 && h > 0, "size={w}x{h}");
 }

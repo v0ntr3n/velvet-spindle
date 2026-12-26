@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::auto_resolve::{align_speech_default_voice, has_auto_fields, resolve_auto_fields};
-use crate::geo::{geo_check_via, GeoInfo};
-use crate::profile::{apply_real_gpu, user_data_dir, Profile};
+use crate::auto_resolve::{align_speech_default_voice, has_auto_fields, profile_os_name, resolve_auto_fields};
+use crate::geo::GeoInfo;
+use crate::host::host_os_name;
+use crate::profile::{apply_real_gpu, config_claims_mobile, user_data_dir, Profile};
 use crate::proxy::{parse_proxy, probe_proxy, proxy_tls_args, proxy_to_arg_tls, ParsedProxy, UdpReach};
+use crate::randomize::normalize_platform;
 use crate::runtime::{default_launcher_config_dir, Runtime};
-use crate::sanitize::sanitize_fingerprint_config;
+use crate::sanitize::{sanitize_fingerprint_config, sanitize_fingerprint_config_for_host};
 use crate::screen::{apply_screen_strategy, default_screen_mode_for, real_screen_window_size, ScreenStrategy};
 
 /// Whether `tz` is a valid concrete IANA timezone safe for child process `TZ` env.
@@ -124,18 +126,42 @@ fn apply_noise_seeds(config: &mut serde_json::Value, id: &str) {
 }
 
 /// The profile config as the engine reads it, mirroring `engine_config()` in
-/// `src-tauri/src/launch.rs`: strips `_meta`, strips `ui_language` unless
-/// explicitly `"profile"`, and runs [`sanitize_fingerprint_config`]. Returns a
-/// cloned `Value` without mutating `config`.
+/// `src-tauri/src/launch.rs`: strips `_meta`, omits `media_devices` on same-OS
+/// desktop launches unless `_meta.media_devices_custom == true` (so Chromium
+/// uses native OS enumeration), strips `ui_language` unless explicitly
+/// `"profile"`, and runs [`sanitize_fingerprint_config`]. Returns a cloned
+/// `Value` without mutating `config`.
 pub fn engine_config(config: &serde_json::Value) -> serde_json::Value {
+    engine_config_for_host(config, host_os_name())
+}
+
+/// Same as [`engine_config`] with an explicit `host_os` for deterministic
+/// same-OS vs cross-OS `media_devices` and speech voice behavior.
+pub fn engine_config_for_host(config: &serde_json::Value, host_os: &str) -> serde_json::Value {
     let mut raw = config.clone();
+    let media_devices_custom = raw
+        .get("_meta")
+        .and_then(|m| m.get("media_devices_custom"))
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    let profile_os = profile_os_name(&raw);
+    let norm_host_os = normalize_platform(host_os);
+    let is_mobile = config_claims_mobile(&raw) || profile_os == "Android";
     if let Some(obj) = raw.as_object_mut() {
         obj.remove("_meta");
+        if !is_mobile
+            && !profile_os.is_empty()
+            && !norm_host_os.is_empty()
+            && profile_os == norm_host_os
+            && !media_devices_custom
+        {
+            obj.remove("media_devices");
+        }
         if obj.get("ui_language").and_then(|v| v.as_str()) != Some("profile") {
             obj.remove("ui_language");
         }
     }
-    sanitize_fingerprint_config(&mut raw);
+    sanitize_fingerprint_config_for_host(&mut raw, host_os);
     raw
 }
 
@@ -365,6 +391,23 @@ fn merge_disable_feature(argv: &mut Vec<String>, feature: &str) {
     }
 }
 
+/// Format `screen.device_pixel_ratio` cleanly (e.g. `1`, `1.25`, `2`, `2.8125`) when finite and > 0.
+fn format_device_scale_factor(config: &serde_json::Value) -> Option<String> {
+    let dpr = config
+        .pointer("/screen/device_pixel_ratio")
+        .and_then(|v| v.as_f64())?;
+    if !dpr.is_finite() || dpr <= 0.0 {
+        return None;
+    }
+    let formatted = format!("{dpr:.6}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "0" || trimmed == "-0" {
+        Some(dpr.to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`.
 pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
     let profile = input.profile;
@@ -398,6 +441,17 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
             }
         }
     }
+    // Keep JS devicePixelRatio, ResizeObserver devicePixelContentBoxSize, and
+    // HTTP Accept-CH: DPR / Sec-CH-DPR consistent with the profile's DPR.
+    if !opts
+        .extra_args
+        .iter()
+        .any(|a| a == "--force-device-scale-factor" || a.starts_with("--force-device-scale-factor="))
+    {
+        if let Some(dpr) = format_device_scale_factor(&profile.config) {
+            argv.push(format!("--force-device-scale-factor={dpr}"));
+        }
+    }
     if let Some(proxy_arg) = input.proxy_arg {
         argv.push(format!("--proxy-server={proxy_arg}"));
         argv.extend(input.proxy_tls_flags.iter().cloned());
@@ -411,9 +465,9 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
         WebRtcMode::TcpOnly => {
             argv.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
             argv.push("--shardx-webrtc-policy=tcp_only".into());
-            if let Some(ip) = input.webrtc_public_ip {
-                argv.push(format!("--shardx-webrtc-public-ip={ip}"));
-            }
+            // `input.webrtc_public_ip` is intentionally ignored: emitting `--shardx-webrtc-public-ip`
+            // causes fabricated `srflx` ICE candidates for `.invalid` STUN hosts.
+            let _ = input.webrtc_public_ip;
         }
         WebRtcMode::Auto => {}
     }
@@ -692,25 +746,6 @@ impl Browser {
         } else {
             Vec::new()
         };
-        let webrtc_public_ip = if webrtc_mode == WebRtcMode::TcpOnly {
-            let mut ip = opts
-                .webrtc_public_ip
-                .clone()
-                .or_else(|| geo.as_ref().map(|g| g.ip.clone()).filter(|s| !s.is_empty()));
-            if ip.is_none() {
-                if let Some(p) = &route {
-                    if let Ok(g) = geo_check_via(Some(p), "ip-api.com").await {
-                        if !g.ip.is_empty() {
-                            ip = Some(g.ip);
-                        }
-                    }
-                }
-            }
-            ip
-        } else {
-            None
-        };
-
         let spawn_env = build_browser_env(&profile.config, &opts.env);
         let has_display = spawn_env
             .iter()
@@ -736,7 +771,7 @@ impl Browser {
             proxy_tls_flags: &proxy_tls_flags,
             quic_enabled,
             webrtc_mode,
-            webrtc_public_ip: webrtc_public_ip.as_deref(),
+            webrtc_public_ip: None,
             x11,
         });
 

@@ -16,6 +16,17 @@ import sys
 from typing import Optional, Tuple
 
 
+def host_os_name() -> str:
+    """Canonical host OS name (`"Windows" | "macOS" | "Linux" | ""`)."""
+    if sys.platform == "win32":
+        return "Windows"
+    if sys.platform == "darwin":
+        return "macOS"
+    if sys.platform.startswith("linux"):
+        return "Linux"
+    return ""
+
+
 def host_logical_cores() -> int:
     """Logical CPU count (SMT threads). Falls back to 8 if `os.cpu_count`
     returns `None` — same fallback the launcher uses."""
@@ -107,23 +118,66 @@ def _mac_screen_size() -> Optional[Tuple[int, int]]:
     return best
 
 
+def _enable_windows_dpi_awareness() -> None:
+    """Enable per-monitor v2 DPI awareness before querying Win32 metrics/DPI."""
+    import ctypes
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    try:
+        fn = user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.c_bool
+        if fn(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
+        return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _windows_dpi_scale() -> Optional[float]:
+    try:
+        import ctypes
+        _enable_windows_dpi_awareness()
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        dpi: Optional[float] = None
+        if hasattr(user32, "GetDpiForSystem"):
+            raw = float(user32.GetDpiForSystem())
+            if raw > 0:
+                dpi = raw
+        if dpi is None:
+            gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+            hdc = user32.GetDC(0)
+            if hdc:
+                try:
+                    raw = float(gdi32.GetDeviceCaps(hdc, 88))  # LOGPIXELSX
+                    if raw > 0:
+                        dpi = raw
+                finally:
+                    user32.ReleaseDC(0, hdc)
+        if dpi is not None:
+            return _round_scale(dpi / 96.0)
+    except Exception:
+        pass
+    return None
+
+
 def _windows_screen_size() -> Optional[Tuple[int, int]]:
     try:
         import ctypes
+        _enable_windows_dpi_awareness()
         user32 = ctypes.windll.user32   # type: ignore[attr-defined]
-        # Make per-monitor DPI aware so GetSystemMetrics returns physical px;
-        # silently ignored on older Windows.
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)   # type: ignore[attr-defined]
-        except Exception:
-            try:
-                user32.SetProcessDPIAware()
-            except Exception:
-                pass
-        w = int(user32.GetSystemMetrics(0))  # SM_CXSCREEN
-        h = int(user32.GetSystemMetrics(1))  # SM_CYSCREEN
-        if w > 0 and h > 0:
-            return (w, h)
+        phys_w = int(user32.GetSystemMetrics(0))  # SM_CXSCREEN
+        phys_h = int(user32.GetSystemMetrics(1))  # SM_CYSCREEN
+        if phys_w > 0 and phys_h > 0:
+            scale = _windows_dpi_scale() or 1.0
+            return (max(1, int(round(phys_w / scale))), max(1, int(round(phys_h / scale))))
     except Exception:
         return None
     return None
@@ -192,26 +246,9 @@ def _mac_screen_scale() -> Optional[float]:
 
 
 def _windows_screen_scale() -> Optional[float]:
-    try:
-        import ctypes
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        dpi = None
-        if hasattr(user32, "GetDpiForSystem"):
-            dpi = float(user32.GetDpiForSystem())
-        else:
-            gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
-            hdc = user32.GetDC(0)
-            if hdc:
-                try:
-                    dpi = float(gdi32.GetDeviceCaps(hdc, 88))  # LOGPIXELSX
-                finally:
-                    user32.ReleaseDC(0, hdc)
-        if dpi is not None:
-            s = _round_scale(dpi / 96.0)
-            if s is not None:
-                return s
-    except Exception:
-        pass
+    s = _windows_dpi_scale()
+    if s is not None:
+        return s
     return 1.0 if _windows_screen_size() is not None else None
 
 

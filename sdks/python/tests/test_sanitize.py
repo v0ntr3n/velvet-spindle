@@ -427,8 +427,8 @@ class SanitizeFingerprintTest(unittest.TestCase):
         self.assertEqual(src["webgpu"]["subgroupMinSize"], 0)
         self.assertIs(src["connection"]["save_data"], False)
 
-    def test_macos_remote_voice_block_promotion_and_idempotency(self):
-        # macOS-style list: Samantha [en-US] already at index 0 (local_service: True),
+    def test_macos_remote_voice_block_promotion_and_same_os_canonical_order(self):
+        # Cross-OS (macOS on Windows host): Samantha [en-US] already at index 0 (local_service: True),
         # but Google Deutsch [de-DE] sits first in the local_service: False remote block (#81).
         mac_en = {
             "navigator": {"platform": "macOS", "language": "en-US"},
@@ -442,7 +442,7 @@ class SanitizeFingerprintTest(unittest.TestCase):
                 ],
             },
         }
-        self.assertTrue(auto_resolve.align_speech_default_voice(mac_en))
+        self.assertTrue(auto_resolve.align_speech_default_voice(mac_en, host_os="Windows"))
         voices = mac_en["speech"]["voices"]
         self.assertEqual(voices[0]["name"], "Samantha")
         self.assertIs(voices[0]["is_default"], True)
@@ -450,9 +450,9 @@ class SanitizeFingerprintTest(unittest.TestCase):
         self.assertIs(voices[2]["local_service"], False)
         self.assertIs(voices[2]["is_default"], False)
         self.assertTrue(all(v["is_default"] is False for v in voices[1:]))
-        self.assertFalse(auto_resolve.align_speech_default_voice(mac_en))
+        self.assertFalse(auto_resolve.align_speech_default_voice(mac_en, host_os="Windows"))
 
-        # Unmatched remote locale (vi-VN) promotes en-US fallback to first remote slot.
+        # Unmatched remote locale (vi-VN) on cross-OS promotes en-US fallback to first remote slot.
         mac_vi = {
             "navigator": {"platform": "macOS", "language": "vi-VN"},
             "speech": {
@@ -463,12 +463,52 @@ class SanitizeFingerprintTest(unittest.TestCase):
                 ],
             },
         }
-        self.assertTrue(auto_resolve.align_speech_default_voice(mac_vi))
+        self.assertTrue(auto_resolve.align_speech_default_voice(mac_vi, host_os="Windows"))
         self.assertEqual(mac_vi["speech"]["voices"][0]["name"], "Linh")
         self.assertIs(mac_vi["speech"]["voices"][0]["is_default"], True)
         self.assertEqual(mac_vi["speech"]["voices"][1]["name"], "Google US English")
         self.assertIs(mac_vi["speech"]["voices"][1]["is_default"], False)
-        self.assertFalse(auto_resolve.align_speech_default_voice(mac_vi))
+        self.assertFalse(auto_resolve.align_speech_default_voice(mac_vi, host_os="Windows"))
+
+        # Same-OS (Windows profile on Windows host) with local_service=True at index 0:
+        # restores canonical Chrome remote Google voice order (Google Deutsch first, Google US English second, ...).
+        win_same_os = {
+            "navigator": {"platform": "Win32", "language": "ja-JP"},
+            "speech": {
+                "voices": [
+                    {"name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "local_service": True, "is_default": True},
+                    {"name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": True, "is_default": False},
+                    {"name": "Google 日本語", "lang": "ja-JP", "local_service": False, "is_default": False},
+                    {"name": "Google\u00a0普通话（中国大陆）", "lang": "zh-CN", "local_service": False, "is_default": False},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": False},
+                    {"name": "Google UK English Female", "lang": "en-GB", "local_service": False, "is_default": False},
+                ],
+            },
+        }
+        self.assertTrue(auto_resolve.align_speech_default_voice(win_same_os, host_os="Windows"))
+        self.assertEqual(win_same_os["speech"]["voices"][0]["name"], "Microsoft Ayumi - Japanese (Japan)")
+        self.assertIs(win_same_os["speech"]["voices"][0]["is_default"], True)
+        self.assertEqual(
+            [v["name"] for v in win_same_os["speech"]["voices"][2:]],
+            [
+                "Google Deutsch",
+                "Google US English",
+                "Google UK English Female",
+                "Google 日本語",
+                "Google\u00a0普通话（中国大陆）",
+            ],
+        )
+        self.assertTrue(all(v["is_default"] is False for v in win_same_os["speech"]["voices"][1:]))
+        self.assertFalse(auto_resolve.align_speech_default_voice(win_same_os, host_os="Windows"))
+
+        # Same-OS (macOS on macOS) restores canonical remote Google order.
+        self.assertTrue(auto_resolve.align_speech_default_voice(mac_en, host_os="macOS"))
+        self.assertEqual(
+            [v["name"] for v in mac_en["speech"]["voices"][2:]],
+            ["Google Deutsch", "Google US English", "Google français"],
+        )
+        self.assertFalse(auto_resolve.align_speech_default_voice(mac_en, host_os="macOS"))
 
 
 if __name__ == "__main__":
