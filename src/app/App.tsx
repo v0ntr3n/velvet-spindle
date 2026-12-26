@@ -28,6 +28,7 @@ import { useWhatsNew } from "../shared/model/whatsNew";
 import { useT } from "../shared/i18n";
 import type { Section } from "../shared/types";
 import { useThemeBridge } from "../shared/model/theme";
+import { useGpuCompatReady } from "../shared/model/gpuCompat";
 import { reloadFolders, useProfile } from "../entities/profile";
 import { useTags } from "../entities/tag";
 import { useTemplates } from "../entities/template";
@@ -261,6 +262,9 @@ function Shell() {
   // status and reloads live here rather than on the Profiles page.
   const reloadProfiles = useProfile((s) => s.reload);
   const startProcessPolling = useProfile((s) => s.startProcessPolling);
+  // Warm GPU compatibility verdicts once the engine gate passes so profile
+  // creation and regeneration attach to the startup probe instead of racing it.
+  useGpuCompatReady();
   // Real child-process status: anchors the uptime clock, refreshes totals.
   useEffect(() => startProcessPolling(), [startProcessPolling]);
   // Personal sync, for the profile menus and the palette; it follows "sync-changed".

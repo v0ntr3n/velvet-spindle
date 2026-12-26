@@ -3,6 +3,7 @@ import type { FingerprintEntry } from "../../fingerprint/model/types";
 import { AUTO_TZ, AUTO_LANG, DEFAULT_BLOCKED_PORTS, WEBGL_NOISE_INTENSITY, CLIENT_RECTS_MAX_OFFSET } from "../../../shared/constants";
 import { deriveAcceptLanguage, deriveLanguagesArray } from "../../../shared/lib/utils";
 import { claimsMobile, isAndroidRelease } from "../lib/phone";
+import { applyRealGpuBlocks } from "../lib/realGpu";
 
 export const defaultForm = (): ProfileForm => ({
   id: "",
@@ -120,7 +121,12 @@ export function fromStored(stored: any): ProfileForm {
 /// base: the profile as stored (`prev`), when its template stays the same, so
 /// the parts the form doesn't show (set by the API, or kept from a template no
 /// longer in the library) survive an edit; else the library payload.
-export function toStored(f: ProfileForm, lib: FingerprintEntry | null, prev?: any): any {
+export function toStored(
+  f: ProfileForm,
+  lib: FingerprintEntry | null,
+  prev?: any,
+  fallback?: FingerprintEntry | null,
+): any {
   const keep = prev && (prev._meta?.gpu_preset_id ?? "") === f.gpu_preset_id;
   const source = keep ? prev : lib?.payload;
   const base: any = source ? JSON.parse(JSON.stringify(source)) : {};
@@ -145,14 +151,12 @@ export function toStored(f: ProfileForm, lib: FingerprintEntry | null, prev?: an
     // deliberate choice would silently overrule it.
     ...(f.screen_custom && f.screen_w > 0 && f.screen_h > 0 ? { screen_custom: true } : {}),
   };
-  // "This computer's graphics card": the profile simply carries no graphics
-  // block, and the browser then reports what is really here. Nothing else
-  // about the profile changes — the template it was built on stays named, so
-  // turning this off puts that card back.
-  if (f.real_gpu) {
-    delete base.webgl;
-    delete base.webgpu;
-  }
+  // "This computer's graphics card": when on, the profile carries no graphics
+  // block so the browser reports what is really here; turning it off restores
+  // `webgl`/`webgpu` from the bound library fingerprint (or a compatible
+  // fallback when the preset is absent) so the profile never saves in a broken
+  // hybrid state.
+  applyRealGpuBlocks(base, { realGpu: f.real_gpu, keep: !!keep, prev, lib, fallback });
   base.name = f.name || "untitled";
   base.notes = f.notes;
   // "auto" sentinel: resolver replaces at launch; persists across edits.

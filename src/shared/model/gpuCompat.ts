@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import { gpuCaps, gpuCompat } from "../../entities/fingerprint/model/api";
 import type { GpuCompat, HostGlCaps } from "../../entities/fingerprint/model/types";
+export { selectCompatTier } from "./gpuCompatTier";
 
 /// Which library fingerprints this machine can wear without contradicting itself.
 ///
@@ -32,6 +33,8 @@ type State = {
   verdict: (id: string) => GpuCompat | undefined;
 };
 
+let inflight: Promise<void> | null = null;
+
 export const useGpuCompat = create<State>((set, get) => ({
   caps: null,
   byId: {},
@@ -39,20 +42,25 @@ export const useGpuCompat = create<State>((set, get) => ({
   loading: false,
   suppressed: (() => { try { return localStorage.getItem(WARN_OFF_KEY) === "1"; } catch { return false; } })(),
 
-  load: async () => {
-    if (get().loading || get().loaded) return;
+  load: () => {
+    if (get().loaded) return Promise.resolve();
+    if (inflight) return inflight;
     set({ loading: true });
-    try {
-      const [caps, byId] = await Promise.all([gpuCaps(false), gpuCompat()]);
-      set({ caps, byId, loaded: true });
-    } catch {
-      // A machine where the probe cannot run keeps working, just without
-      // verdicts. Silence is deliberate: a toast on every app start would
-      // train the user to dismiss it.
-      set({ loaded: true });
-    } finally {
-      set({ loading: false });
-    }
+    inflight = (async () => {
+      try {
+        const [caps, byId] = await Promise.all([gpuCaps(false), gpuCompat()]);
+        set({ caps, byId, loaded: true });
+      } catch {
+        // A machine where the probe cannot run keeps working, just without
+        // verdicts. Silence is deliberate: a toast on every app start would
+        // train the user to dismiss it.
+        set({ loaded: true });
+      } finally {
+        inflight = null;
+        set({ loading: false });
+      }
+    })();
+    return inflight;
   },
 
   setSuppressed: (v) => {
@@ -77,17 +85,26 @@ export function useGpuCompatReady() {
   }, [load]);
 }
 
-/** How long anything waits for the verdicts: the check starts the engine and can
- *  hang (no display, no GPU), so past this the caller goes on without them. */
-export const VERDICT_WAIT_MS = 1000;
+/** How long anything waits for the verdicts: a cold-start Chromium probe takes
+ *  3-15 s on Windows, so awaiting an in-flight startup probe needs enough room
+ *  to finish while still capping a wedged/no-GPU host. */
+export const VERDICT_WAIT_MS = 15_000;
 
 /** Loads this machine's GPU verdicts, waiting at most `limitMs`; true when they are in. */
 export function verdictsLoaded(limitMs = VERDICT_WAIT_MS): Promise<boolean> {
-  void useGpuCompat.getState().load();
+  const pending = useGpuCompat.getState().load();
   if (useGpuCompat.getState().loaded) return Promise.resolve(true);
   return new Promise<boolean>((resolve) => {
-    const done = (inTime: boolean) => { clearTimeout(timer); stop(); resolve(inTime); };
+    let settled = false;
+    const done = (inTime: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stop();
+      resolve(inTime);
+    };
     const timer = setTimeout(() => done(false), limitMs);
     const stop = useGpuCompat.subscribe((s) => { if (s.loaded) done(true); });
+    void pending.then(() => { if (useGpuCompat.getState().loaded) done(true); });
   });
 }

@@ -36,7 +36,7 @@ import {
 import { useDirectStart } from "../../../shared/model/directStart";
 import { HOST_OS } from "../../../shared/lib/utils";
 import { matchesOs, osIdFor } from "../../../shared/constants";
-import { useGpuCompat, verdictsLoaded as loadGpuVerdicts } from "../../../shared/model/gpuCompat";
+import { selectCompatTier, useGpuCompat, verdictsLoaded as loadGpuVerdicts } from "../../../shared/model/gpuCompat";
 import { loadFolders, lookOf, onRegistry, sendFolders, useFolderMeta } from "./folderMeta";
 import type { AssignPair } from "./assignment";
 import { useViews } from "./views";
@@ -868,7 +868,16 @@ export const useProfile = create<ProfileStore>((set, get) => ({
       const fp = fingerprints.find((g) => g.id === draft.gpu_preset_id) ?? null;
       // Built on the profile as stored, so what the form doesn't show survives.
       const prev = locked ? await profileUnlock(draft.id, opts!.password!) : await profileGet(draft.id);
-      const saved = await profileSave(toStored(draft, fp, prev), locked ? opts!.password : undefined);
+      let fallback: FingerprintEntry | null = null;
+      if (!fp && !draft.real_gpu && (prev?._meta?.real_gpu === true || (!prev?.webgl && !prev?.webgpu))) {
+        await loadGpuVerdicts();
+        const os = prev?.navigator?.platform ? osIdFor(prev.navigator.platform) : HOST_OS;
+        const sameOs = fingerprints.filter((g) => matchesOs(g.platform, os));
+        const base = sameOs.length > 0 ? sameOs : fingerprints;
+        const pool = selectCompatTier(base, useGpuCompat.getState().byId);
+        fallback = pool[0] ?? null;
+      }
+      const saved = await profileSave(toStored(draft, fp, prev, fallback), locked ? opts!.password : undefined);
       if (edit) endEdit(edit);
       // Only this profile changed: its row takes the saved one, no list read.
       putRows(set, get, [saved]);
@@ -1718,11 +1727,10 @@ export const useProfile = create<ProfileStore>((set, get) => ({
         const form = await get().loadForm(id);
         const current = fingerprints.find((f) => f.id === form.gpu_preset_id);
         const os = current ? osIdFor(current.platform) : HOST_OS;
-        // Same pick rules as the editor: this OS, backed by this machine's GPU.
+        // Same 4-tier pick rules as the backend: this OS, same-vendor & subgroup-compatible first.
         const sameOs = fingerprints.filter((f) => matchesOs(f.platform, os));
         const base = sameOs.length > 0 ? sameOs : fingerprints;
-        const fitting = base.filter((f) => compat[f.id]?.compatible !== false);
-        let pool = fitting.length > 0 ? fitting : base;
+        let pool = selectCompatTier(base, compat);
         if (pool.length > 1) pool = pool.filter((f) => f.id !== form.gpu_preset_id);
         const fp = pool[Math.floor(Math.random() * pool.length)];
         if (!fp) continue;

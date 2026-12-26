@@ -205,17 +205,53 @@ fn host_ram_gb() -> Option<u32> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // 0x08000000 = CREATE_NO_WINDOW — suppress the brief console flash a GUI
-        // app gets when shelling out to a console-subsystem binary.
-        let out = std::process::Command::new("wmic")
-            .args(["ComputerSystem", "get", "TotalPhysicalMemory"])
-            .creation_flags(0x08000000)
-            .output()
-            .ok()?;
-        let txt = String::from_utf8_lossy(&out.stdout);
-        let bytes: u64 = txt.lines().filter_map(|l| l.trim().parse::<u64>().ok()).next()?;
-        return Some((bytes / (1024 * 1024 * 1024)) as u32);
+        use std::mem::{align_of, offset_of, size_of};
+
+        /// Win32 `MEMORYSTATUSEX` layout (64 bytes on x86/x64/ARM64).
+        #[repr(C)]
+        #[allow(clippy::upper_case_acronyms, non_camel_case_types, non_snake_case)]
+        struct MEMORYSTATUSEX {
+            dwLength: u32,
+            dwMemoryLoad: u32,
+            ullTotalPhys: u64,
+            ullAvailPhys: u64,
+            ullTotalPageFile: u64,
+            ullAvailPageFile: u64,
+            ullTotalVirtual: u64,
+            ullAvailVirtual: u64,
+            ullAvailExtendedVirtual: u64,
+        }
+
+        const _: () = {
+            assert!(size_of::<MEMORYSTATUSEX>() == 64);
+            assert!(align_of::<MEMORYSTATUSEX>() == 8);
+            assert!(offset_of!(MEMORYSTATUSEX, dwLength) == 0);
+            assert!(offset_of!(MEMORYSTATUSEX, ullTotalPhys) == 8);
+        };
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> i32;
+        }
+
+        let mut status = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            dwMemoryLoad: 0,
+            ullTotalPhys: 0,
+            ullAvailPhys: 0,
+            ullTotalPageFile: 0,
+            ullAvailPageFile: 0,
+            ullTotalVirtual: 0,
+            ullAvailVirtual: 0,
+            ullAvailExtendedVirtual: 0,
+        };
+        // SAFETY: `status` is a valid, properly aligned `MEMORYSTATUSEX` with `dwLength`
+        // set to its exact byte size; `kernel32!GlobalMemoryStatusEx` writes only within it.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 && status.ullTotalPhys > 0 {
+            return Some((status.ullTotalPhys / (1024 * 1024 * 1024)) as u32);
+        }
+        return None;
     }
     #[allow(unreachable_code)]
     None
@@ -254,6 +290,9 @@ fn pick_x86_cores(host: u32, roll: usize) -> u32 {
 
 /// Pick (hardware_concurrency, device_memory): Mac → curated table, Win/Linux → host-bracketed.
 pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
+    if space::profile::claims_mobile(payload) {
+        return;
+    }
     let model = payload
         .get("_meta")
         .and_then(|m| m.get("gpu_preset_id"))
@@ -264,11 +303,12 @@ pub(crate) fn randomize_hardware(payload: &mut serde_json::Map<String, Value>) {
         .and_then(|n| n.get("platform"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let os = space::templates::os_of(platform);
     let pick8 = || uuid::Uuid::new_v4().as_bytes()[0] as usize;
 
     let (cores, mem): (u32, u32) = if let Some(pool) = mac_hw_configs(model) {
         pool[pick8() % pool.len()]
-    } else if platform == "Windows" || platform == "Linux" {
+    } else if os == "Windows" || os == "Linux" {
         let cores = pick_x86_cores(host_logical_cores(), pick8());
         // deviceMemory: core-tied floor and host-RAM ceiling.
         let real = host_ram_bucket_gb();
@@ -311,19 +351,20 @@ pub(crate) fn randomize_device_claims(payload: &mut serde_json::Map<String, Valu
     if space::profile::claims_mobile(payload) {
         return;
     }
-    let platform = payload
-        .get("navigator")
-        .and_then(|n| n.get("platform"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let os = space::templates::os_of(
+        payload
+            .get("navigator")
+            .and_then(|n| n.get("platform"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
     let renderer = payload
         .get("webgl")
         .and_then(|w| w.get("unmasked_renderer").or_else(|| w.get("renderer")))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     // Rate of the default output device; uvpa = Windows Hello / Touch ID or iCloud Keychain, none on Linux.
-    let (rate, uvpa): (&[(u32, u32)], &[(bool, u32)]) = match platform.as_str() {
+    let (rate, uvpa): (&[(u32, u32)], &[(bool, u32)]) = match os.as_str() {
         "Windows" => (&[(48000, 76), (44100, 24)], &[(true, 90), (false, 10)]),
         "macOS" if renderer.contains("Apple") => (&[(48000, 60), (44100, 40)], &[(true, 98), (false, 2)]),
         "macOS" => (&[(44100, 75), (48000, 25)], &[(true, 98), (false, 2)]),
@@ -1611,9 +1652,28 @@ async fn profile_create_from_template(
 }
 
 /// The library fingerprint a profile from a template is drawn from: the
-/// template's own while this computer has it, else one of its OS at random.
+/// template's own while this computer has it, else one of its OS chosen via
+/// host-aware 4-tier GPU compatibility filtering.
 pub fn template_fingerprint(source: &space::templates::Source) -> Result<String, String> {
     let all = fingerprints::list_all().map_err(|e| e.to_string())?;
+    let library = source.library.as_deref().map(|id| runtime::retired_successor(id).unwrap_or(id));
+    if let Some(id) = library.filter(|id| all.iter().any(|e| e.id == *id)) {
+        return Ok(id.to_string());
+    }
+    let host_os = host_platform();
+    let host_caps = gpu_caps::cached_host_caps();
+    if host_caps.is_none() {
+        gpu_caps::spawn_background_probe();
+    }
+    template_fingerprint_from(&all, source, &host_os, host_caps.as_ref())
+}
+
+fn template_fingerprint_from(
+    all: &[fingerprints::LibraryEntry],
+    source: &space::templates::Source,
+    host_os: &str,
+    host_caps: Option<&gpu_caps::HostGlCaps>,
+) -> Result<String, String> {
     let library = source.library.as_deref().map(|id| runtime::retired_successor(id).unwrap_or(id));
     if let Some(id) = library.filter(|id| all.iter().any(|e| e.id == *id)) {
         return Ok(id.to_string());
@@ -1621,12 +1681,9 @@ pub fn template_fingerprint(source: &space::templates::Source) -> Result<String,
     if all.is_empty() {
         return Err("the fingerprint library is empty".into());
     }
-    let os = match source.os.trim() {
-        "" => space::templates::os_of(&host_platform()),
-        os => os.to_string(),
-    };
-    let same: Vec<&fingerprints::LibraryEntry> = all.iter().filter(|e| space::templates::os_of(&e.platform) == os).collect();
-    let pool: Vec<&fingerprints::LibraryEntry> = if same.is_empty() { all.iter().collect() } else { same };
+    let raw_os = source.os.trim();
+    let platform = (!raw_os.is_empty()).then_some(raw_os);
+    let pool = api::filter_fingerprint_candidates(all, platform, host_os, host_caps);
     Ok(pool[uuid::Uuid::new_v4().as_bytes()[0] as usize % pool.len()].id.clone())
 }
 
@@ -3323,6 +3380,14 @@ pub fn run() {
                 runtime::ensure_profiles_migrated().await;
             });
 
+            // Warm host GPU capabilities (`host-gl-caps.json`) and shader caches
+            // (`gpu-shader-cache/`) in the background once the engine is present,
+            // so API/MCP/SDK and first GUI picks get Tier-1 host GPU selection
+            // without waiting on a UI view to mount.
+            if runtime::binary_path().is_ok_and(|p| p.exists()) {
+                gpu_caps::spawn_background_probe();
+            }
+
             space::live::set_tell(std::sync::Arc::new(|event: &str, payload| notify_event(event, payload)));
             // Team copies a launcher that died left behind: closed, sent back, wiped.
             space::open::sweep();
@@ -3717,6 +3782,126 @@ mod device_claims_tests {
         assert!(p["audio"]["sample_rate"].is_u64());
         assert!(p["webauthn"]["uvpa"].is_boolean());
         assert!(p.get("connection").is_none());
+    }
+
+    #[test]
+    fn navigator_platform_js_aliases_work_in_hardware_and_device_claims() {
+        for (alias, expected_uvpa_false) in [("Win32", false), ("Linux x86_64", true)] {
+            let mut p = json!({
+                "navigator": { "platform": alias, "user_agent": "Mozilla/5.0" },
+                "webgl": { "unmasked_renderer": "ANGLE (NVIDIA, GeForce RTX 3060)" },
+                "connection": { "rtt_msec": 75 }
+            })
+            .as_object()
+            .cloned()
+            .unwrap();
+            crate::randomize_hardware(&mut p);
+            assert!(p["navigator"]["hardware_concurrency"].as_u64().is_some(), "{alias}");
+            assert!(p["navigator"]["device_memory"].as_u64().is_some(), "{alias}");
+            randomize_device_claims(&mut p);
+            assert!(p["audio"]["sample_rate"].as_u64().is_some(), "{alias}");
+            if expected_uvpa_false {
+                assert_eq!(p["webauthn"]["uvpa"], false, "{alias}");
+            } else {
+                assert!(p["webauthn"]["uvpa"].is_boolean(), "{alias}");
+            }
+        }
+
+        let mut mac = json!({
+            "navigator": { "platform": "MacIntel" },
+            "webgl": { "unmasked_renderer": "Apple M3" }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        randomize_device_claims(&mut mac);
+        assert!(mac["audio"]["sample_rate"].as_u64().is_some());
+        assert!(mac["webauthn"]["uvpa"].is_boolean());
+
+        // Phone claiming Linux armv8l is left untouched by randomize_hardware.
+        let mut phone = json!({
+            "navigator": { "platform": "Linux armv8l", "hardware_concurrency": 8, "device_memory": 4 }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let before = phone.clone();
+        crate::randomize_hardware(&mut phone);
+        assert_eq!(phone, before);
+    }
+
+    #[test]
+    fn host_ram_gb_reports_positive_ram_without_shelling_out() {
+        #[cfg(target_os = "windows")]
+        {
+            let gb = crate::host_ram_gb().expect("GlobalMemoryStatusEx must succeed on Windows");
+            assert!(gb >= 1, "expected >= 1 GiB RAM, got {gb}");
+        }
+    }
+
+    #[test]
+    fn template_fingerprint_uses_host_gpu_four_tier_filtering() {
+        let entry = |id: &str, platform: &str, payload: Value| crate::fingerprints::LibraryEntry {
+            id: id.into(),
+            label: id.into(),
+            platform: platform.into(),
+            chrome: "159".into(),
+            gpu: String::new(),
+            tag_color: String::new(),
+            builtin: true,
+            payload,
+        };
+        let amd_gcn = entry(
+            "win-amd-gcn5",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (AMD)", "renderer": "ANGLE (AMD, Radeon 0x1638)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "amd", "architecture": "gcn-5", "features": ["subgroups"], "subgroupMinSize": 64, "subgroupMaxSize": 64 }
+            }),
+        );
+        let nv_wave32 = entry(
+            "win-quadro-p4000",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (NVIDIA)", "renderer": "ANGLE (NVIDIA, Quadro P4000)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "nvidia", "architecture": "pascal", "features": ["subgroups"], "subgroupMinSize": 32, "subgroupMaxSize": 32 }
+            }),
+        );
+        let zero_sg = entry(
+            "win-hd5300",
+            "Windows",
+            json!({
+                "webgl": { "vendor": "Google Inc. (Intel)", "renderer": "ANGLE (Intel, HD Graphics 5300)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
+                "webgpu": { "vendor": "intel", "architecture": "gen-8", "features": ["subgroups"], "subgroupMinSize": 0, "subgroupMaxSize": 0 }
+            }),
+        );
+        let all = vec![amd_gcn, nv_wave32, zero_sg];
+        let amd_host = crate::gpu_caps::HostGlCaps {
+            renderer: "ANGLE (AMD, Radeon 0x1638)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec!["subgroups".into()]),
+            webgpu_vendor: Some("amd".into()),
+            webgpu_subgroup_min_size: Some(64),
+            webgpu_subgroup_max_size: Some(64),
+            webgpu_compute_subgroup_size: Some(64),
+            engine_version: "159".into(),
+            ..Default::default()
+        };
+
+        let src = crate::space::templates::Source { library: None, os: "Windows".into() };
+        for _ in 0..32 {
+            let picked = crate::template_fingerprint_from(&all, &src, "Windows", Some(&amd_host)).unwrap();
+            assert_eq!(picked, "win-amd-gcn5", "Tier 1 must exclude Wave32 and 0/0 subgroup templates");
+        }
+
+        // Explicit pinned library id still wins.
+        let pinned = crate::space::templates::Source { library: Some("win-quadro-p4000".into()), os: "Windows".into() };
+        assert_eq!(
+            crate::template_fingerprint_from(&all, &pinned, "Windows", Some(&amd_host)).unwrap(),
+            "win-quadro-p4000"
+        );
     }
 }
 
