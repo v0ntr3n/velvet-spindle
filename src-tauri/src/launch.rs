@@ -420,7 +420,8 @@ fn opens_a_shut_door(arg: &str) -> bool {
         || name.starts_with("proxy-")
         || matches!(
             name.as_str(),
-            "user-data-dir"
+            "remote-allow-origins"
+                | "user-data-dir"
                 | "no-proxy-server"
                 | "load-extension"
                 | "disable-extensions-except"
@@ -858,48 +859,35 @@ pub async fn asks_proxy_tls(profile_ids: &[String]) -> bool {
         .any(|r| r.as_ref().is_err_and(|e| e.to_string() == PROXY_TLS_ASK))
 }
 
-/// SOCKS5: UDP ASSOCIATE now; a launcher that cannot send UDP leaves it on.
-async fn socks5_gate(p: &proxy::ProxyEntry) -> (bool, bool) {
-    match proxy::probe_udp_reach(p, false).await {
+/// Decide `(quic, webrtc)` for a SOCKS5 proxy from its live UDP relay probe.
+/// Fails closed `(false, false)` whenever proxied UDP cannot be verified — never
+/// sends unproxied host UDP or falls open to direct UDP/QUIC.
+fn socks5_gate_outcome(
+    host: &str,
+    probed: std::result::Result<proxy::UdpReach, String>,
+) -> (bool, bool) {
+    match probed {
         Ok(r) => {
             let (ms, via) = (r.ms().unwrap_or(0), r.families().join("+"));
-            eprintln!("[launcher] UDP relay OK ({ms} ms, {via}) for proxy {}", p.host);
+            eprintln!("[launcher] UDP relay OK ({ms} ms, {via}) for proxy {host}");
             (r.quic(), r.webrtc())
         }
         Err(e) => {
-            // A failed probe does not mean the proxy has no relay. Some
-            // VPNs pass UDP for one application and drop it for another,
-            // and the launcher can be on the losing side while the
-            // browser it starts is not — measured on a Mac where the
-            // browser got STUN replies and a plain binary got none.
-            // Treating that as "no UDP" took QUIC and proxied WebRTC
-            // away from a browser that could have used both.
-            if !proxy::can_send_udp_directly().await {
-                crate::notify_warning(
-                    "This computer would not let the launcher send UDP, so \
-                     whether the proxy relays it could not be checked. The \
-                     browser is started with UDP left on — if it is a VPN \
-                     doing this, the browser may well be allowed where the \
-                     launcher is not.",
-                );
-                eprintln!(
-                    "[launcher] UDP probe failed for proxy {} ({e}), and this \
-                     process cannot send UDP at all — leaving UDP enabled",
-                    p.host
-                );
-                (true, true)
-            } else {
-                let cached = proxy::latest_test(&p.id).map(|s| s.udp_reach()).unwrap_or_default();
-                eprintln!(
-                    "[launcher] UDP probe failed for proxy {} ({e}) while this \
-                     process CAN send UDP, so the proxy has no relay; cached={:?}",
-                    p.host,
-                    cached.families()
-                );
-                (cached.quic(), cached.webrtc())
-            }
+            eprintln!(
+                "[launcher] UDP probe failed for proxy {host} ({e}); \
+                 failing closed (QUIC off, WebRTC TCP-only)"
+            );
+            (false, false)
         }
     }
+}
+
+/// SOCKS5: verify UDP ASSOCIATE through the proxy; fail closed `(false, false)` on any failure.
+async fn socks5_gate(p: &proxy::ProxyEntry) -> (bool, bool) {
+    let probed = proxy::probe_udp_reach(p, false)
+        .await
+        .map_err(|e| format!("{e:#}"));
+    socks5_gate_outcome(&p.host, probed)
 }
 
 async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) -> Result<LaunchOutcome> {
@@ -948,7 +936,8 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     let resolved_proxy_ip = resolve_auto_fields(&mut raw, own_proxy.as_ref()).await;
     // A version Chrome could not report never reaches the engine, wherever the profile came from.
     crate::settle_platform_version(&mut raw);
-    // Templates hardcode storage_estimate.quota_gb = 10 (Chrome's exact 10 GiB Incognito cap).
+    // Retained for backward compatibility: Chromium 159's StaticStorageQuota
+    // hard-caps quotas >= 10 GiB at 10 GiB in both normal and incognito modes.
     normalize_desktop_storage_estimate(&mut raw, &input.profile_id);
     // The proxy probe and the geo lookup are the slow part: a cancel made
     // while they ran stops here, before anything is written.
@@ -1115,7 +1104,6 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         // 0x08000000 = CREATE_NO_WINDOW — suppress the brief console flash
         // when a Tauri GUI app spawns the engine binary.
         cmd.creation_flags(0x08000000);
@@ -1224,6 +1212,39 @@ pub async fn change_ip_from_browser(profile_id: &str) -> serde_json::Value {
     }
 }
 
+/// Merge `feature` into the last `--disable-features=...` switch in `extra`, if
+/// any, because Chromium only honors the final `--disable-features` switch.
+/// Returns `true` when merged into `extra` so the caller omits a duplicate earlier flag.
+fn merge_disable_feature(extra: &mut [String], feature: &str) -> bool {
+    let Some(slot) = extra.iter_mut().rev().find(|arg| {
+        let trimmed = arg.trim();
+        let body = trimmed
+            .strip_prefix("--")
+            .or_else(|| trimmed.strip_prefix('-'))
+            .unwrap_or("");
+        body.split_once('=')
+            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("disable-features"))
+    }) else {
+        return false;
+    };
+    let Some((prefix, list)) = slot.split_once('=') else {
+        return false;
+    };
+    let already = list
+        .split(',')
+        .map(str::trim)
+        .any(|f| f == feature);
+    if !already {
+        let trimmed = list.trim();
+        *slot = if trimmed.is_empty() {
+            format!("{prefix}={feature}")
+        } else {
+            format!("{prefix}={trimmed},{feature}")
+        };
+    }
+    true
+}
+
 fn command_line(
     input: &LaunchInput,
     ready: &Ready,
@@ -1231,6 +1252,8 @@ fn command_line(
     s: &settings::Settings,
 ) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
+    let extra = settings::parse_extra_args(&s.extra_args);
+    let mut extra = if input.team { team_extra_args(extra) } else { extra };
     args.push(format!("--fingerprint-profile={}", ready.fp_file.display()));
     args.push(format!("--user-data-dir={}", input.udd.display()));
     if let Some(icon) = ready.icon {
@@ -1266,13 +1289,16 @@ fn command_line(
         args.push(format!("--shardx-extension-library={}", lib.display()));
     }
 
-    // A desktop Linux profile keeps navigator.gpu and answers the adapter request
-    // with nothing, as Chrome on Linux does; the switch removes the object too.
-    // A profile using this computer's real GPU omits `webgl`/`webgpu` on purpose,
-    // so WebGPU must stay enabled for the host adapter to answer natively.
+    // In Chromium 159, `--disable-features=WebGPU` and `--disable-blink-features=WebGPU`
+    // are no-ops; `--disable-features=WebGPUService` keeps `navigator.gpu` present while
+    // making `requestAdapter()` return `null` and leaving WebGL intact.
+    // A desktop Linux profile handles adapter nulling inside the engine, and a `real_gpu`
+    // profile intentionally omits `webgl`/`webgpu` to expose the host adapter natively.
     let webgpu_present = ready.raw.get("webgpu").map(|v| !v.is_null()).unwrap_or(false);
     if !webgpu_present && !input.stored.meta.real_gpu && !profile::claims_linux_desktop(&ready.raw) {
-        args.push("--disable-features=WebGPU".into());
+        if !merge_disable_feature(&mut extra, "WebGPUService") {
+            args.push("--disable-features=WebGPUService".into());
+        }
     }
 
     // Interactive launches: suppress the crash bubble. Restoring the session is
@@ -1333,9 +1359,6 @@ fn command_line(
         }
     }
 
-    let extra = settings::parse_extra_args(&s.extra_args);
-    let extra = if input.team { team_extra_args(extra) } else { extra };
-
     // Screen resolution mode: presence-only switch to use host monitor. The
     // setting is there for macOS profiles; a profile whose resolution the
     // operator chose is left alone, or the switch would wipe exactly the
@@ -1387,7 +1410,9 @@ fn command_line(
 
     if input.cdp {
         args.push("--remote-debugging-port=0".into());
-        args.push("--remote-allow-origins=*".into());
+        // Omit `--remote-allow-origins=*`: Chromium rejects browser WebSocket upgrades
+        // carrying any `Origin` header (HTTP 403), while local CDP clients without an
+        // `Origin` header (StealthCdp, Playwright, Patchright, chromiumoxide) connect cleanly.
         // Gates the Motion domain, which every automated click and keystroke goes
         // through. Free when unused: it is absent from Schema.getDomains and /json/protocol.
         args.push("--shardx-automation".into());
@@ -1622,8 +1647,10 @@ async fn resolve_auto_fields(
 }
 
 /// Realistic non-Incognito desktop `storage_estimate.quota_gb` buckets.
-/// Desktop library templates ship `quota_gb: 10`, which equals Chrome's exact
-/// 10 GiB Incognito quota signature (`brv.sq = 10240 MB`) (#7).
+/// Note: Chromium 159's `StaticStorageQuota` (and ShardX `ApplyStorageEstimateQuota`)
+/// hard-caps `navigator.storage.estimate().quota` at 10 GiB in both normal and
+/// incognito modes, so desktop quotas >= 10 GiB report 10 GiB on M159; this
+/// normalization is kept for backward compatibility with uncapped builds.
 const DESKTOP_STORAGE_QUOTA_GB: &[u64] = &[128, 256, 320, 512];
 
 fn fnv1a_64(s: &str) -> u64 {
@@ -1660,20 +1687,113 @@ fn normalize_desktop_storage_estimate(
     true
 }
 
+/// Realistic Android Google TTS voice catalog used to populate `speech.voices`
+/// on Android profiles whose `speech` block is absent or empty (otherwise ShardX's
+/// engine synthesizes its alphabetical Android locale table and defaults to `as_IN`).
+/// `en-US` precedes other `en-*` variants so primary-language and fallback matches pick `en-US`.
+const ANDROID_TTS_VOICES: &[(&str, &str)] = &[
+    ("English United States", "en-US"),
+    ("English United Kingdom", "en-GB"),
+    ("English Australia", "en-AU"),
+    ("English India", "en-IN"),
+    ("English Nigeria", "en-NG"),
+    ("Arabic", "ar"),
+    ("Belarusian Belarus", "be-BY"),
+    ("Bulgarian Bulgaria", "bg-BG"),
+    ("Bengali Bangladesh", "bn-BD"),
+    ("Bengali India", "bn-IN"),
+    ("Catalan Spain", "ca-ES"),
+    ("Czech Czechia", "cs-CZ"),
+    ("Welsh United Kingdom", "cy-GB"),
+    ("Danish Denmark", "da-DK"),
+    ("German Germany", "de-DE"),
+    ("Greek Greece", "el-GR"),
+    ("Spanish United States", "es-US"),
+    ("Spanish Spain", "es-ES"),
+    ("Estonian Estonia", "et-EE"),
+    ("Persian Iran", "fa-IR"),
+    ("Finnish Finland", "fi-FI"),
+    ("Filipino Philippines", "fil-PH"),
+    ("French France", "fr-FR"),
+    ("French Canada", "fr-CA"),
+    ("Hebrew Israel", "he-IL"),
+    ("Hindi India", "hi-IN"),
+    ("Croatian Croatia", "hr-HR"),
+    ("Hungarian Hungary", "hu-HU"),
+    ("Indonesian Indonesia", "id-ID"),
+    ("Icelandic Iceland", "is-IS"),
+    ("Italian Italy", "it-IT"),
+    ("Japanese Japan", "ja-JP"),
+    ("Korean South Korea", "ko-KR"),
+    ("Lithuanian Lithuania", "lt-LT"),
+    ("Latvian Latvia", "lv-LV"),
+    ("Malay Malaysia", "ms-MY"),
+    ("Norwegian Bokmål Norway", "nb-NO"),
+    ("Dutch Netherlands", "nl-NL"),
+    ("Dutch Belgium", "nl-BE"),
+    ("Polish Poland", "pl-PL"),
+    ("Portuguese Brazil", "pt-BR"),
+    ("Portuguese Portugal", "pt-PT"),
+    ("Romanian Romania", "ro-RO"),
+    ("Russian Russia", "ru-RU"),
+    ("Slovak Slovakia", "sk-SK"),
+    ("Slovenian Slovenia", "sl-SI"),
+    ("Albanian Albania", "sq-AL"),
+    ("Serbian Serbia", "sr-RS"),
+    ("Swedish Sweden", "sv-SE"),
+    ("Swahili Kenya", "sw-KE"),
+    ("Tamil India", "ta-IN"),
+    ("Telugu India", "te-IN"),
+    ("Thai Thailand", "th-TH"),
+    ("Turkish Turkey", "tr-TR"),
+    ("Ukrainian Ukraine", "uk-UA"),
+    ("Urdu Pakistan", "ur-PK"),
+    ("Vietnamese Vietnam", "vi-VN"),
+    ("Chinese China", "zh-CN"),
+    ("Chinese Hong Kong", "zh-HK"),
+    ("Chinese Taiwan", "zh-TW"),
+];
+
 fn norm_bcp47(tag: &str) -> String {
-    tag.trim().replace('_', "-").to_ascii_lowercase()
+    let base = tag
+        .trim()
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['_', '-']);
+    let normalized = base.replace('_', "-").to_ascii_lowercase();
+    let mut parts = normalized.split('-').filter(|p| !p.is_empty());
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mapped = match first {
+        "iw" => "he",
+        "in" => "id",
+        "tl" => "fil",
+        other => other,
+    };
+    let rest: Vec<&str> = parts.collect();
+    if rest.is_empty() {
+        mapped.to_string()
+    } else {
+        format!("{mapped}-{}", rest.join("-"))
+    }
 }
 
 fn primary_language(tag: &str) -> String {
     norm_bcp47(tag).split('-').next().unwrap_or("").to_string()
 }
 
-/// Align `speech.voices`'s `is_default: true` entry with the profile's resolved
-/// `navigator.language` (e.g. moving default from `ru-RU` to `en-US` on Windows
-/// templates when `navigator.language` resolves to `en-US`). Prefers an exact
-/// case-insensitive locale match, then primary language prefix match. Leaves
-/// `speech.voices` untouched if the current default already matches the primary
-/// language or if no matching voice exists in the array.
+/// Align `speech.voices` with the profile's resolved `navigator.language`.
+///
+/// ShardX's `chrome.dll` ignores JSON `is_default` and unconditionally sets
+/// `default = (index == 0)`, so the matched voice is moved to index `0` while
+/// also normalizing `is_default: true` on index `0` and `false` on all others.
+/// Matching precedence: exact case-insensitive BCP-47 locale -> primary language
+/// prefix -> fallback to `en-US` -> fallback to `en-*`.
+/// On Android profiles where `speech.voices` is absent or empty, seeds a
+/// realistic Android TTS voice array with the resolved locale at index `0` so
+/// the engine does not fall back to its alphabetical `as_IN` default.
 fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Value>) -> bool {
     let Some(locale) = cfg
         .get("navigator")
@@ -1690,34 +1810,55 @@ fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Valu
     if target_primary.is_empty() {
         return false;
     }
+
+    let mut populated = false;
+    let voices_missing_or_empty = cfg
+        .get("speech")
+        .and_then(|s| s.get("voices"))
+        .and_then(|v| v.as_array())
+        .is_none_or(|a| a.is_empty());
+
+    if voices_missing_or_empty {
+        if !profile::claims_mobile(cfg) {
+            return false;
+        }
+        let seeded: Vec<serde_json::Value> = ANDROID_TTS_VOICES
+            .iter()
+            .map(|&(name, lang)| {
+                serde_json::json!({
+                    "name": name,
+                    "lang": lang,
+                    "local_service": true,
+                    "is_default": false,
+                })
+            })
+            .collect();
+        let speech = cfg
+            .entry("speech")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !speech.is_object() {
+            *speech = serde_json::Value::Object(serde_json::Map::new());
+        }
+        speech
+            .as_object_mut()
+            .expect("speech is an object")
+            .insert("voices".into(), serde_json::Value::Array(seeded));
+        populated = true;
+    }
+
     let Some(voices) = cfg
         .get_mut("speech")
         .and_then(|s| s.get_mut("voices"))
         .and_then(|v| v.as_array_mut())
     else {
-        return false;
+        return populated;
     };
     if voices.is_empty() {
-        return false;
+        return populated;
     }
+
     fn voice_lang(v: &serde_json::Value) -> &str {
         v.get("lang").and_then(|l| l.as_str()).unwrap_or("")
-    }
-    let is_def = |v: &serde_json::Value| v.get("is_default").and_then(|d| d.as_bool()) == Some(true);
-
-    let defaults: Vec<usize> = voices
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| is_def(v).then_some(i))
-        .collect();
-    if defaults.is_empty() {
-        return false;
-    }
-    if defaults
-        .iter()
-        .all(|&i| primary_language(voice_lang(&voices[i])) == target_primary)
-    {
-        return false;
     }
 
     let target_idx = voices
@@ -1727,18 +1868,31 @@ fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Valu
             voices
                 .iter()
                 .position(|v| primary_language(voice_lang(v)) == target_primary)
-        });
+        })
+        .or_else(|| voices.iter().position(|v| norm_bcp47(voice_lang(v)) == "en-us"))
+        .or_else(|| voices.iter().position(|v| primary_language(voice_lang(v)) == "en"));
+
     let Some(target_idx) = target_idx else {
-        return false;
+        return populated;
     };
+
+    let already_aligned = target_idx == 0
+        && voices
+            .iter()
+            .enumerate()
+            .all(|(i, v)| v.get("is_default").and_then(|d| d.as_bool()) == Some(i == 0));
+    if already_aligned {
+        return populated;
+    }
+
+    if target_idx > 0 {
+        let matched = voices.remove(target_idx);
+        voices.insert(0, matched);
+    }
 
     for (i, v) in voices.iter_mut().enumerate() {
         if let Some(obj) = v.as_object_mut() {
-            if i == target_idx {
-                obj.insert("is_default".into(), serde_json::Value::Bool(true));
-            } else if obj.get("is_default").and_then(|d| d.as_bool()) == Some(true) {
-                obj.insert("is_default".into(), serde_json::Value::Bool(false));
-            }
+            obj.insert("is_default".into(), serde_json::Value::Bool(i == 0));
         }
     }
     true
@@ -2595,7 +2749,7 @@ mod tests {
                 "--shardx-profile-icon=/runtime/profile-icons/p1.png",
                 "--shardx-profile-pill-color=#3366ff",
                 "--no-first-run",
-                "--disable-features=WebGPU",
+                "--disable-features=WebGPUService",
                 "--hide-crash-restore-bubble",
                 "--shardx-bus=127.0.0.1:4242",
                 "--shardx-bus-token=tok",
@@ -2621,7 +2775,7 @@ mod tests {
             }),
             None,
         );
-        assert!(!argv(&linux, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"));
+        assert!(!argv(&linux, &UI, &settings()).iter().any(|a| a.contains("WebGPU")));
 
         let android_linux = input(
             json!({
@@ -2635,7 +2789,7 @@ mod tests {
             }),
             None,
         );
-        assert!(argv(&android_linux, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"));
+        assert!(argv(&android_linux, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPUService"));
 
         let win = input(
             json!({
@@ -2649,7 +2803,17 @@ mod tests {
             }),
             None,
         );
-        assert!(argv(&win, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"));
+        assert!(argv(&win, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPUService"));
+
+        // Operator `--disable-features=...` in extra_args merges WebGPUService into the
+        // single final flag so Chromium does not ignore an earlier duplicate switch.
+        let s_extra = crate::settings::Settings {
+            extra_args: "--disable-features=TranslateUI".into(),
+            ..settings()
+        };
+        let merged = argv(&win, &UI, &s_extra);
+        let df: Vec<&str> = merged.iter().filter(|a| a.starts_with("--disable-features=")).map(String::as_str).collect();
+        assert_eq!(df, ["--disable-features=TranslateUI,WebGPUService"]);
     }
 
     /// #126: off in Settings, the engine is told to show no name, and the pill colour goes too.
@@ -2697,7 +2861,6 @@ mod tests {
                 "--shardx-camera",
                 human_type.as_str(),
                 "--remote-debugging-port=0",
-                "--remote-allow-origins=*",
                 "--shardx-automation",
                 "--headless=new",
                 "--shardx-android-media",
@@ -2780,6 +2943,7 @@ mod tests {
         let given = [
             "--remote-debugging-port=9222",
             "--remote-debugging-pipe",
+            "--remote-allow-origins=*",
             "-remote-debugging-address=0.0.0.0",
             "--REMOTE-DEBUGGING-PORT=1",
             "/remote-debugging-port=2",
@@ -3186,7 +3350,7 @@ mod tests {
                 None,
             );
             assert!(
-                !argv(&real_gpu, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"),
+                !argv(&real_gpu, &UI, &settings()).iter().any(|a| a.contains("WebGPU")),
                 "{platform} with real_gpu must keep WebGPU enabled"
             );
 
@@ -3200,8 +3364,8 @@ mod tests {
                 None,
             );
             assert!(
-                argv(&no_real_gpu, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPU"),
-                "{platform} without real_gpu or webgpu still disables WebGPU"
+                argv(&no_real_gpu, &UI, &settings()).iter().any(|a| a == "--disable-features=WebGPUService"),
+                "{platform} without real_gpu or webgpu disables WebGPUService"
             );
         }
     }
@@ -3386,63 +3550,206 @@ mod tests {
                 .map(|v| v["name"].as_str().unwrap().to_string())
                 .collect()
         };
+        let first_name = |cfg: &serde_json::Map<String, serde_json::Value>| -> String {
+            cfg["speech"]["voices"][0]["name"].as_str().unwrap().to_string()
+        };
 
-        // 1. Exact locale match (ru-RU -> en-US).
+        // 1. Exact locale match (ru-RU -> en-US): moved to index 0 AND marked is_default.
         let mut en_us = obj(json!({
             "navigator": { "language": "en-US" },
             "speech": { "voices": voices_fixture() }
         }));
         assert!(super::align_speech_default_voice(&mut en_us));
+        assert_eq!(first_name(&en_us), "Google US English");
         assert_eq!(default_names(&en_us), vec!["Google US English"]);
         assert!(!super::align_speech_default_voice(&mut en_us), "idempotent once aligned");
 
-        // 2. Exact locale preferred over primary prefix (en-GB picks UK English, not US English).
+        // 2. Exact locale preferred over primary prefix even when index 0 shares primary lang.
         let mut en_gb = obj(json!({
             "navigator": { "language": "en-GB" },
             "speech": { "voices": voices_fixture() }
         }));
         assert!(super::align_speech_default_voice(&mut en_gb));
+        assert_eq!(first_name(&en_gb), "Google UK English Female");
         assert_eq!(default_names(&en_gb), vec!["Google UK English Female"]);
 
-        // 3. Primary language prefix fallback (en-AU falls back to first en-* voice).
+        // Starting from en-US at index 0, changing to en-GB still promotes exact en-GB to index 0.
+        let mut en_us_to_gb = en_us.clone();
+        en_us_to_gb["navigator"]["language"] = json!("en-gb");
+        assert!(super::align_speech_default_voice(&mut en_us_to_gb));
+        assert_eq!(first_name(&en_us_to_gb), "Google UK English Female");
+        assert_eq!(default_names(&en_us_to_gb), vec!["Google UK English Female"]);
+
+        // 3. Primary language prefix fallback (en-AU picks first en-* voice and moves to index 0).
         let mut en_au = obj(json!({
             "navigator": { "language": "en-AU" },
             "speech": { "voices": voices_fixture() }
         }));
         assert!(super::align_speech_default_voice(&mut en_au));
+        assert_eq!(first_name(&en_au), "Google US English");
         assert_eq!(default_names(&en_au), vec!["Google US English"]);
 
-        // 4. Already matching primary language stays untouched.
+        // 4. Already aligned exact match at index 0 stays untouched.
         let mut ru = obj(json!({
             "navigator": { "language": "ru-RU" },
             "speech": { "voices": voices_fixture() }
         }));
         assert!(!super::align_speech_default_voice(&mut ru));
+        assert_eq!(first_name(&ru), "Microsoft Irina - Russian (Russia)");
         assert_eq!(default_names(&ru), vec!["Microsoft Irina - Russian (Russia)"]);
 
-        // 5. No matching voice in array leaves existing default untouched.
-        let mut vi = obj(json!({
-            "navigator": { "language": "vi-VN" },
-            "speech": { "voices": voices_fixture() }
-        }));
-        assert!(!super::align_speech_default_voice(&mut vi));
-        assert_eq!(default_names(&vi), vec!["Microsoft Irina - Russian (Russia)"]);
+        // 5. Unlisted locale (vi-VN / pl-PL) falls back to en-US at index 0 — never leaves ru-RU/de-DE.
+        for unlisted in ["vi-VN", "pl-PL"] {
+            let mut cfg = obj(json!({
+                "navigator": { "language": unlisted },
+                "speech": { "voices": voices_fixture() }
+            }));
+            assert!(super::align_speech_default_voice(&mut cfg), "{unlisted}");
+            assert_eq!(first_name(&cfg), "Google US English", "{unlisted}");
+            assert_eq!(default_names(&cfg), vec!["Google US English"], "{unlisted}");
+            assert!(!super::align_speech_default_voice(&mut cfg), "{unlisted} idempotent");
+        }
 
-        // 6. Unresolved "auto" language is left untouched.
+        // 6. Empty defaults (all is_default: false) still aligns index 0 and sets is_default: true.
+        let mut no_defaults = obj(json!({
+            "navigator": { "language": "de-DE" },
+            "speech": {
+                "voices": [
+                    { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice(&mut no_defaults));
+        assert_eq!(first_name(&no_defaults), "Google Deutsch");
+        assert_eq!(default_names(&no_defaults), vec!["Google Deutsch"]);
+
+        // 7. Unresolved "auto" language is left untouched.
         let mut auto_lang = obj(json!({
             "navigator": { "language": "auto" },
             "speech": { "voices": voices_fixture() }
         }));
         assert!(!super::align_speech_default_voice(&mut auto_lang));
+        assert_eq!(first_name(&auto_lang), "Microsoft Irina - Russian (Russia)");
         assert_eq!(default_names(&auto_lang), vec!["Microsoft Irina - Russian (Russia)"]);
 
-        // 7. End-to-end through resolve_auto_fields with explicit concrete language.
+        // 8. End-to-end through resolve_auto_fields with explicit concrete language.
         let mut explicit = obj(json!({
             "timezone": "America/New_York",
             "navigator": { "language": "fr-FR" },
             "speech": { "voices": voices_fixture() }
         }));
         super::resolve_auto_fields(&mut explicit, None).await;
+        assert_eq!(first_name(&explicit), "Google français");
         assert_eq!(default_names(&explicit), vec!["Google français"]);
+    }
+
+    #[test]
+    fn android_missing_or_empty_speech_voices_are_populated_with_locale_at_index_zero() {
+        for (locale, want_lang) in [
+            ("en-US", "en-US"),
+            ("vi-VN", "vi-VN"),
+            ("pl-PL", "pl-PL"),
+            ("es-419", "es-US"),
+            ("ar", "ar"),
+            ("zz-ZZ", "en-US"),
+        ] {
+            let mut mobile = obj(json!({
+                "navigator": {
+                    "platform": "Android",
+                    "user_agent": PHONE_UA,
+                    "language": locale,
+                },
+                "client_hints": { "mobile": true, "platform": "Android" },
+            }));
+            assert!(super::align_speech_default_voice(&mut mobile), "{locale}");
+            let voices = mobile["speech"]["voices"].as_array().expect("populated voices");
+            assert!(voices.len() > 20, "realistic Android TTS list");
+            assert_eq!(voices[0]["lang"], json!(want_lang), "{locale}");
+            assert_eq!(voices[0]["local_service"], json!(true), "{locale}");
+            assert_eq!(voices[0]["is_default"], json!(true), "{locale}");
+            assert!(voices[0]["name"].as_str().is_some_and(|n| !n.is_empty()), "{locale}");
+            assert!(
+                voices[1..].iter().all(|v| v["is_default"] == json!(false) && v["local_service"] == json!(true)),
+                "{locale}: only index 0 may be default"
+            );
+            // Idempotent on second call.
+            assert!(!super::align_speech_default_voice(&mut mobile), "{locale} idempotent");
+        }
+
+        // Empty speech.voices array on Android is also populated.
+        let mut empty_android = obj(json!({
+            "navigator": { "platform": "Android", "user_agent": PHONE_UA, "language": "de-DE" },
+            "speech": { "voices": [] }
+        }));
+        assert!(super::align_speech_default_voice(&mut empty_android));
+        assert_eq!(empty_android["speech"]["voices"][0]["lang"], json!("de-DE"));
+        assert_eq!(empty_android["speech"]["voices"][0]["is_default"], json!(true));
+
+        // Desktop profile without speech block is not unexpectedly populated.
+        let mut desktop_no_speech = obj(json!({
+            "navigator": { "platform": "Windows", "user_agent": WIN_UA, "language": "en-US" }
+        }));
+        assert!(!super::align_speech_default_voice(&mut desktop_no_speech));
+        assert!(desktop_no_speech.get("speech").is_none());
+    }
+
+    #[tokio::test]
+    async fn socks5_gate_fails_closed_without_direct_udp_probe() {
+        use super::{socks5_gate, socks5_gate_outcome};
+        use crate::space::proxy::UdpReach;
+
+        // Unit tests of pure gate decision.
+        assert_eq!(
+            socks5_gate_outcome("127.0.0.1", Ok(UdpReach { v4_ms: Some(15), v6_ms: None })),
+            (true, true)
+        );
+        assert_eq!(
+            socks5_gate_outcome("127.0.0.1", Ok(UdpReach { v4_ms: None, v6_ms: Some(20) })),
+            (true, false)
+        );
+        assert_eq!(
+            socks5_gate_outcome("127.0.0.1", Err("UDP_ASSOCIATE refused".into())),
+            (false, false)
+        );
+
+        // End-to-end against a loopback TCP-only SOCKS5 server (rejects UDP_ASSOCIATE with 0x07).
+        let _root = crate::store::test_root("launch-socks5-fail-closed");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut greet = [0u8; 3];
+                if sock.read_exact(&mut greet).await.is_ok() {
+                    let _ = sock.write_all(&[0x05, 0x00]).await;
+                    let mut req = [0u8; 10];
+                    if sock.read_exact(&mut req).await.is_ok() {
+                        // REP=0x07: command not supported (TCP-only SOCKS5).
+                        let _ = sock.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                    }
+                }
+            }
+        });
+        let entry: crate::space::proxy::ProxyEntry = serde_json::from_value(json!({
+            "id": "tcp-only",
+            "name": "TCP only",
+            "kind": "socks5",
+            "host": "127.0.0.1",
+            "port": addr.port(),
+        }))
+        .unwrap();
+        assert_eq!(socks5_gate(&entry).await, (false, false));
+    }
+
+    #[test]
+    fn cdp_launch_omits_remote_allow_origins_wildcard() {
+        let mut p = input(json!({ "_meta": { "id": "p-cdp", "rev": 1 }, "name": "Cdp" }), None);
+        p.cdp = true;
+        let opts = LaunchOpts { enable_cdp: true, ..UI };
+        let args = argv(&p, &opts, &settings());
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(args.iter().any(|a| a == "--shardx-automation"));
+        assert!(!args.iter().any(|a| a.starts_with("--remote-allow-origins")), "{args:?}");
     }
 }

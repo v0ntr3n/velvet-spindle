@@ -611,96 +611,99 @@ fn add_new(proxies: &mut Vec<ProxyEntry>, entries: Vec<ProxyEntry>) -> usize {
 
 // ---- UDP probe (SOCKS5 UDP_ASSOCIATE; RFC 1928 §7) ----
 
-/// The STUN addresses, resolved once per family. Testing a list of proxies
-/// asked DNS for the same name on every one of them.
-static STUN_V4: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-static STUN_V6: std::sync::OnceLock<SocketAddr> = std::sync::OnceLock::new();
-
-/// stun.l.google.com over IPv6, for a resolver that withholds AAAA on a machine without IPv6 (#179).
-const STUN_V6_FALLBACK: &str = "[2001:4860:4864:5:8000::1]:19302";
-/// stun.l.google.com over IPv4, for a resolver that has not answered in time (#226).
-const STUN_V4_FALLBACK: &str = "74.125.250.129:19302";
-/// A STUN name not resolved in this long gets its family's literal: a resolver sitting on AAAA held every probe (#226).
+/// Built-in STUN IPv6 literal (`stun.l.google.com`) — avoids host-OS DNS leaks.
+const STUN_V6_LITERAL: &str = "[2001:4860:4864:5:8000::1]:19302";
+/// Built-in STUN IPv4 literal (`stun.l.google.com`) — avoids host-OS DNS leaks.
+const STUN_V4_LITERAL: &str = "74.125.250.129:19302";
+/// Cap for waiting on an IPv6 STUN target future before proceeding with IPv4 (#226).
 const STUN_LOOKUP_CAP: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// `lookup`'s answer, or None once `cap` has passed.
-async fn within<T>(cap: std::time::Duration, lookup: impl std::future::Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(cap, lookup).await.ok().flatten()
+/// Parse a custom STUN server setting as an IPv4 or IPv6 literal (`ip[:port]` or `[ipv6][:port]`).
+/// Never resolves hostnames via host-OS DNS.
+fn parse_stun_literal(raw: &str, default_port: u16) -> Option<SocketAddr> {
+    let mut t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(i) = t.find("://") {
+        t = &t[i + 3..];
+    }
+    if t.contains('@') {
+        return None;
+    }
+    let t = t.split(['/', '?', '#']).next().unwrap_or("");
+    if let Some(rest) = t.strip_prefix('[') {
+        let (ip_str, after) = rest.split_once(']')?;
+        let ip: std::net::Ipv6Addr = ip_str.parse().ok()?;
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().ok().filter(|p| *p > 0)?
+        } else {
+            return None;
+        };
+        return Some(SocketAddr::new(std::net::IpAddr::V6(ip), port));
+    }
+    if let Ok(ip) = t.parse::<std::net::Ipv6Addr>() {
+        return Some(SocketAddr::new(std::net::IpAddr::V6(ip), default_port));
+    }
+    let (host, port) = match t.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0)?),
+        None => (t, default_port),
+    };
+    let ip: std::net::Ipv4Addr = host.parse().ok()?;
+    Some(SocketAddr::new(std::net::IpAddr::V4(ip), port))
 }
 
-/// A public STUN server of one family: what the relay is asked to reach.
-async fn resolve_stun(v6: bool) -> Result<SocketAddr> {
-    // A v4-mapped answer is the resolver standing in for an AAAA it did not ask for.
+/// Resolve the STUN target for one address family using IP literals only (zero host-OS DNS).
+fn resolve_stun_from(custom: Option<&str>, v6: bool) -> Result<SocketAddr> {
+    // Reject IPv4-mapped IPv6 literals so each family only receives native addresses.
     let of_family = |a: &SocketAddr| match a.ip() {
         std::net::IpAddr::V4(_) => !v6,
         std::net::IpAddr::V6(ip) => v6 && ip.to_ipv4_mapped().is_none(),
     };
-    // The operator's own (#157): Google's and Cloudflare's are unreachable
-    // from some networks. Resolved each time, so a changed setting applies at once.
-    let custom = crate::settings::load().ok().and_then(|s| s.stun_server).filter(|h| !h.trim().is_empty());
-    if let Some(raw) = custom {
-        let (host, port) = parse_host_port(&raw, 3478).context("the STUN server in Settings is not a host[:port]")?;
-        let lookup = async { tokio::net::lookup_host((host.as_str(), port)).await.map(|mut a| a.find(|a| of_family(a))) };
+    let default_addr = || -> SocketAddr {
+        (if v6 { STUN_V6_LITERAL } else { STUN_V4_LITERAL })
+            .parse()
+            .expect("a literal address")
+    };
+    // The operator's own (#157): accept IPv4/IPv6 literals without touching host DNS.
+    if let Some(raw) = custom.map(str::trim).filter(|h| !h.is_empty()) {
+        let addr = match parse_stun_literal(raw, 3478) {
+            Some(a) => a,
+            None if parse_host_port(raw, 3478).is_some() => {
+                anyhow::bail!(
+                    "the STUN server in Settings ({raw}) must be an IPv4 or IPv6 literal \
+                     (hostnames are not resolved via host DNS)"
+                );
+            }
+            None => anyhow::bail!("the STUN server in Settings is not an IP[:port] literal"),
+        };
+        if of_family(&addr) {
+            return Ok(addr);
+        }
         if v6 {
-            // Without an AAAA in time, IPv6 is asked of the defaults below.
-            if let Some(a) = within(STUN_LOOKUP_CAP, async { lookup.await.ok().flatten() }).await {
-                return Ok(a);
-            }
-        } else {
-            match lookup.await.with_context(|| format!("the STUN server in Settings ({host}) did not resolve"))? {
-                Some(a) => return Ok(a),
-                None => anyhow::bail!("the STUN server in Settings ({host}) has no IPv4 address"),
-            }
+            // A custom IPv4-only STUN literal falls back to the built-in IPv6 literal.
+            return Ok(default_addr());
         }
+        anyhow::bail!("the STUN server in Settings ({raw}) has no IPv4 address");
     }
-    let cache = if v6 { &STUN_V6 } else { &STUN_V4 };
-    if let Some(hit) = cache.get() {
-        return Ok(*hit);
-    }
-    const HOSTS: &[&str] = &[
-        "stun.l.google.com:19302",
-        "stun1.l.google.com:19302",
-        "stun.cloudflare.com:3478",
-    ];
-    let found = within(STUN_LOOKUP_CAP, async {
-        for h in HOSTS {
-            if let Ok(mut addrs) = tokio::net::lookup_host(*h).await {
-                if let Some(hit) = addrs.find(|a| of_family(a)) {
-                    return Some(hit);
-                }
-            }
-        }
-        None
-    })
-    .await;
-    let hit = found.unwrap_or_else(|| (if v6 { STUN_V6_FALLBACK } else { STUN_V4_FALLBACK }).parse().expect("a literal address"));
-    let _ = cache.set(hit);
-    Ok(hit)
+    Ok(default_addr())
 }
 
-/// Can THIS process send UDP at all? Answers the question the relay probe
-/// cannot: a VPN or firewall that passes TCP and drops UDP — and some do it
-/// per application, so the browser may be allowed where the launcher is not —
-/// looks exactly like a proxy without a relay. One STUN request straight out.
+/// A public STUN server of one family: what the relay is asked to reach.
+/// Uses IP literals exclusively so probing never triggers host-OS DNS lookups.
+async fn resolve_stun(v6: bool) -> Result<SocketAddr> {
+    let custom = crate::settings::load().ok().and_then(|s| s.stun_server);
+    resolve_stun_from(custom.as_deref(), v6)
+}
+
+/// Direct unproxied UDP probing is disabled: binding `0.0.0.0:0` and sending raw
+/// STUN datagrams from this computer's real IP bypasses the profile proxy.
+/// Retained for `space::proxy` export compatibility; always returns `false`.
+#[allow(dead_code)]
 pub async fn can_send_udp_directly() -> bool {
-    use tokio::net::UdpSocket;
-    use tokio::time::{timeout, Duration};
-    let Ok(stun) = resolve_stun(false).await else {
-        return false;
-    };
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
-        return false;
-    };
-    let mut req = vec![0x00u8, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
-    req.extend_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
-    if sock.send_to(&req, stun).await.is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 512];
-    matches!(
-        timeout(Duration::from_secs(4), sock.recv_from(&mut buf)).await,
-        Ok(Ok((n, _))) if n >= 20
-    )
+    false
 }
 
 /// What a SOCKS5 relay carried, by destination family (#179): the round trip
@@ -764,12 +767,13 @@ pub async fn probe_udp(entry: &ProxyEntry) -> Result<u128> {
 /// the probe stops at IPv4, which alone decides the launch.
 pub async fn probe_udp_reach(entry: &ProxyEntry, all: bool) -> Result<UdpReach> {
     let deadline = tokio::time::Instant::now() + TEST_DEADLINE;
-    // The lookups run beside the handshake; IPv6's is awaited only when IPv6 is asked.
-    let lookup = |v6: bool| {
-        let task = tokio::spawn(resolve_stun(v6));
-        async move { task.await.map_err(anyhow::Error::from).and_then(|r| r) }
-    };
-    let inner = probe_udp_inner(entry, lookup(false), lookup(true), all, deadline - std::time::Duration::from_millis(300));
+    let inner = probe_udp_inner(
+        entry,
+        resolve_stun(false),
+        resolve_stun(true),
+        all,
+        deadline - std::time::Duration::from_millis(300),
+    );
     tokio::time::timeout_at(deadline, inner)
         .await
         .map_err(|_| anyhow::anyhow!("the proxy did not finish the UDP exchange in time"))?
@@ -869,12 +873,17 @@ async fn probe_udp_inner(
                 .context("the UDP_ASSOCIATE reply stopped half-way")??;
             let port = read_port(&mut tcp).await?;
             let name = String::from_utf8_lossy(&name).to_string();
-            // Resolve what it named; if that leads nowhere, the peer.
-            let resolved = timeout(STEP_TIMEOUT, tokio::net::lookup_host((name.as_str(), port)))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .and_then(|mut it| it.find(|a| reachable(a.ip())));
+            // Parse IP literals directly; only fall back to host resolution if the
+            // relay returned a domain name for its own endpoint, else the TCP peer.
+            let resolved = if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+                reachable(ip).then(|| SocketAddr::new(ip, port))
+            } else {
+                timeout(STEP_TIMEOUT, tokio::net::lookup_host((name.as_str(), port)))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|mut it| it.find(|a| reachable(a.ip())))
+            };
             resolved.unwrap_or_else(|| SocketAddr::new(peer.ip(), port))
         }
         other => anyhow::bail!("the proxy answered UDP_ASSOCIATE with address type {other:#x}"),
@@ -2384,9 +2393,64 @@ mod tests {
         let r = probe_udp_inner(&fake_relay(v4_only).await, stun_at(STUN4), std::future::pending(), true, deadline).await.unwrap();
         assert_eq!(r.families(), ["ipv4"]);
         assert!(started.elapsed() < STUN_LOOKUP_CAP + std::time::Duration::from_secs(1), "{:?}", started.elapsed());
-        // The lookup itself gives up at its cap, and the probe then asks the literal.
-        assert_eq!(within(std::time::Duration::from_millis(50), std::future::pending::<Option<u8>>()).await, None);
-        assert_eq!(within(std::time::Duration::from_millis(50), async { Some(1) }).await, Some(1));
+    }
+
+    #[test]
+    fn resolve_stun_uses_ip_literals_and_never_resolves_hostnames() {
+        // Built-in defaults are IP literals (zero host DNS).
+        assert_eq!(resolve_stun_from(None, false).unwrap(), STUN_V4_LITERAL.parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun_from(None, true).unwrap(), STUN_V6_LITERAL.parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun_from(Some("  "), false).unwrap(), STUN_V4_LITERAL.parse::<SocketAddr>().unwrap());
+
+        // Custom IPv4 literals (with default port, explicit port, or scheme/path).
+        assert_eq!(resolve_stun_from(Some("192.0.2.10"), false).unwrap(), "192.0.2.10:3478".parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun_from(Some("192.0.2.10:19302"), false).unwrap(), "192.0.2.10:19302".parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun_from(Some("stun://192.0.2.10:5000/path"), false).unwrap(), "192.0.2.10:5000".parse::<SocketAddr>().unwrap());
+        // IPv4-only custom literal falls back to built-in IPv6 literal for v6 probes.
+        assert_eq!(resolve_stun_from(Some("192.0.2.10:3478"), true).unwrap(), STUN_V6_LITERAL.parse::<SocketAddr>().unwrap());
+
+        // Custom IPv6 literals (bracketed with/without port, or bare).
+        assert_eq!(resolve_stun_from(Some("[2001:db8::5]:3479"), true).unwrap(), "[2001:db8::5]:3479".parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun_from(Some("[2001:db8::5]"), true).unwrap(), "[2001:db8::5]:3478".parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun_from(Some("2001:db8::5"), true).unwrap(), "[2001:db8::5]:3478".parse::<SocketAddr>().unwrap());
+        let v4_err = resolve_stun_from(Some("[2001:db8::5]:3479"), false).unwrap_err().to_string();
+        assert!(v4_err.contains("no IPv4 address"), "{v4_err}");
+
+        // IPv4-mapped IPv6 literals are not treated as native IPv4 or IPv6.
+        assert!(resolve_stun_from(Some("[::ffff:192.0.2.1]:3478"), false).is_err());
+        assert_eq!(resolve_stun_from(Some("[::ffff:192.0.2.1]:3478"), true).unwrap(), STUN_V6_LITERAL.parse::<SocketAddr>().unwrap());
+
+        // Hostnames are rejected rather than resolved through host-OS DNS.
+        for host in ["stun.l.google.com:19302", "stun.miwifi.com:3478", "stun.cloudflare.com"] {
+            let err = resolve_stun_from(Some(host), false).unwrap_err().to_string();
+            assert!(err.contains("IPv4 or IPv6 literal"), "{host}: {err}");
+            assert!(resolve_stun_from(Some(host), true).is_err(), "{host}");
+        }
+
+        // Malformed inputs fail cleanly.
+        for bad in ["192.0.2.1:0", "192.0.2.1:99999", "user@192.0.2.1:3478", "[2001:db8::1]:0", "bad host"] {
+            assert!(resolve_stun_from(Some(bad), false).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_stun_reads_custom_literal_from_settings_and_direct_udp_is_disabled() {
+        let _root = crate::store::test_root("proxy-stun-literal");
+        assert_eq!(resolve_stun(false).await.unwrap(), STUN_V4_LITERAL.parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun(true).await.unwrap(), STUN_V6_LITERAL.parse::<SocketAddr>().unwrap());
+
+        let mut s = crate::settings::load().unwrap();
+        s.stun_server = Some("198.51.100.7:3479".into());
+        crate::settings::save(&s).unwrap();
+        assert_eq!(resolve_stun(false).await.unwrap(), "198.51.100.7:3479".parse::<SocketAddr>().unwrap());
+        assert_eq!(resolve_stun(true).await.unwrap(), STUN_V6_LITERAL.parse::<SocketAddr>().unwrap());
+
+        s.stun_server = Some("stun.example.invalid:3478".into());
+        crate::settings::save(&s).unwrap();
+        assert!(resolve_stun(false).await.is_err());
+
+        // Direct unproxied host UDP probe is permanently disabled.
+        assert!(!can_send_udp_directly().await);
     }
 
     #[tokio::test]
