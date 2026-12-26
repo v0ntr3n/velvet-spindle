@@ -186,7 +186,7 @@ test("Proxies: the empty hint's text is balanced (no lone-word last line)", asyn
   // Fix round 1 (M9): at 13px this hint now fits on one line inside the
   // kit's own max-w-[420px], which let the test pass vacuously. Force the
   // wrap the check actually needs, on the real element.
-  await hint.evaluate((el) => { el.style.maxWidth = "280px"; });
+  await hint.evaluate((el) => { el.style.maxWidth = "260px"; });
   await assertBalancedText(hint, { minLines: 2 });
 });
 

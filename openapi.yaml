@@ -198,7 +198,7 @@ paths:
           description: Case-insensitive; `win`/`osx`/`darwin` and `phone`/`mobile` (Android) aliases accepted.
           schema:
             type: string
-            enum: [Windows, macOS, Linux]
+            enum: [Windows, macOS, Linux, Android]
         - name: real_gpu
           in: query
           required: false
@@ -309,6 +309,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Temporary profiles are not offered in a team space yet.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /profiles/{id}:
     get:
@@ -394,8 +399,18 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Permission refused in the team space.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "404":
           description: No such profile.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Stale `_meta.rev` (the profile was modified concurrently).
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -476,6 +491,11 @@ paths:
                     nullable: true
                     description: >
                       Why `cdp` is null, when it is. Absent otherwise.
+        "400":
+          description: Invalid start request body, empty profile id, or invalid `headless` value.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "500":
           description: Binary not configured / spawn failed.
@@ -509,6 +529,11 @@ paths:
                   profile_id: { type: string }
                   stopped: { type: boolean }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile is neither in the active space nor running.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /profiles/{id}/cookies:
     get:
@@ -923,6 +948,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Extension updates are only available in the personal space.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /extensions/updates/check:
     post:
@@ -949,6 +979,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404":
           description: No extension with this id in the library.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Extension updates are only available in the personal space.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1002,6 +1037,11 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404":
           description: No extension with this id in the library.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Extension updates are only available in the personal space.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1854,6 +1894,11 @@ components:
       type: object
       properties:
         error: { type: string }
+        code: { type: string, description: Optional machine-readable error code from space/team doors. }
+        need: { type: string, description: Required permission right when `code` is forbidden. }
+        on: { type: string, description: Target scope when `code` is forbidden. }
+        current_revision: { type: integer, description: Current revision when stale. }
+        device_name: { type: string, description: Device currently holding a lease. }
       required: [error]
 
     FingerprintEnvelope:
@@ -2120,6 +2165,16 @@ components:
             and sets `_meta.real_gpu = true`; `false` clears `_meta.real_gpu`.
             When omitted and `fingerprint` is supplied, inherits
             `fingerprint._meta.real_gpu == true` if present.
+        password:
+          type: string
+          description: |
+            A password-protected profile's password (required to edit
+            anything other than name and colour).
+        rev:
+          type: integer
+          description: |
+            The `_meta.rev` previously read. Refused as stale (`409`) if the
+            profile was modified since that revision.
         fingerprint:
           allOf: [{ $ref: "#/components/schemas/Fingerprint" }]
           description: When present, REPLACES the stored fingerprint verbatim.
@@ -2132,7 +2187,7 @@ components:
           description: Library entry to base off; random match for `platform` when omitted.
         platform:
           type: string
-          enum: [Windows, macOS, Linux]
+          enum: [Windows, macOS, Linux, Android]
           description: Used to pick a random fingerprint when `fingerprint_id` is omitted; host OS when both omitted.
         proxy:
           type: string
@@ -2539,6 +2594,11 @@ components:
           type: array
           items: { type: string }
           description: Extension-library ids loaded at launch.
+        total_runtime_ms: { type: integer, format: int64 }
+        mobile: { type: boolean }
+        android_media: { type: boolean }
+        origin: { type: string, enum: [personal, team] }
+        protected: { type: boolean }
 
     ProfileListItem:
       allOf:
@@ -2549,6 +2609,7 @@ components:
               type: array
               items: { type: string }
               description: Tag ids, as `GET /tags` names them.
+            protected: { type: boolean }
             running: { type: boolean }
             pid: { type: integer, format: int64, nullable: true }
             cdp:
@@ -2575,6 +2636,16 @@ components:
             created_at: { type: string, nullable: true }
             pinned: { type: boolean }
             folder: { type: string }
+            total_runtime_ms: { type: integer, format: int64 }
+            gpu_preset_id: { type: string, nullable: true }
+            color: { type: string, nullable: true }
+            extensions:
+              type: array
+              items: { type: string }
+            screen_custom: { type: boolean }
+            media_devices_custom: { type: boolean }
+            android_media: { type: boolean }
+            real_gpu: { type: boolean }
             temporary: { type: boolean }
             rev:
               type: integer
@@ -2584,6 +2655,10 @@ components:
                 top of a change made through this API is refused rather than
                 silently reverting it. API edits are never refused; they read
                 the profile and write it back in one step.
+        tags:
+          type: array
+          items: { type: string }
+          description: Tag ids assigned to this profile.
         running: { type: boolean }
         cdp:
           nullable: true
@@ -2624,7 +2699,7 @@ components:
       properties:
         id: { type: string }
         label: { type: string }
-        platform: { type: string, enum: [Windows, macOS, Linux] }
+        platform: { type: string, enum: [Windows, macOS, Linux, Android] }
         chrome: { type: string, description: Chrome version string. }
         gpu: { type: string }
         builtin: { type: boolean, description: Part of the bundled starter set. }

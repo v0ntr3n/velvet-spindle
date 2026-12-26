@@ -295,6 +295,7 @@ fn param_f64(params: &Value, name: &str, vars: &HashMap<String, String>) -> Opti
 
 /// Viewport centre of the element a selector matches.
 async fn center_of(profile: &str, selector: &str) -> Result<(f64, f64)> {
+    cdp::validate_selector(selector)?;
     // Scoped DOM session so nodeId remains valid through DOM.getBoxModel and
     // DOM.disable runs immediately afterwards.
     let sel = selector.to_string();
@@ -358,6 +359,15 @@ async fn viewport_center(profile: &str) -> (f64, f64) {
 /// How long an element is given to turn up before the step gives in.
 const DEFAULT_WAIT_S: f64 = 5.0;
 
+fn next_wait_backoff_ms(cur: u64) -> u64 {
+    match cur {
+        0..=200 => 350,
+        201..=350 => 500,
+        351..=500 => 750,
+        _ => 1000,
+    }
+}
+
 /// The element's centre, waiting for it to appear.
 ///
 /// Every step that names an element goes through here. Asking once and failing
@@ -366,21 +376,48 @@ const DEFAULT_WAIT_S: f64 = 5.0;
 /// is a few hundred milliseconds away.
 async fn center_waiting(profile: &str, selector: &str, timeout_s: f64) -> Result<(f64, f64)> {
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.0, 600.0));
+    let mut backoff_ms = 200u64;
     loop {
         match center_of(profile, selector).await {
             Ok(p) => return Ok(p),
             Err(e) => {
                 // Reported at the moment of giving up, so the message says what
                 // was actually wrong and not merely that the wait ran out.
-                if Instant::now() >= deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
                     return Err(anyhow!(
                         "{selector} did not turn up within {}s ({e})",
                         tidy(timeout_s)
                     ));
                 }
+                tokio::time::sleep(Duration::from_millis(backoff_ms).min(left)).await;
+                backoff_ms = next_wait_backoff_ms(backoff_ms);
             }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Waits for `selector` to appear on `profile` within `timeout_s`, using
+/// exponential backoff (`300 -> 500 -> 750 -> 1000ms` capped at `1000ms`) clamped
+/// to the remaining deadline.
+async fn wait_for_element(profile: &str, selector: &str, timeout_s: f64) -> Result<()> {
+    let clamped = if timeout_s.is_finite() && timeout_s >= 0.0 {
+        timeout_s.min(3600.0)
+    } else {
+        0.0
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(clamped);
+    let mut backoff_ms = 300u64;
+    loop {
+        if exists(profile, selector).await {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(anyhow!("{selector} never showed up"));
+        }
+        tokio::time::sleep(Duration::from_millis(backoff_ms).min(left)).await;
+        backoff_ms = next_wait_backoff_ms(backoff_ms);
     }
 }
 
@@ -394,12 +431,248 @@ async fn exists(profile: &str, selector: &str) -> bool {
 }
 
 async fn click_at(profile: &str, x: f64, y: f64, button: &str) -> Result<()> {
-    cdp::page_call(profile, "Motion.createPointer", json!({ "x": x, "y": y })).await?;
-    cdp::page_call(profile, "Motion.glideTo", json!({ "x": x, "y": y })).await?;
+    cdp::glide_to(profile, x, y, None).await?;
     let clicks = if button == "double" { 2 } else { 1 };
     let b = if button == "right" { "right" } else { "left" };
     cdp::page_call(profile, "Motion.tap", json!({ "button": b, "clickCount": clicks })).await?;
     Ok(())
+}
+
+/// Resolves the requested [`crate::os_input::ControlMode`] from step parameters
+/// (`controlMode` / `control_mode`) or `SHARDX_CONTROL_MODE`, defaulting to
+/// `ControlMode::MotionCdp` for full compatibility with existing flows.
+fn resolve_control_mode(
+    p: &Value,
+    vars: &HashMap<String, String>,
+) -> crate::os_input::ControlMode {
+    if let Some(raw) = param(p, "controlMode").or_else(|| param(p, "control_mode")) {
+        let expanded = expand(raw, vars);
+        if let Ok(mode) = expanded.parse::<crate::os_input::ControlMode>() {
+            return mode;
+        }
+    }
+    crate::os_input::ControlMode::from_env().unwrap_or_default()
+}
+
+fn running_pid_for_profile(profile: &str) -> Option<u32> {
+    process::Tracker::shared()
+        .running()
+        .into_iter()
+        .find(|r| r.profile_id == profile)
+        .map(|r| r.pid)
+        .filter(|&pid| pid != 0)
+}
+
+fn resolve_effective_control_mode(
+    requested: crate::os_input::ControlMode,
+    profile: &str,
+    is_mobile: bool,
+) -> crate::os_input::ControlMode {
+    let has_pid = running_pid_for_profile(profile).is_some();
+    requested.resolve_for_session(cfg!(windows), false, is_mobile, has_pid)
+}
+
+async fn window_target_for_profile(profile: &str) -> Result<crate::os_input::WindowTarget> {
+    let pid = running_pid_for_profile(profile)
+        .ok_or_else(|| anyhow!("profile {profile} has no running browser PID for os_input"))?;
+    let (css_w, css_h) = viewport_size(profile).await;
+    let dpr = crate::space::profile::load_raw(profile)
+        .ok()
+        .and_then(|st| {
+            st.config
+                .get("screen")
+                .and_then(|s| s.get("device_pixel_ratio"))
+                .and_then(|v| v.as_f64())
+        })
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(1.0);
+
+    #[cfg(windows)]
+    if let Ok((client_w, client_h)) = crate::os_input::win32::client_rect_size(pid) {
+        if css_w > 0.0 && css_h > 0.0 && client_w > 0 && client_h > 0 {
+            let eff_dpr = (client_w as f64) / css_w;
+            let offset_x = (((client_w as f64) - css_w * eff_dpr) / 2.0).max(0.0);
+            let offset_y = ((client_h as f64) - css_h * eff_dpr).max(0.0);
+            return Ok(crate::os_input::WindowTarget::new(
+                pid, offset_x, offset_y, eff_dpr,
+            ));
+        }
+    }
+
+    Ok(crate::os_input::WindowTarget::new(pid, 0.0, 87.0 * dpr, dpr))
+}
+
+struct MotionCdpDriver {
+    profile_id: String,
+}
+
+impl MotionCdpDriver {
+    fn button_name(button: crate::os_input::MouseButton) -> &'static str {
+        match button {
+            crate::os_input::MouseButton::Left => "left",
+            crate::os_input::MouseButton::Right => "right",
+            crate::os_input::MouseButton::Middle => "middle",
+        }
+    }
+}
+
+impl crate::os_input::InputDriver for MotionCdpDriver {
+    fn move_to<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+        x: f64,
+        y: f64,
+        target_width: Option<f64>,
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move { cdp::glide_to(&self.profile_id, x, y, target_width).await })
+    }
+
+    fn click<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+        x: f64,
+        y: f64,
+        button: crate::os_input::MouseButton,
+        clicks: u32,
+        target_width: Option<f64>,
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move {
+            cdp::glide_to(&self.profile_id, x, y, target_width).await?;
+            cdp::page_call(
+                &self.profile_id,
+                "Motion.tap",
+                json!({
+                    "button": Self::button_name(button),
+                    "clickCount": clicks.max(1),
+                }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn drag<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        button: crate::os_input::MouseButton,
+        target_width: Option<f64>,
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move {
+            cdp::glide_to(&self.profile_id, x0, y0, target_width).await?;
+            cdp::drag_to(
+                &self.profile_id,
+                x1,
+                y1,
+                Self::button_name(button),
+                target_width,
+            )
+            .await
+        })
+    }
+
+    fn wheel<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move {
+            let need_glide = match cdp::pointer_pos(&self.profile_id) {
+                None => true,
+                Some((cx, cy)) => (cx - x).hypot(cy - y) > 1.0,
+            };
+            if need_glide {
+                cdp::glide_to(&self.profile_id, x, y, None).await?;
+            }
+            let mut args = json!({ "deltaY": delta_y });
+            if delta_x != 0.0 {
+                args["deltaX"] = json!(delta_x);
+            }
+            cdp::page_call(&self.profile_id, "Motion.wheel", args).await?;
+            Ok(())
+        })
+    }
+
+    fn type_text<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+        text: &'a str,
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move {
+            cdp::page_call(&self.profile_id, "Motion.enterText", json!({ "text": text })).await?;
+            Ok(())
+        })
+    }
+
+    fn press_key<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+        key: &'a str,
+        modifiers: &'a [String],
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move {
+            let mut args = json!({ "key": key });
+            if !modifiers.is_empty() {
+                args["modifiers"] = json!(modifiers);
+            }
+            cdp::page_call(&self.profile_id, "Motion.pressKey", args).await?;
+            Ok(())
+        })
+    }
+
+    fn reset<'a>(
+        &'a self,
+        _target: crate::os_input::WindowTarget,
+    ) -> crate::os_input::DriverFuture<'a> {
+        Box::pin(async move {
+            cdp::page_call(&self.profile_id, "Motion.destroyPointer", json!({})).await?;
+            Ok(())
+        })
+    }
+}
+
+enum DesktopDriver {
+    MotionCdp(MotionCdpDriver),
+    OsInput(crate::os_input::OsInputDriver),
+}
+
+impl DesktopDriver {
+    async fn select(
+        profile: &str,
+        p: &Value,
+        vars: &HashMap<String, String>,
+        is_mobile: bool,
+    ) -> Result<(Self, crate::os_input::WindowTarget)> {
+        let requested = resolve_control_mode(p, vars);
+        match resolve_effective_control_mode(requested, profile, is_mobile) {
+            crate::os_input::ControlMode::OsInput => {
+                let target = window_target_for_profile(profile).await?;
+                Ok((
+                    Self::OsInput(crate::os_input::OsInputDriver::new()),
+                    target,
+                ))
+            }
+            crate::os_input::ControlMode::MotionCdp | crate::os_input::ControlMode::Auto => Ok((
+                Self::MotionCdp(MotionCdpDriver {
+                    profile_id: profile.to_string(),
+                }),
+                crate::os_input::WindowTarget::new(0, 0.0, 0.0, 1.0),
+            )),
+        }
+    }
+
+    fn as_driver(&self) -> &dyn crate::os_input::InputDriver {
+        match self {
+            Self::MotionCdp(d) => d,
+            Self::OsInput(d) => d,
+        }
+    }
 }
 
 /// One frame of a chain of calls: a module block, or a saved project called as
@@ -951,6 +1224,7 @@ fn gather_text(node: &Value, out: &mut String) {
 
 /// The text under the first element a selector matches.
 async fn element_text(profile: &str, selector: &str) -> Result<String> {
+    cdp::validate_selector(selector)?;
     let sel = selector.to_string();
     cdp::with_dom(profile, move |dom| async move {
         let node = *dom
@@ -2437,16 +2711,29 @@ async fn run_block(
                                        json!({ "x": x, "y": y, "tapCount": taps })).await?;
                     }
                 }
-            } else if block.kind == "hover" {
-                cdp::page_call(profile, "Motion.createPointer", json!({ "x": x, "y": y })).await?;
-                cdp::page_call(profile, "Motion.glideTo", json!({ "x": x, "y": y })).await?;
             } else {
-                let b = match block.kind.as_str() {
-                    "doubleClick" => "double",
-                    "rightClick" => "right",
-                    _ => "left",
-                };
-                click_at(profile, x, y, b).await?;
+                let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
+                match block.kind.as_str() {
+                    "hover" => driver.as_driver().move_to(target, x, y, None).await?,
+                    "doubleClick" => {
+                        driver
+                            .as_driver()
+                            .click(target, x, y, crate::os_input::MouseButton::Left, 2, None)
+                            .await?
+                    }
+                    "rightClick" => {
+                        driver
+                            .as_driver()
+                            .click(target, x, y, crate::os_input::MouseButton::Right, 1, None)
+                            .await?
+                    }
+                    _ => {
+                        driver
+                            .as_driver()
+                            .click(target, x, y, crate::os_input::MouseButton::Left, 1, None)
+                            .await?
+                    }
+                }
             }
             if follows_new_tab(&block.kind, p) {
                 follow_new_tab(profile, tabs_before, run).await?;
@@ -2489,17 +2776,16 @@ async fn run_block(
                 }
                 return Ok(Flow::Next);
             }
-            let button = param(p, "button").unwrap_or("left");
-            cdp::page_call(profile, "Motion.createPointer", json!({ "x": x0, "y": y0 })).await?;
-            // Glide to the start first: the press has to land on the thing
-            // being dragged, and createPointer only says where the hand is.
-            cdp::page_call(profile, "Motion.glideTo", json!({ "x": x0, "y": y0 })).await?;
-            cdp::page_call(
-                profile,
-                "Motion.dragTo",
-                json!({ "x": x1, "y": y1, "button": button }),
-            )
-            .await?;
+            let button = match param(p, "button").unwrap_or("left") {
+                "right" => crate::os_input::MouseButton::Right,
+                "middle" => crate::os_input::MouseButton::Middle,
+                _ => crate::os_input::MouseButton::Left,
+            };
+            let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
+            driver
+                .as_driver()
+                .drag(target, x0, y0, x1, y1, button, None)
+                .await?;
         }
         "scroll" => {
             let dy = param_f64(p, "deltaY", vars).unwrap_or(0.0);
@@ -2551,26 +2837,34 @@ async fn run_block(
                 }
                 return Ok(Flow::Next);
             }
-            cdp::page_call(profile, "Motion.createPointer", json!({ "x": px, "y": py })).await?;
-            let mut args = json!({ "deltaY": dy });
-            if dx != 0.0 {
-                args["deltaX"] = json!(dx);
-            }
-            cdp::page_call(profile, "Motion.wheel", args).await?;
+            let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
+            driver.as_driver().wheel(target, px, py, dx, dy).await?;
         }
         "type" => {
+            let desktop_driver = if bound.mobile {
+                None
+            } else {
+                Some(DesktopDriver::select(profile, p, vars, bound.mobile).await?)
+            };
             if let Some(sel) = param(p, "selector") {
                 let (x, y) = center_waiting(profile, &expand(sel, vars), wait_for(p, vars)).await?;
                 if bound.mobile {
                     touch_front(profile).await;
                     cdp::page_call(profile, "Motion.touchTap", json!({ "x": x, "y": y })).await?;
-                } else {
-                    click_at(profile, x, y, "left").await?;
+                } else if let Some((driver, target)) = desktop_driver.as_ref() {
+                    driver
+                        .as_driver()
+                        .click(*target, x, y, crate::os_input::MouseButton::Left, 1, None)
+                        .await?;
                 }
             }
             let text = expand(param(p, "text").unwrap_or(""), vars);
             if !text.is_empty() {
-                cdp::page_call(profile, "Motion.enterText", json!({ "text": text })).await?;
+                if let Some((driver, target)) = desktop_driver.as_ref() {
+                    driver.as_driver().type_text(*target, &text).await?;
+                } else {
+                    cdp::page_call(profile, "Motion.enterText", json!({ "text": text })).await?;
+                }
             }
         }
         "press" => {
@@ -2592,20 +2886,33 @@ async fn run_block(
                     mods.join("+")
                 ));
             }
-            let mut args = json!({ "key": key });
-            if !mods.is_empty() {
-                args["modifiers"] = json!(mods);
+            if bound.mobile {
+                let mut args = json!({ "key": key });
+                if !mods.is_empty() {
+                    args["modifiers"] = json!(mods);
+                }
+                cdp::page_call(profile, "Motion.pressKey", args).await?;
+            } else {
+                let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
+                driver.as_driver().press_key(target, &key, &mods).await?;
             }
-            cdp::page_call(profile, "Motion.pressKey", args).await?;
         }
         "clear" => {
+            let desktop_driver = if bound.mobile {
+                None
+            } else {
+                Some(DesktopDriver::select(profile, p, vars, bound.mobile).await?)
+            };
             if let Some(sel) = param(p, "selector") {
                 let (x, y) = center_waiting(profile, &expand(sel, vars), wait_for(p, vars)).await?;
                 if bound.mobile {
                     touch_front(profile).await;
                     cdp::page_call(profile, "Motion.touchTap", json!({ "x": x, "y": y })).await?;
-                } else {
-                    click_at(profile, x, y, "left").await?;
+                } else if let Some((driver, target)) = desktop_driver.as_ref() {
+                    driver
+                        .as_driver()
+                        .click(*target, x, y, crate::os_input::MouseButton::Left, 1, None)
+                        .await?;
                 }
             }
             if bound.mobile {
@@ -2618,14 +2925,10 @@ async fn run_block(
                     cdp::page_call(profile, "Motion.pressKey",
                                    json!({ "key": "Backspace" })).await?;
                 }
-            } else {
-                cdp::page_call(
-                    profile,
-                    "Motion.pressKey",
-                    json!({ "key": "a", "modifiers": ["Accel"] }),
-                )
-                .await?;
-                cdp::page_call(profile, "Motion.pressKey", json!({ "key": "Backspace" })).await?;
+            } else if let Some((driver, target)) = desktop_driver.as_ref() {
+                let accel = vec!["Accel".to_string()];
+                driver.as_driver().press_key(*target, "a", &accel).await?;
+                driver.as_driver().press_key(*target, "Backspace", &[]).await?;
             }
         }
         "wait" => {
@@ -2634,17 +2937,10 @@ async fn run_block(
         }
         "waitFor" => {
             let sel = expand(param(p, "selector").context("no element")?, vars);
-            let secs = param_f64(p, "timeout", vars).unwrap_or(15.0);
-            let deadline = Instant::now() + Duration::from_secs_f64(secs);
-            loop {
-                if exists(profile, &sel).await {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(anyhow!("{sel} never showed up"));
-                }
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
+            let secs = param_f64(p, "timeout", vars)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(15.0);
+            wait_for_element(profile, &sel, secs).await?;
         }
         "ifExists" => {
             let sel = expand(param(p, "selector").context("no element")?, vars);
@@ -4397,5 +4693,209 @@ mod tests {
         );
 
         cdp::tests::remove_mock_session(&pid);
+    }
+
+    #[test]
+    fn next_wait_backoff_ms_follows_exponential_schedule() {
+        assert_eq!(next_wait_backoff_ms(200), 350);
+        assert_eq!(next_wait_backoff_ms(300), 500);
+        assert_eq!(next_wait_backoff_ms(350), 500);
+        assert_eq!(next_wait_backoff_ms(500), 750);
+        assert_eq!(next_wait_backoff_ms(750), 1000);
+        assert_eq!(next_wait_backoff_ms(1000), 1000);
+    }
+
+    #[tokio::test]
+    async fn wait_for_element_backs_off_exponentially_and_clamps_to_deadline() {
+        let pid = format!("runner-waitfor-backoff-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid, |method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelectorAll" => Ok(json!({ "nodeIds": [] })),
+            other => Err(format!("unexpected method: {other}")),
+        });
+
+        let start = Instant::now();
+        let err = wait_for_element(&pid, "#missing", 0.45)
+            .await
+            .expect_err("missing element must time out");
+        let elapsed = start.elapsed();
+        cdp::tests::remove_mock_session(&pid);
+
+        assert!(err.to_string().contains("#missing never showed up"));
+        assert!(elapsed >= Duration::from_millis(420), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_millis(850), "elapsed={elapsed:?}");
+        let dom_enables = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.as_str() == "DOM.enable")
+            .count();
+        // At 0ms (fails -> sleep 300ms), ~300ms (fails -> sleep ~150ms clamped), ~450ms (fails -> deadline reached).
+        assert!(dom_enables <= 3, "expected bounded backoff polls, got {dom_enables}");
+    }
+
+    #[tokio::test]
+    async fn wait_for_element_succeeds_after_initial_backoff() {
+        let pid = format!("runner-waitfor-appears-{}", uuid::Uuid::new_v4().simple());
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_cb = polls.clone();
+        let _calls = cdp::tests::install_mock_session(&pid, move |method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelectorAll" => {
+                let n = polls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n >= 2 {
+                    Ok(json!({ "nodeIds": [42] }))
+                } else {
+                    Ok(json!({ "nodeIds": [] }))
+                }
+            }
+            "DOM.getBoxModel" => Ok(json!({
+                "model": { "content": [10.0, 10.0, 30.0, 10.0, 30.0, 30.0, 10.0, 30.0] }
+            })),
+            other => Err(format!("unexpected method: {other}")),
+        });
+
+        let start = Instant::now();
+        wait_for_element(&pid, "#ready", 2.0)
+            .await
+            .expect("element should appear on second poll");
+        let elapsed = start.elapsed();
+        cdp::tests::remove_mock_session(&pid);
+
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(elapsed >= Duration::from_millis(280), "elapsed={elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn center_waiting_backs_off_exponentially_and_clamps_to_deadline() {
+        let pid = format!("runner-wait-backoff-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid, |method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelectorAll" => Ok(json!({ "nodeIds": [] })),
+            other => Err(format!("unexpected method: {other}")),
+        });
+
+        let start = Instant::now();
+        let err = center_waiting(&pid, "#missing", 0.35)
+            .await
+            .expect_err("missing element must time out");
+        let elapsed = start.elapsed();
+        cdp::tests::remove_mock_session(&pid);
+
+        assert!(err.to_string().contains("#missing did not turn up"));
+        assert!(elapsed >= Duration::from_millis(320), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_millis(750), "elapsed={elapsed:?}");
+        let dom_enables = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.as_str() == "DOM.enable")
+            .count();
+        // At 0ms (fails -> sleep 200ms), ~200ms (fails -> sleep 150ms clamped), ~350ms (fails -> deadline reached).
+        assert!(dom_enables <= 4, "expected bounded backoff polls, got {dom_enables}");
+    }
+
+    #[tokio::test]
+    async fn click_at_creates_pointer_once_off_target_and_reuses_it() {
+        let pid = format!("runner-click-ptr-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid, |method, _| match method {
+            "Page.getLayoutMetrics" => Ok(json!({
+                "cssVisualViewport": { "clientWidth": 1280.0, "clientHeight": 800.0 }
+            })),
+            _ => Ok(json!({})),
+        });
+
+        click_at(&pid, 500.0, 300.0, "left").await.expect("first click");
+        click_at(&pid, 620.0, 380.0, "right").await.expect("second click");
+        cdp::tests::remove_mock_session(&pid);
+
+        let sent = calls.lock().unwrap().clone();
+        assert_eq!(sent.iter().filter(|m| m.as_str() == "Motion.createPointer").count(), 1);
+        assert_eq!(sent.iter().filter(|m| m.as_str() == "Motion.glideTo").count(), 2);
+        assert_eq!(sent.iter().filter(|m| m.as_str() == "Motion.tap").count(), 2);
+    }
+
+    #[test]
+    fn resolve_control_mode_respects_step_params_and_defaults_to_motion_cdp() {
+        let mut vars = HashMap::new();
+        vars.insert("mode".into(), "os_input".into());
+
+        // When no param and no SHARDX_CONTROL_MODE env, falls back cleanly.
+        assert_eq!(
+            resolve_control_mode(&json!({ "controlMode": "auto" }), &vars),
+            crate::os_input::ControlMode::Auto
+        );
+        assert_eq!(
+            resolve_control_mode(&json!({ "control_mode": "{{mode}}" }), &vars),
+            crate::os_input::ControlMode::OsInput
+        );
+        assert_eq!(
+            resolve_control_mode(&json!({ "controlMode": "motion_cdp" }), &vars),
+            crate::os_input::ControlMode::MotionCdp
+        );
+        if std::env::var_os("SHARDX_CONTROL_MODE").is_none() {
+            assert_eq!(
+                resolve_control_mode(&json!({}), &vars),
+                crate::os_input::ControlMode::MotionCdp
+            );
+        }
+        // Without a running browser PID in Tracker, Auto falls back to MotionCdp.
+        assert_eq!(
+            resolve_effective_control_mode(
+                crate::os_input::ControlMode::Auto,
+                "missing-profile",
+                false
+            ),
+            crate::os_input::ControlMode::MotionCdp
+        );
+    }
+
+    #[tokio::test]
+    async fn input_driver_motion_cdp_dispatches_desktop_actions() {
+        use crate::os_input::{InputDriver, MouseButton, WindowTarget};
+
+        let pid = format!("runner-driver-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid, |method, _| match method {
+            "Page.getLayoutMetrics" => Ok(json!({
+                "cssVisualViewport": { "clientWidth": 1280.0, "clientHeight": 800.0 }
+            })),
+            _ => Ok(json!({})),
+        });
+
+        let driver = MotionCdpDriver {
+            profile_id: pid.clone(),
+        };
+        let target = WindowTarget::new(0, 0.0, 0.0, 1.0);
+        driver.move_to(target, 200.0, 150.0, Some(80.0)).await.unwrap();
+        driver
+            .click(target, 300.0, 220.0, MouseButton::Left, 1, Some(100.0))
+            .await
+            .unwrap();
+        driver
+            .drag(target, 300.0, 220.0, 420.0, 260.0, MouseButton::Left, None)
+            .await
+            .unwrap();
+        driver.wheel(target, 420.0, 260.0, 0.0, 240.0).await.unwrap();
+        driver.type_text(target, "hi").await.unwrap();
+        driver
+            .press_key(target, "Enter", &["Control".into()])
+            .await
+            .unwrap();
+        driver.reset(target).await.unwrap();
+
+        cdp::tests::remove_mock_session(&pid);
+
+        let sent = calls.lock().unwrap().clone();
+        assert_eq!(sent.iter().filter(|m| m.as_str() == "Motion.createPointer").count(), 1);
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.glideTo"));
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.tap"));
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.dragTo"));
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.wheel"));
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.enterText"));
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.pressKey"));
+        assert!(sent.iter().any(|m| m.as_str() == "Motion.destroyPointer"));
     }
 }

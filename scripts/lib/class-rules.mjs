@@ -209,7 +209,7 @@ export function scanRules(root) {
   const walk = (dir) => {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
-      const rel = relative(root, p);
+      const rel = relative(root, p).replace(/\\/g, "/");
       if (SKIP.some((re) => re.test(rel))) continue;
       if (statSync(p).isDirectory()) walk(p);
       else if (/\.(tsx?|jsx?)$/.test(name)) {

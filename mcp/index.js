@@ -22,29 +22,28 @@ import {
   createSecuredMcpHttpServer,
   resolveHttpToken,
 } from "./security.js";
+import {
+  ensurePointerForEntry,
+  getMotionEntry,
+  getViewportSize,
+  guardStealthCdpSession,
+  invalidateMotionPage,
+  releaseMotionPointer,
+} from "./motion.js";
+import {
+  START_API_TIMEOUT_MS,
+  apiRequest,
+  resolveApiTimeoutMs,
+} from "./api.js";
 
 const API = (process.env.SHARDX_API || "http://127.0.0.1:40325").replace(/\/+$/, "");
 const TOKEN = process.env.SHARDX_TOKEN || "";
+const API_TIMEOUT_MS = resolveApiTimeoutMs(process.env);
 
 // ---------- HTTP API helper ----------
 
-async function api(path, { method = "GET", body } = {}) {
-  const res = await fetch(API + path, {
-    method,
-    headers: {
-      ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}),
-      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-    },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const text = await res.text();
-  let data;
-  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-  if (!res.ok) {
-    const msg = data && data.error ? data.error : `HTTP ${res.status}`;
-    throw new Error(`${method} ${path} → ${msg}`);
-  }
-  return data;
+async function api(path, { method = "GET", body, timeoutMs = API_TIMEOUT_MS } = {}) {
+  return apiRequest(API, path, { method, body, token: TOKEN, timeoutMs });
 }
 
 // ---------- CDP (patchright) connection cache ----------
@@ -59,6 +58,7 @@ async function cdpEndpoint(profileId, { autostart = true, headless = false } = {
     const started = await api(`/profiles/${profileId}/start`, {
       method: "POST",
       body: { headless },
+      timeoutMs: Math.max(API_TIMEOUT_MS, START_API_TIMEOUT_MS),
     });
     entry = { cdp: started.cdp };
   }
@@ -108,30 +108,17 @@ const TIMEOUT = 15000;
 // and answers "no live frame" to every command. These wrappers only turn a
 // selector into the coordinates the domain wants.
 
-const motion = new Map(); // profile_id → { page, session, pointer }
+const motion = new Map(); // profile_id → Map(page → { page, session, pointer, pendingInit })
 
 async function motionFor(profileId, opts) {
   const page = await pageFor(profileId, opts);
-  const cur = motion.get(profileId);
-  if (cur && cur.page === page && !page.isClosed()) return cur;
-  // A new page means a new session, and a pointer that does not exist on it.
-  const m = { page, session: await page.context().newCDPSession(page), pointer: false };
-  motion.set(profileId, m);
-  return m;
+  return getMotionEntry(motion, profileId, page);
 }
 
 // Resting cursor position. Never the target — a glide starting on top of what
 // it aims at has no trajectory and no duration.
-async function ensurePointer(m, page) {
-  if (m.pointer) return;
-  const [w, h] = await page
-    .evaluate(() => [window.innerWidth, window.innerHeight])
-    .catch(() => [1280, 800]);
-  await m.session.send("Motion.createPointer", {
-    x: Math.round(w * 0.15),
-    y: Math.round(h * 0.8),
-  });
-  m.pointer = true;
+async function ensurePointer(m, page, target) {
+  return ensurePointerForEntry(m, page, target);
 }
 
 // Selector → viewport point. Scrolled into view first; `width` travels along
@@ -193,7 +180,7 @@ async function requireTouch(profileId, page, what) {
 }
 
 async function glide(m, page, target) {
-  await ensurePointer(m, page);
+  await ensurePointer(m, page, target);
   const r = await m.session.send("Motion.glideTo", {
     x: target.x,
     y: target.y,
@@ -221,15 +208,17 @@ server.tool(
     // token is wrong, which is a different problem from nothing listening,
     // and the two were impossible to tell apart from a failing tool call.
     try {
-      const res = await fetch(API + "/health");
-      if (!res.ok) {
-        return text({ ok: false, api: API, reason: `the API answered HTTP ${res.status}` });
-      }
+      await api("/health", { timeoutMs: Math.min(API_TIMEOUT_MS, 5000) });
     } catch (e) {
+      const msg = String(e && e.message ? e.message : e);
+      const httpMatch = /HTTP (\d+)/.exec(msg);
+      if (httpMatch) {
+        return text({ ok: false, api: API, reason: `the API answered HTTP ${httpMatch[1]}` });
+      }
       return text({
         ok: false, api: API,
         reason: "nothing answered — is the launcher running with the local API enabled in Settings → API & MCP, and is SHARDX_API right?",
-        detail: String(e && e.message ? e.message : e),
+        detail: msg,
       });
     }
     try {
@@ -398,6 +387,7 @@ server.tool(
   async ({ id, headless, lean, cdp, password }) =>
     text(await api(`/profiles/${id}/start`, {
       method: "POST",
+      timeoutMs: Math.max(API_TIMEOUT_MS, START_API_TIMEOUT_MS),
       body: {
         headless: headless === "light" ? "light" : !!headless,
         lean,
@@ -1170,7 +1160,7 @@ server.tool(
   async ({ profile_id, index }) => {
     const ctx = await contextFor(profile_id);
     const page = ctx.pages()[index];
-    if (!page) throw new Error(`no tab at index ${index}`);
+    if (!page || page.isClosed()) throw new Error(`no tab at index ${index}`);
     await page.bringToFront().catch(() => {});
     activePage.set(profile_id, page);
     return text({ url: page.url(), title: await page.title() });
@@ -1186,8 +1176,9 @@ server.tool(
     const pages = ctx.pages();
     const page = index === undefined ? activePage.get(profile_id) : pages[index];
     if (!page) throw new Error(`no tab to close`);
+    await invalidateMotionPage(motion, profile_id, page);
+    if (activePage.get(profile_id) === page) activePage.delete(profile_id);
     await page.close();
-    activePage.delete(profile_id);
     return text(`closed tab`);
   },
 );
@@ -1632,7 +1623,7 @@ server.tool(
   },
   async ({ profile_id, offline, latency_ms, download_kbps, upload_kbps }) => {
     const page = await pageFor(profile_id);
-    const client = await page.context().newCDPSession(page);
+    const client = guardStealthCdpSession(await page.context().newCDPSession(page));
     await applyNetworkConditions(client, {
       offline: !!offline,
       latency: latency_ms ?? 0,
@@ -1792,11 +1783,7 @@ server.tool(
   "Drop this profile's pointer. Rarely needed — the next human_* call makes a new one.",
   { profile_id: z.string() },
   async ({ profile_id }) => {
-    const m = motion.get(profile_id);
-    if (m?.pointer) {
-      await m.session.send("Motion.destroyPointer").catch(() => {});
-      m.pointer = false;
-    }
+    await releaseMotionPointer(motion, profile_id, activePage.get(profile_id));
     return text("pointer released");
   },
 );
@@ -1889,10 +1876,8 @@ server.tool(
     if (selector || (typeof x === "number" && typeof y === "number")) {
       from = await fingerPoint(page, { selector, x, y });
     } else {
-      const [w, h] = await page
-        .evaluate(() => [window.innerWidth, window.innerHeight])
-        .catch(() => [390, 844]);
-      from = { x: Math.round(w / 2), y: Math.round(h / 2) };
+      const { vw, vh } = await getViewportSize(m.session, page, { vw: 390, vh: 844 });
+      from = { x: Math.round(vw / 2), y: Math.round(vh / 2) };
     }
     const toX = typeof to_x === "number" ? to_x : from.x + (dx ?? 0);
     const toY = typeof to_y === "number" ? to_y : from.y + (dy ?? 0);
@@ -1971,10 +1956,8 @@ server.tool(
     if (selector || (typeof x === "number" && typeof y === "number")) {
       at = await fingerPoint(page, { selector, x, y });
     } else {
-      const [w, h] = await page
-        .evaluate(() => [window.innerWidth, window.innerHeight])
-        .catch(() => [390, 844]);
-      at = { x: Math.round(w / 2), y: Math.round(h / 2) };
+      const { vw, vh } = await getViewportSize(m.session, page, { vw: 390, vh: 844 });
+      at = { x: Math.round(vw / 2), y: Math.round(vh / 2) };
     }
     const r = await m.session.send("Motion.pinch", {
       x: at.x,

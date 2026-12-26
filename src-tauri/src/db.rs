@@ -30,6 +30,33 @@ enum Handle {
     Mongo(mongodb::sync::Database),
 }
 
+fn close_handle(handle: Handle) {
+    match handle {
+        Handle::Sqlite(conn) => {
+            if let Err((_, err)) = conn.close() {
+                eprintln!("[db] sqlite close warning: {err}");
+            }
+        }
+        other => drop(other),
+    }
+}
+
+fn open_sqlite_conn(target: &str) -> Result<SqliteConn> {
+    let t = target.trim();
+    let conn = if t.is_empty() || t == ":memory:" {
+        SqliteConn::open_in_memory()?
+    } else {
+        if let Some(dir) = std::path::Path::new(t).parent() {
+            if !dir.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
+        SqliteConn::open(t)?
+    };
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    Ok(conn)
+}
+
 fn conns() -> &'static Mutex<HashMap<String, Handle>> {
     static C: OnceLock<Mutex<HashMap<String, Handle>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
@@ -43,19 +70,7 @@ fn conns() -> &'static Mutex<HashMap<String, Handle>> {
 /// the URI.
 pub fn open(name: &str, driver: &str, target: &str, database: Option<&str>) -> Result<()> {
     let handle = match driver.trim().to_ascii_lowercase().as_str() {
-        "" | "sqlite" => {
-            let t = target.trim();
-            if t.is_empty() || t == ":memory:" {
-                Handle::Sqlite(SqliteConn::open_in_memory()?)
-            } else {
-                if let Some(dir) = std::path::Path::new(t).parent() {
-                    if !dir.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                }
-                Handle::Sqlite(SqliteConn::open(t)?)
-            }
-        }
+        "" | "sqlite" => Handle::Sqlite(open_sqlite_conn(target)?),
         "postgres" | "postgresql" | "pg" => {
             // NoTls: a TLS connector is a later addition; local/dev servers and
             // sslmode=disable work now.
@@ -77,10 +92,13 @@ pub fn open(name: &str, driver: &str, target: &str, database: Option<&str>) -> R
         }
         other => return Err(anyhow!("unknown database driver \"{other}\"")),
     };
-    conns()
+    let prev = conns()
         .lock()
         .map_err(|_| anyhow!("db lock poisoned"))?
         .insert(name.to_string(), handle);
+    if let Some(old) = prev {
+        close_handle(old);
+    }
     Ok(())
 }
 
@@ -247,17 +265,23 @@ pub fn scalar_to_string(v: &Value) -> String {
     }
 }
 
-/// Forgets one connection.
+/// Forgets one connection and closes it cleanly outside the registry lock.
 pub fn close(name: &str) {
-    if let Ok(mut g) = conns().lock() {
-        g.remove(name);
+    let removed = conns().lock().ok().and_then(|mut g| g.remove(name));
+    if let Some(handle) = removed {
+        close_handle(handle);
     }
 }
 
-/// Forgets every connection. Called when a run finishes.
+/// Forgets every connection and closes them cleanly outside the registry lock.
+/// Called when a run finishes.
 pub fn drop_all() {
-    if let Ok(mut g) = conns().lock() {
-        g.clear();
+    let drained: Vec<Handle> = conns()
+        .lock()
+        .map(|mut g| g.drain().map(|(_, h)| h).collect())
+        .unwrap_or_default();
+    for handle in drained {
+        close_handle(handle);
     }
 }
 
@@ -295,5 +319,28 @@ mod tests {
     #[test]
     fn unknown_driver_errors() {
         assert!(open("x", "oracle", "whatever", None).is_err());
+    }
+
+    #[test]
+    fn sqlite_enforces_busy_timeout_5000_and_clean_close() {
+        let mem_name = format!("busy-mem-{}", uuid::Uuid::new_v4().simple());
+        open(&mem_name, "sqlite", ":memory:", None).unwrap();
+        let (_, rows) = query(&mem_name, "PRAGMA busy_timeout;").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["timeout"].as_i64(), Some(5000));
+        close(&mem_name);
+        assert!(query(&mem_name, "SELECT 1;").is_err());
+
+        let dir = std::env::temp_dir().join(format!("shardx-db-{}", uuid::Uuid::new_v4().simple()));
+        let file = dir.join("test.sqlite");
+        let file_name = format!("busy-file-{}", uuid::Uuid::new_v4().simple());
+        open(&file_name, "sqlite", file.to_str().unwrap(), None).unwrap();
+        let (_, rows) = query(&file_name, "PRAGMA busy_timeout;").unwrap();
+        assert_eq!(rows[0]["timeout"].as_i64(), Some(5000));
+        // Re-opening under the same name closes the previous handle cleanly.
+        open(&file_name, "sqlite", file.to_str().unwrap(), None).unwrap();
+        close(&file_name);
+        assert!(query(&file_name, "SELECT 1;").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

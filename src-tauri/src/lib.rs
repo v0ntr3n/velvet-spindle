@@ -15,6 +15,7 @@ mod runtime;
 mod settings;
 mod store;
 mod sync_bus;
+pub mod os_input;
 mod cdp;
 mod requests;
 mod db;
@@ -2096,12 +2097,39 @@ async fn launch(profile_id: String, password: Option<String>, proxy_tls: Option<
 static BUS: tokio::sync::OnceCell<std::sync::Arc<sync_bus::Bus>> =
     tokio::sync::OnceCell::const_new();
 
+/// Under `#[cfg(test)]`, `BUS` is initialized once and shared across independent
+/// `#[tokio::test]` runtimes. Spawning `Bus::start` on the caller's ephemeral test
+/// runtime kills the accept loop when that test finishes, leaving `BUS` pointing
+/// at a closed socket for later tests. Keep a dedicated persistent runtime alive
+/// for the test process so `BUS` stays reachable across tests.
+#[cfg(test)]
+fn test_bus_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("test bus tokio runtime")
+    })
+}
+
 pub(crate) async fn bus() -> Result<std::sync::Arc<sync_bus::Bus>, String> {
     BUS.get_or_try_init(|| async {
         // Fresh per run: tells a browser this launcher started it rather than
         // anything else on the machine.
         let token = uuid::Uuid::new_v4().simple().to_string();
-        sync_bus::Bus::start(token).await.map_err(|e| e.to_string())
+        #[cfg(test)]
+        {
+            test_bus_runtime()
+                .spawn(sync_bus::Bus::start(token))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(test))]
+        {
+            sync_bus::Bus::start(token).await.map_err(|e| e.to_string())
+        }
     })
     .await
     .cloned()
@@ -3981,5 +4009,27 @@ mod command_future_tests {
         for (name, size) in &sizes {
             assert!(*size < 64 * 1024, "{name} future is {size} bytes");
         }
+    }
+
+    #[test]
+    fn bus_survives_ephemeral_tokio_runtimes() {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let port = rt1.block_on(async { crate::bus().await.unwrap().port });
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt2.block_on(async {
+            let b = crate::bus().await.unwrap();
+            assert_eq!(b.port, port);
+            tokio::net::TcpStream::connect(("127.0.0.1", b.port))
+                .await
+                .expect("bus socket must stay connectable after initializing runtime drops");
+        });
     }
 }

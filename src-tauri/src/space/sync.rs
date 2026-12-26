@@ -294,7 +294,8 @@ pub fn profile_set(ids: &[String], on: bool) -> Result<Vec<ProfileMeta>> {
     let b = book::read();
     if !on {
         // Another computer runs it: stopping here would let both run it.
-        if let Some(h) = ids.iter().find_map(|id| b.held_by(id)) {
+        let mine = crate::team::device_id();
+        if let Some(h) = ids.iter().find_map(|id| b.held_by(id).filter(|h| h.device_id != mine)) {
             bail!(leased_stop(&h.device_name));
         }
     }

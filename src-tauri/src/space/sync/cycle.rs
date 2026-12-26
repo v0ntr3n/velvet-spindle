@@ -489,25 +489,45 @@ pub(super) fn conflict_copy(id: &str, with_data: bool) -> anyhow::Result<String>
     s.config.insert("name".into(), Value::String(format!("{name} (conflict copy)")));
     local::profile::save_raw(&mut s)?;
     let copy = s.meta.id.clone();
-    if with_data {
+    let mut moved_data = false;
+    let data_paths = if with_data {
         let root = crate::store::user_data_root()?;
         let (from, to) = (root.join(id), root.join(&copy));
         if from.exists() {
             let _ = std::fs::remove_dir_all(&to);
-            std::fs::rename(&from, &to)?;
+            if let Err(e) = std::fs::rename(&from, &to) {
+                let _ = local::profile::delete(&copy);
+                return Err(e.into());
+            }
+            moved_data = true;
         }
-    }
-    if let Some(tags) = local::tags::list()?.by_profile.get(id).cloned() {
-        local::tags::assign(BTreeMap::from([(copy.clone(), tags)]))?;
-    }
-    let c = copy.clone();
-    book::change(move |b| {
-        b.picked.insert(c.clone());
-        b.conflicts.insert(c.clone());
-        if with_data {
-            b.sessions.insert(c, Sess { rev: 0, dirty: true });
+        Some((from, to))
+    } else {
+        None
+    };
+    let finish = (|| -> anyhow::Result<()> {
+        if let Some(tags) = local::tags::list()?.by_profile.get(id).cloned() {
+            local::tags::assign(BTreeMap::from([(copy.clone(), tags)]))?;
         }
-    })?;
+        let c = copy.clone();
+        book::change(move |b| {
+            b.picked.insert(c.clone());
+            b.conflicts.insert(c.clone());
+            if moved_data {
+                b.sessions.insert(c, Sess { rev: 0, dirty: true });
+            }
+        })?;
+        Ok(())
+    })();
+    if let Err(e) = finish {
+        if moved_data {
+            if let Some((from, to)) = data_paths {
+                let _ = std::fs::rename(&to, &from);
+            }
+        }
+        let _ = local::profile::delete(&copy);
+        return Err(e);
+    }
     crate::notify_warning(format!(
         "{name} was changed on another computer too, so both versions are kept: \
          the changes made here are in “{name} (conflict copy)”."

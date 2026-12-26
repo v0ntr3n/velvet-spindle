@@ -367,7 +367,20 @@ export function alignSpeechDefaultVoice(
     return voices!.findIndex((v) => filter(v) && primaryLanguage(voiceLang(v)) === "en");
   };
 
-  const targetIdx = findMatch(() => true);
+  const profileOs = profileOsName(cfg);
+  const normHostOs = normalizePlatform(hostOs);
+  const sameOsDesktop = !claimsAndroidOrMobile(cfg) && Boolean(profileOs && normHostOs && profileOs === normHostOs);
+  const hasLocal = voices.some((v) => isLocal(v) === true);
+
+  let targetIdx = -1;
+  if (sameOsDesktop && hasLocal) {
+    targetIdx = findMatch((v) => isLocal(v) === true);
+    if (targetIdx < 0) {
+      targetIdx = voices.findIndex((v) => isLocal(v) === true);
+    }
+  } else {
+    targetIdx = findMatch(() => true);
+  }
   if (targetIdx < 0) return populated;
 
   let changed = populated;
@@ -380,46 +393,42 @@ export function alignSpeechDefaultVoice(
     changed = true;
   }
 
-  if (isLocal(voices[0]) === true) {
-    const profileOs = profileOsName(cfg);
-    const normHostOs = normalizePlatform(hostOs);
-    const sameOs = Boolean(profileOs && normHostOs && profileOs === normHostOs);
-    if (sameOs) {
-      // Same-OS profiles preserve local voices natively; keep/restore canonical
-      // Chrome remote Google voice order (`Google Deutsch` first, `Google US English`
-      // second, ...) among `local_service: false` voices (#110 Issue 4C).
-      const remoteIndices: number[] = [];
-      for (let i = 0; i < voices.length; i++) {
-        if (isLocal(voices[i]) === false) remoteIndices.push(i);
-      }
-      if (remoteIndices.length > 1) {
-        const tagged = remoteIndices.map((idx, pos) => ({
-          pos,
-          rank: canonicalGoogleRemoteRank(voices![idx]),
-          voice: voices![idx],
-        }));
-        tagged.sort((a, b) => a.rank - b.rank || a.pos - b.pos);
-        if (tagged.some((item, pos) => item.pos !== pos)) {
-          for (let i = 0; i < remoteIndices.length; i++) {
-            voices[remoteIndices[i]] = tagged[i].voice;
-          }
-          changed = true;
+  if (sameOsDesktop) {
+    // Same-OS desktop profiles preserve local voices natively; unconditionally
+    // keep/restore canonical Chrome remote Google voice order (`Google Deutsch`
+    // first, `Google US English` second, ...) among `local_service: false`
+    // voices at `i > 0` (#110 Issue 4C).
+    const remoteIndices: number[] = [];
+    for (let i = 1; i < voices.length; i++) {
+      if (isLocal(voices[i]) === false) remoteIndices.push(i);
+    }
+    if (remoteIndices.length > 1) {
+      const tagged = remoteIndices.map((idx, pos) => ({
+        pos,
+        rank: canonicalGoogleRemoteRank(voices![idx]),
+        voice: voices![idx],
+      }));
+      tagged.sort((a, b) => a.rank - b.rank || a.pos - b.pos);
+      if (tagged.some((item, pos) => item.pos !== pos)) {
+        for (let i = 0; i < remoteIndices.length; i++) {
+          voices[remoteIndices[i]] = tagged[i].voice;
         }
+        changed = true;
       }
-    } else {
-      // On cross-OS profiles (e.g. macOS on Windows hosts), ShardX hides/drops
-      // `local_service: true` voices and assigns `default = (index == 0)` to the
-      // first `local_service: false` voice. Promote the locale-matching remote voice
-      // to the first `local_service: false` slot so `Google Deutsch [de-DE]` never
-      // leaks as default on non-German profiles (#81).
-      const firstRemoteIdx = voices.findIndex((v) => isLocal(v) === false);
-      if (firstRemoteIdx > 0) {
-        const remoteMatchIdx = findMatch((v) => isLocal(v) === false);
-        if (remoteMatchIdx > firstRemoteIdx) {
-          const [pickedRemote] = voices.splice(remoteMatchIdx, 1);
-          voices.splice(firstRemoteIdx, 0, pickedRemote);
-          changed = true;
-        }
+    }
+  } else if (isLocal(voices[0]) === true) {
+    // On cross-OS profiles (e.g. macOS on Windows hosts), ShardX hides/drops
+    // `local_service: true` voices and assigns `default = (index == 0)` to the
+    // first `local_service: false` voice. Promote the locale-matching remote voice
+    // to the first `local_service: false` slot so `Google Deutsch [de-DE]` never
+    // leaks as default on non-German profiles (#81).
+    const firstRemoteIdx = voices.findIndex((v) => isLocal(v) === false);
+    if (firstRemoteIdx > 0) {
+      const remoteMatchIdx = findMatch((v) => isLocal(v) === false);
+      if (remoteMatchIdx > firstRemoteIdx) {
+        const [pickedRemote] = voices.splice(remoteMatchIdx, 1);
+        voices.splice(firstRemoteIdx, 0, pickedRemote);
+        changed = true;
       }
     }
   }

@@ -460,8 +460,8 @@ export function BlockCanvas({
             key={b.id}
             data-step-card={b.id}
             className={`pointer-events-auto absolute ${TILE_FILL} contrast-more:outline contrast-more:outline-1 contrast-more:-outline-offset-1 contrast-more:outline-stroke-sub-300 ${
-              dockedUnder.has(b.id) ? "rounded-t-none" : "rounded-t-10"
-            } ${dockedTo.has(b.id) ? "rounded-b-none" : "rounded-b-10"} ${
+              dockedUnder.has(b.id) ? "rounded-t-none" : "rounded-t-tile"
+            } ${dockedTo.has(b.id) ? "rounded-b-none" : "rounded-b-tile"} ${
               active === b.id
                 ? "z-(--layer-raised) ring-2 ring-success-base"
                 : selected === b.id || sel.has(b.id)
@@ -500,7 +500,7 @@ export function BlockCanvas({
             <div className="flex h-full flex-col justify-center gap-0.5 px-2.5">
               <div className="flex items-center gap-1.5">
                 {entry === b.id && (
-                  <span className="rounded-4 bg-bg-weak-50 px-1 text-[10px] text-text-sub-600">
+                  <span className="rounded-chip-sm bg-bg-weak-50 px-1 text-micro text-text-sub-600">
                     {t("blockCanvas.startBadge")}
                   </span>
                 )}
@@ -510,7 +510,7 @@ export function BlockCanvas({
                 />
                 <span className="truncate text-secondary font-medium text-text-strong-950">{title(b)}</span>
               </div>
-              <span className="truncate text-[10px] text-text-soft-400">
+              <span className="truncate text-micro text-text-soft-400">
                 {typeof b.params.selector === "string" && b.params.selector
                   ? b.params.selector
                   : b.params.x !== undefined
@@ -568,7 +568,7 @@ export function BlockCanvas({
 
             {selected === b.id && (
               <div
-                className="absolute bottom-full left-0 mb-[10px] flex gap-0.5 rounded-8 bg-bg-raised p-0.5 shadow-(--shadow-float)"
+                className="absolute bottom-full left-0 mb-[10px] flex gap-0.5 rounded-control bg-bg-raised p-0.5 shadow-(--shadow-float)"
                 onMouseDown={(e) => e.stopPropagation()}
               >
                 {entry !== b.id && (

@@ -13,7 +13,8 @@ test("? opens the keyboard shortcuts, and Esc gives focus back", async ({ page }
   await expect(sheet(page)).toBeVisible();
   await expect(sheet(page)).toContainText("Command palette");
   await expect(sheet(page)).toContainText("Move to Trash");
-  await expect(sheet(page)).toContainText("⌘K");
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
+  await expect(sheet(page)).toContainText(mac ? "⌘K" : "Ctrl+K");
   await page.keyboard.press("Escape");
   await expect(sheet(page)).toHaveCount(0);
   await expect(row(page, "Sandbox")).toBeFocused();
@@ -259,7 +260,8 @@ test("a Cyrillic layout's S key starts the row (the key's place, A11Y-02)", asyn
 
 test("Cmd+1 on AZERTY (the 1 key types &) opens the first Folder", async ({ page }) => {
   await openApp(page);
-  await sendKey(page, { key: "&", code: "Digit1", metaKey: true, ctrlKey: false });
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
+  await sendKey(page, { key: "&", code: "Digit1", metaKey: mac, ctrlKey: !mac });
   await expect(heading(page)).toHaveText("Ads");
 });
 

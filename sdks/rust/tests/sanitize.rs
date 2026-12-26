@@ -528,4 +528,77 @@ fn macos_remote_voice_block_promotion_and_same_os_canonical_order() {
         .collect();
     assert_eq!(mac_remotes, vec!["Google Deutsch", "Google US English", "Google français"]);
     assert!(!align_speech_default_voice_for_host(&mut mac_en, "macOS"), "idempotent on same-OS macOS");
+
+    // Same-OS desktop with local voices whose locales don't match navigator.language
+    // MUST keep a local_service: true voice strictly at index 0 AND canonically sort
+    // remote Google voices at i > 0 (never promote Google US English to index 0).
+    let mut win_ja_en = json!({
+        "navigator": { "platform": "Win32", "language": "en-US" },
+        "speech": {
+            "voices": [
+                { "name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": true },
+                { "name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": false },
+                { "name": "Google 日本語", "lang": "ja-JP", "local_service": false, "is_default": false },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false }
+            ]
+        }
+    });
+    assert!(align_speech_default_voice_for_host(&mut win_ja_en, "Windows"));
+    {
+        let voices = win_ja_en["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices[0]["local_service"], true);
+        assert_eq!(voices[0]["name"], "Microsoft Ayumi - Japanese (Japan)");
+        assert_eq!(voices[0]["is_default"], true);
+        let remote_names: Vec<&str> = voices[2..].iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(remote_names, vec!["Google Deutsch", "Google US English", "Google 日本語"]);
+        assert!(voices[1..].iter().all(|v| v["is_default"] == false));
+    }
+    assert!(!align_speech_default_voice_for_host(&mut win_ja_en, "Windows"), "idempotent");
+
+    // Same-OS desktop where voices[0] was remote while a local voice exists later:
+    // moves local voice to index 0 and sorts remaining remote voices canonically.
+    let mut win_local_later = json!({
+        "navigator": { "platform": "Win32", "language": "fr-FR" },
+        "speech": {
+            "voices": [
+                { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": true },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                { "name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": false }
+            ]
+        }
+    });
+    assert!(align_speech_default_voice_for_host(&mut win_local_later, "Windows"));
+    {
+        let voices = win_local_later["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices[0]["local_service"], true);
+        assert_eq!(voices[0]["name"], "Microsoft Haruka - Japanese (Japan)");
+        let remote_names: Vec<&str> = voices[1..].iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(remote_names, vec!["Google Deutsch", "Google US English", "Google français"]);
+    }
+    assert!(!align_speech_default_voice_for_host(&mut win_local_later, "Windows"), "idempotent");
+
+    // Same-OS desktop with ONLY remote voices (has_local == false, e.g. Linux desktop):
+    // promotes matched locale to index 0 AND unconditionally sorts remaining remotes (i > 0) canonically.
+    let mut linux_remote = json!({
+        "navigator": { "platform": "Linux x86_64", "language": "fr-FR" },
+        "speech": {
+            "voices": [
+                { "name": "Google 日本語", "lang": "ja-JP", "local_service": false, "is_default": true },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false }
+            ]
+        }
+    });
+    assert!(align_speech_default_voice_for_host(&mut linux_remote, "Linux"));
+    {
+        let voices = linux_remote["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices[0]["name"], "Google français");
+        assert_eq!(voices[0]["is_default"], true);
+        let remote_names: Vec<&str> = voices[1..].iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(remote_names, vec!["Google Deutsch", "Google US English", "Google 日本語"]);
+    }
+    assert!(!align_speech_default_voice_for_host(&mut linux_remote, "Linux"), "idempotent");
 }

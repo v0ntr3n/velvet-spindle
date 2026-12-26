@@ -429,6 +429,7 @@ fn write_string(caller: &mut Caller<'_, HostState>, text: &str) -> i64 {
 struct Loaded {
     store: Store<HostState>,
     instance: Instance,
+    fuel_budget: u64,
 }
 
 /// Compiled modules, kept between steps and keyed by path and mtime.
@@ -503,17 +504,34 @@ fn instantiate(path: &PathBuf, host: HostState) -> Result<Loaded> {
     let instance = shared_linker()?
         .instantiate(&mut store, &module)
         .map_err(|e| anyhow!("instantiate: {e}"))?;
-    Ok(Loaded { store, instance })
+    Ok(Loaded { store, instance, fuel_budget: fuel })
 }
 
-fn read_packed(loaded: &mut Loaded, packed: i64) -> Result<String> {
+const MAX_PACKED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BLOCKS_JSON_BYTES: usize = 256 * 1024;
+const MAX_BLOCKS_PER_MODULE: usize = 128;
+const MAX_PARAMS_PER_BLOCK: usize = 64;
+const MAX_BLOCK_ID_BYTES: usize = 128;
+const MAX_BLOCK_STR_BYTES: usize = 4096;
+
+fn format_wasm_call_error(entry: &str, err: wasmtime::Error, fuel_budget: u64) -> anyhow::Error {
+    if err.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::OutOfFuel) {
+        anyhow!(
+            "{entry} exceeded the fuel ceiling ({fuel_budget} instructions) and was stopped (possible infinite loop)"
+        )
+    } else {
+        anyhow!("{entry}: {err}")
+    }
+}
+
+fn read_packed_limited(loaded: &mut Loaded, packed: i64, max_bytes: usize) -> Result<String> {
     let ptr = ((packed >> 32) & 0xFFFF_FFFF) as usize;
     let len = (packed & 0xFFFF_FFFF) as usize;
     if len == 0 {
         return Ok(String::new());
     }
-    if len > 8 * 1024 * 1024 {
-        return Err(anyhow!("the module returned more than 8MB"));
+    if len > max_bytes {
+        return Err(anyhow!("the module returned {len} bytes (limit is {max_bytes} bytes)"));
     }
     let mem = loaded
         .instance
@@ -531,6 +549,10 @@ fn read_packed(loaded: &mut Loaded, packed: i64) -> Result<String> {
         let _ = dealloc.call(&mut loaded.store, (ptr as i32, len as i32));
     }
     Ok(String::from_utf8(buf)?)
+}
+
+fn read_packed(loaded: &mut Loaded, packed: i64) -> Result<String> {
+    read_packed_limited(loaded, packed, MAX_PACKED_BYTES)
 }
 
 fn write_input(loaded: &mut Loaded, text: &str) -> Result<(i32, i32)> {
@@ -581,16 +603,104 @@ pub fn list() -> Result<Vec<ModuleInfo>> {
     Ok(out)
 }
 
+fn check_req_str(obj: &serde_json::Map<String, Value>, field: &str, max_bytes: usize, ctx: &str) -> Result<()> {
+    let val = obj
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("{ctx}.{field} must be a string"))?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("{ctx}.{field} must not be empty"));
+    }
+    if val.len() > max_bytes {
+        return Err(anyhow!("{ctx}.{field} exceeds {max_bytes} bytes"));
+    }
+    Ok(())
+}
+
+fn check_opt_str(obj: &serde_json::Map<String, Value>, field: &str, max_bytes: usize, ctx: &str) -> Result<()> {
+    let Some(v) = obj.get(field) else {
+        return Ok(());
+    };
+    if v.is_null() {
+        return Ok(());
+    }
+    let s = v
+        .as_str()
+        .ok_or_else(|| anyhow!("{ctx}.{field} must be a string"))?;
+    if s.len() > max_bytes {
+        return Err(anyhow!("{ctx}.{field} exceeds {max_bytes} bytes"));
+    }
+    Ok(())
+}
+
+fn parse_block_specs(json: &str) -> Result<Vec<Value>> {
+    if json.len() > MAX_BLOCKS_JSON_BYTES {
+        return Err(anyhow!(
+            "blocks() JSON exceeds {MAX_BLOCKS_JSON_BYTES} bytes ({} bytes)",
+            json.len()
+        ));
+    }
+    let blocks: Vec<Value> = serde_json::from_str(json).context("blocks() did not return JSON")?;
+    if blocks.len() > MAX_BLOCKS_PER_MODULE {
+        return Err(anyhow!(
+            "module declared {} blocks (limit is {MAX_BLOCKS_PER_MODULE})",
+            blocks.len()
+        ));
+    }
+    for (i, block) in blocks.iter().enumerate() {
+        let ctx = format!("blocks[{i}]");
+        let obj = block
+            .as_object()
+            .ok_or_else(|| anyhow!("{ctx} must be an object"))?;
+        check_req_str(obj, "kind", MAX_BLOCK_ID_BYTES, &ctx)?;
+        check_req_str(obj, "label", MAX_BLOCK_ID_BYTES, &ctx)?;
+        check_opt_str(obj, "about", MAX_BLOCK_STR_BYTES, &ctx)?;
+        check_opt_str(obj, "group", MAX_BLOCK_ID_BYTES, &ctx)?;
+        if let Some(params_val) = obj.get("params") {
+            if !params_val.is_null() {
+                let params = params_val
+                    .as_array()
+                    .ok_or_else(|| anyhow!("{ctx}.params must be an array"))?;
+                if params.len() > MAX_PARAMS_PER_BLOCK {
+                    return Err(anyhow!(
+                        "{ctx}.params has {} entries (limit is {MAX_PARAMS_PER_BLOCK})",
+                        params.len()
+                    ));
+                }
+                for (j, prm) in params.iter().enumerate() {
+                    let pctx = format!("{ctx}.params[{j}]");
+                    let pobj = prm
+                        .as_object()
+                        .ok_or_else(|| anyhow!("{pctx} must be an object"))?;
+                    check_req_str(pobj, "name", MAX_BLOCK_ID_BYTES, &pctx)?;
+                    check_req_str(pobj, "label", MAX_BLOCK_ID_BYTES, &pctx)?;
+                    check_opt_str(pobj, "kind", MAX_BLOCK_ID_BYTES, &pctx)?;
+                    check_opt_str(pobj, "hint", MAX_BLOCK_STR_BYTES, &pctx)?;
+                    if let Some(secret) = pobj.get("secret") {
+                        if !secret.is_null() && !secret.is_boolean() {
+                            return Err(anyhow!("{pctx}.secret must be a boolean"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(blocks)
+}
+
 fn describe(path: &PathBuf) -> Result<Vec<Value>> {
     let mut loaded = instantiate(path, HostState::plain())?;
+    let fuel_budget = loaded.fuel_budget;
     let f = loaded
         .instance
         .get_typed_func::<(), i64>(&mut loaded.store, "blocks")
         .map_err(|_| anyhow!("the module exports no blocks()"))?;
-    let packed = f.call(&mut loaded.store, ()).map_err(|e| anyhow!("blocks(): {e}"))?;
-    let json = read_packed(&mut loaded, packed)?;
-    let blocks: Vec<Value> = serde_json::from_str(&json).context("blocks() did not return JSON")?;
-    Ok(blocks)
+    let packed = f
+        .call(&mut loaded.store, ())
+        .map_err(|e| format_wasm_call_error("blocks()", e, fuel_budget))?;
+    let json = read_packed_limited(&mut loaded, packed, MAX_BLOCKS_JSON_BYTES)?;
+    parse_block_specs(&json)
 }
 
 /// What a module asks the runner to do.
@@ -641,6 +751,7 @@ pub fn run_block(module_id: &str, input: &Value) -> Result<ModuleResult> {
     }
 
     let mut loaded = instantiate(&path, HostState { view, ..HostState::plain() })?;
+    let fuel_budget = loaded.fuel_budget;
     let text = serde_json::to_string(&input)?;
     let (ptr, len) = write_input(&mut loaded, &text)?;
     let f = loaded
@@ -649,7 +760,7 @@ pub fn run_block(module_id: &str, input: &Value) -> Result<ModuleResult> {
         .map_err(|_| anyhow!("the module exports no run()"))?;
     let packed = f
         .call(&mut loaded.store, (ptr, len))
-        .map_err(|e| anyhow!("run(): {e}"))?;
+        .map_err(|e| format_wasm_call_error("run()", e, fuel_budget))?;
     let json = read_packed(&mut loaded, packed)?;
     let logs = std::mem::take(&mut loaded.store.data_mut().log);
     if json.trim().is_empty() {
@@ -711,6 +822,7 @@ pub fn run_step(
         module_id: module_id.to_string(),
     };
     let mut loaded = instantiate(&path, host)?;
+    let fuel_budget = loaded.fuel_budget;
     // Narrowed here too, or the whole map arrives in the very first message.
     let input = {
         let st = loaded.store.data();
@@ -731,7 +843,7 @@ pub fn run_step(
         .map_err(|_| anyhow!("the module exports no step()"))?;
     let packed = f
         .call(&mut loaded.store, (ptr, len))
-        .map_err(|e| anyhow!("step(): {e}"))?;
+        .map_err(|e| format_wasm_call_error("step()", e, fuel_budget))?;
     let json = read_packed(&mut loaded, packed)?;
     let st = loaded.store.data_mut();
     let logs = std::mem::take(&mut st.log);
@@ -1094,11 +1206,14 @@ fn read_manifest(path: &PathBuf) -> Result<Manifest> {
 
 fn read_manifest_uncached(path: &PathBuf) -> Result<Manifest> {
     let mut loaded = instantiate(path, HostState::plain())?;
+    let fuel_budget = loaded.fuel_budget;
     // No export means no request. That is the whole compatibility story.
     let Ok(f) = loaded.instance.get_typed_func::<(), i64>(&mut loaded.store, "manifest") else {
         return Ok(Manifest::default());
     };
-    let packed = f.call(&mut loaded.store, ()).map_err(|e| anyhow!("manifest(): {e}"))?;
+    let packed = f
+        .call(&mut loaded.store, ())
+        .map_err(|e| format_wasm_call_error("manifest()", e, fuel_budget))?;
     let json = read_packed(&mut loaded, packed)?;
     if json.trim().is_empty() {
         return Ok(Manifest::default());
@@ -1313,5 +1428,77 @@ mod tests {
         let said = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "the child ended with {:?}:\n{said}", out.status);
         assert!(said.contains("1 passed"), "the child ran nothing:\n{said}");
+    }
+
+    #[test]
+    fn block_spec_validation_enforces_size_count_and_field_bounds() {
+        let valid = serde_json::json!([
+            {
+                "kind": "demo.greet",
+                "label": "Greet",
+                "about": "Logs a greeting",
+                "group": "Data",
+                "params": [
+                    { "name": "who", "label": "Who", "kind": "text", "hint": "name", "secret": false }
+                ]
+            }
+        ])
+        .to_string();
+        assert_eq!(parse_block_specs(&valid).unwrap().len(), 1);
+
+        // Oversized JSON payload rejected before parsing.
+        let huge = format!("[{{\"kind\":\"k\",\"label\":\"l\",\"about\":\"{}\"}}]", "a".repeat(MAX_BLOCKS_JSON_BYTES));
+        assert!(parse_block_specs(&huge).unwrap_err().to_string().contains("exceeds"));
+
+        // Too many blocks rejected.
+        let too_many: Vec<Value> = (0..=MAX_BLOCKS_PER_MODULE)
+            .map(|i| serde_json::json!({ "kind": format!("k{i}"), "label": format!("L{i}") }))
+            .collect();
+        assert!(parse_block_specs(&serde_json::to_string(&too_many).unwrap()).is_err());
+
+        // Missing or empty required fields, oversized strings, or too many params rejected.
+        for bad in [
+            serde_json::json!([{ "label": "NoKind" }]),
+            serde_json::json!([{ "kind": "   ", "label": "EmptyKind" }]),
+            serde_json::json!([{ "kind": "k", "label": "x".repeat(MAX_BLOCK_ID_BYTES + 1) }]),
+            serde_json::json!([{ "kind": "k", "label": "L", "about": "a".repeat(MAX_BLOCK_STR_BYTES + 1) }]),
+            serde_json::json!([{ "kind": "k", "label": "L", "params": "not-array" }]),
+            serde_json::json!([{ "kind": "k", "label": "L", "params": [{ "name": "", "label": "X" }] }]),
+            serde_json::json!([{ "kind": "k", "label": "L", "params": [{ "name": "p", "label": "P", "secret": "yes" }] }]),
+        ] {
+            assert!(
+                parse_block_specs(&bad.to_string()).is_err(),
+                "expected invalid BlockSpec to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn fuel_exhaustion_produces_diagnostic_message() {
+        // Minimal valid WASM module: `(module (func (export "blocks") (result i64) (loop (br 0)) (i64.const 0)))`
+        const INFINITE_LOOP_WASM: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, // magic
+            0x01, 0x00, 0x00, 0x00, // version
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7e, // type section: () -> i64
+            0x03, 0x02, 0x01, 0x00, // function section: func 0 -> type 0
+            0x07, 0x0a, 0x01, 0x06, b'b', b'l', b'o', b'c', b'k', b's', 0x00, 0x00, // export "blocks"
+            0x0a, 0x0b, 0x01, 0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x00, 0x0b, // code: loop { br 0 } i64.const 0
+        ];
+        let dir = std::env::temp_dir().join(format!("shardx-wasm-fuel-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loop_mod.wasm");
+        fs::write(&path, INFINITE_LOOP_WASM).unwrap();
+
+        let module = compile(&path).unwrap();
+        let mut store = Store::new(engine(), HostState::plain());
+        store.set_fuel(128).unwrap();
+        let instance = shared_linker().unwrap().instantiate(&mut store, &module).unwrap();
+        let f = instance.get_typed_func::<(), i64>(&mut store, "blocks").unwrap();
+        let raw_err = f.call(&mut store, ()).unwrap_err();
+        let diag = format_wasm_call_error("blocks()", raw_err, 128).to_string();
+        assert!(diag.contains("fuel ceiling (128 instructions)"), "{diag}");
+        assert!(diag.contains("infinite loop"), "{diag}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

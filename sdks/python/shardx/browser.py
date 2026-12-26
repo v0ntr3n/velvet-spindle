@@ -255,6 +255,9 @@ def build_launch_args(
     webrtc_public_ip: Optional[str] = None,
     x11: bool = False,
     extra_args: Optional[Sequence[str]] = None,
+    bus_port: Optional[int] = None,
+    bus_token: Optional[str] = None,
+    sync_profile: Optional[str] = None,
 ) -> list[str]:
     """Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`."""
     extra = list(extra_args) if extra_args else []
@@ -318,6 +321,10 @@ def build_launch_args(
             "--remote-debugging-port=0",
             "--shardx-automation",
         ]
+    if not isinstance(bus_port, bool) and isinstance(bus_port, int) and 1 <= bus_port <= 65535:
+        argv.append(f"--shardx-bus=127.0.0.1:{bus_port}")
+        argv.append(f"--shardx-bus-token={bus_token or ''}")
+        argv.append(f"--shardx-sync-profile={sync_profile or profile.id}")
     # "light": headless in one process (about
     # half the memory; a page crash closes the browser). lean: a window
     # without the spare tab process, Gemini and preloaded popups.
@@ -410,6 +417,8 @@ class BrowserSession:
                     return
                 except subprocess.TimeoutExpired:
                     pass
+            if self.process.poll() is not None:
+                return
             if sys.platform == "win32":
                 self.process.terminate()
             else:
@@ -417,9 +426,13 @@ class BrowserSession:
             try:
                 self.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=2.0)
-        except ProcessLookupError:
+                if self.process.poll() is None:
+                    self.process.kill()
+                try:
+                    self.process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        except (ProcessLookupError, OSError):
             pass
 
     def __enter__(self) -> "BrowserSession":
@@ -456,6 +469,9 @@ class Browser:
         screen_mode: Optional[str] = None,     # "profile" | "cap_to_host" | "use_host"
         probe_timeout: float = 6.0,
         user_data_dir: Optional[str | Path] = None,
+        bus_port: Optional[int] = None,
+        bus_token: Optional[str] = None,
+        sync_profile: Optional[str] = None,
     ) -> BrowserSession:
         # Auto-install on first use (high-level ShardX.launch already does
         # this; the call is here too so low-level Browser.launch users
@@ -580,17 +596,42 @@ class Browser:
             webrtc_mode=webrtc_mode,
             x11=x11,
             extra_args=extra_args,
+            bus_port=bus_port,
+            bus_token=bus_token,
+            sync_profile=sync_profile,
         )
 
-        proc = subprocess.Popen(
-            argv,
-            env=proc_env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=(sys.platform != "win32"),
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                env=proc_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=(sys.platform != "win32"),
+            )
+        except OSError as exc:
+            raise RuntimeError(
+                f"Failed to launch ShardX browser binary {self.runtime.binary_path}: {exc}"
+            ) from exc
 
-        cdp_url = _read_cdp_endpoint(udd, timeout=15.0) if cdp else None
+        try:
+            cdp_url = _read_cdp_endpoint(udd, timeout=15.0, proc=proc) if cdp else None
+        except BaseException:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+            except OSError:
+                pass
+            wait_profile_released(udd, 5.0)
+            raise
 
         return BrowserSession(
             pid=proc.pid,
@@ -605,7 +646,11 @@ class Browser:
         )
 
 
-def _read_cdp_endpoint(udd: Path, timeout: float) -> Optional[str]:
+def _read_cdp_endpoint(
+    udd: Path,
+    timeout: float,
+    proc: Optional[subprocess.Popen] = None,
+) -> Optional[str]:
     deadline = time.monotonic() + timeout
     marker = udd / "DevToolsActivePort"
     while time.monotonic() < deadline:
@@ -617,5 +662,7 @@ def _read_cdp_endpoint(udd: Path, timeout: float) -> Optional[str]:
                     return data.get("webSocketDebuggerUrl")
             except Exception:
                 pass
+        if proc is not None and proc.poll() is not None:
+            return None
         time.sleep(0.1)
     return None

@@ -518,3 +518,209 @@ fn windows_host_screen_size_and_scale() {
     assert!(scale.is_finite() && scale > 0.0, "scale={scale}");
     assert!(w > 0 && h > 0, "size={w}x{h}");
 }
+
+#[test]
+fn build_launch_args_wires_bus_port_token_and_sync_profile() {
+    let p = Profile::new(json!({ "navigator": { "platform": "Windows" } }), Some("prof-123".into()));
+    let full_opts = LaunchOptions {
+        bus_port: Some(41234),
+        bus_token: Some("secret-tok".into()),
+        sync_profile: Some("sync-alias".into()),
+        ..Default::default()
+    };
+    let full = build_launch_args(&BuildLaunchArgsInput {
+        profile: &p,
+        fp_file: Path::new("/tmp/fp.json"),
+        udd: Path::new("/tmp/udd"),
+        opts: &full_opts,
+        use_real_screen: false,
+        use_real_gpu: false,
+        proxy_arg: None,
+        proxy_tls_flags: &[],
+        quic_enabled: false,
+        webrtc_mode: WebRtcMode::Auto,
+        webrtc_public_ip: None,
+        x11: false,
+    });
+    assert!(full.iter().any(|a| a == "--shardx-bus=127.0.0.1:41234"));
+    assert!(full.iter().any(|a| a == "--shardx-bus-token=secret-tok"));
+    assert!(full.iter().any(|a| a == "--shardx-sync-profile=sync-alias"));
+
+    let default_opts = LaunchOptions {
+        bus_port: Some(65535),
+        bus_token: None,
+        sync_profile: Some(String::new()),
+        ..Default::default()
+    };
+    let defaults = build_launch_args(&BuildLaunchArgsInput {
+        profile: &p,
+        fp_file: Path::new("/tmp/fp.json"),
+        udd: Path::new("/tmp/udd"),
+        opts: &default_opts,
+        use_real_screen: false,
+        use_real_gpu: false,
+        proxy_arg: None,
+        proxy_tls_flags: &[],
+        quic_enabled: false,
+        webrtc_mode: WebRtcMode::Auto,
+        webrtc_public_ip: None,
+        x11: false,
+    });
+    assert!(defaults.iter().any(|a| a == "--shardx-bus=127.0.0.1:65535"));
+    assert!(defaults.iter().any(|a| a == "--shardx-bus-token="));
+    assert!(defaults.iter().any(|a| a == "--shardx-sync-profile=prof-123"));
+
+    for bad_port in [None, Some(0)] {
+        let bad_opts = LaunchOptions {
+            bus_port: bad_port,
+            bus_token: Some("tok".into()),
+            sync_profile: Some("sp".into()),
+            ..Default::default()
+        };
+        let args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &p,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &bad_opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(!args.iter().any(|a| a.starts_with("--shardx-bus")));
+        assert!(!args.iter().any(|a| a.starts_with("--shardx-sync-profile")));
+    }
+}
+
+#[test]
+fn engine_config_and_sanitize_edge_cases_parity() {
+    let md = json!({ "audio_input_count": 2, "audio_output_count": 1, "video_input_count": 1 });
+
+    for val in [json!(false), json!("true"), json!(1), json!(null)] {
+        let out = engine_config_for_host(
+            &json!({
+                "_meta": { "media_devices_custom": val },
+                "ui_language": "PROFILE",
+                "navigator": { "platform": "Win32", "language": "en-US" },
+                "media_devices": md,
+            }),
+            "Windows",
+        );
+        assert!(out.get("media_devices").is_none(), "val={val}");
+        assert!(out.get("ui_language").is_none());
+        assert!(out.get("_meta").is_none());
+    }
+
+    let tablet = engine_config_for_host(
+        &json!({
+            "client_hints": { "mobile": true },
+            "ui_language": "profile",
+            "navigator": { "language": "auto" },
+            "media_devices": md,
+            "speech": { "voices": [] },
+        }),
+        "Linux",
+    );
+    assert_eq!(tablet["media_devices"], md);
+    assert_eq!(tablet["ui_language"], "profile");
+    assert_eq!(tablet["navigator"]["language"], "auto");
+    let voices = tablet["speech"]["voices"].as_array().unwrap();
+    assert_eq!(voices.len(), 60);
+    assert_eq!(voices[0]["lang"], "en-US");
+    assert_eq!(voices[0]["is_default"], true);
+
+    let legacy_speech = json!({
+        "navigator": { "platform": "Win32", "language": "iw-IL" },
+        "speech": {
+            "voices": [
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": true },
+                { "name": "Hebrew Voice", "lang": "he-IL", "local_service": true, "is_default": true },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false }
+            ]
+        }
+    });
+    let aligned = engine_config_for_host(&legacy_speech, "Windows");
+    assert_eq!(aligned["speech"]["voices"][0]["lang"], "he-IL");
+    assert_eq!(aligned["speech"]["voices"][0]["is_default"], true);
+    assert_eq!(aligned["speech"]["voices"][1]["is_default"], false);
+    assert_eq!(aligned["speech"]["voices"][2]["is_default"], false);
+    assert_eq!(engine_config_for_host(&aligned, "Windows"), aligned);
+}
+
+#[test]
+fn build_launch_args_parity_across_all_seven_flags() {
+    let win = Profile::new(
+        json!({
+            "navigator": { "platform": "Windows" },
+            "screen": { "device_pixel_ratio": 1.25 }
+        }),
+        Some("prof-r29".into()),
+    );
+    let opts = LaunchOptions {
+        bus_port: Some(9123),
+        bus_token: Some("tok-9123".into()),
+        sync_profile: Some("sync-9123".into()),
+        extra_args: vec!["--disable-features=TranslateUI".into()],
+        ..Default::default()
+    };
+    let args = build_launch_args(&BuildLaunchArgsInput {
+        profile: &win,
+        fp_file: Path::new("/tmp/fp.json"),
+        udd: Path::new("/tmp/udd"),
+        opts: &opts,
+        use_real_screen: false,
+        use_real_gpu: false,
+        proxy_arg: None,
+        proxy_tls_flags: &[],
+        quic_enabled: false,
+        webrtc_mode: WebRtcMode::Auto,
+        webrtc_public_ip: None,
+        x11: true,
+    });
+    assert!(args.iter().any(|a| a == "--no-first-run"));
+    assert!(args.iter().any(|a| a == "--shardx-bus=127.0.0.1:9123"));
+    assert!(args.iter().any(|a| a == "--shardx-bus-token=tok-9123"));
+    assert!(args.iter().any(|a| a == "--shardx-sync-profile=sync-9123"));
+    assert!(args.iter().any(|a| a == "--force-device-scale-factor=1.25"));
+    assert!(args.iter().any(|a| a == "--ozone-platform=x11"));
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some("--disable-features=TranslateUI,WebGPUService")
+    );
+
+    let webgpu_prof = Profile::new(
+        json!({
+            "navigator": { "platform": "Windows" },
+            "webgpu": { "limits": { "maxBufferSize": 1024 } },
+            "screen": { "device_pixel_ratio": 2.0 }
+        }),
+        Some("prof-wgpu".into()),
+    );
+    let opts2 = LaunchOptions {
+        extra_args: vec!["--ozone-platform=wayland".into()],
+        ..Default::default()
+    };
+    let args2 = build_launch_args(&BuildLaunchArgsInput {
+        profile: &webgpu_prof,
+        fp_file: Path::new("/tmp/fp.json"),
+        udd: Path::new("/tmp/udd"),
+        opts: &opts2,
+        use_real_screen: false,
+        use_real_gpu: false,
+        proxy_arg: None,
+        proxy_tls_flags: &[],
+        quic_enabled: false,
+        webrtc_mode: WebRtcMode::Auto,
+        webrtc_public_ip: None,
+        x11: true,
+    });
+    assert!(args2.iter().any(|a| a == "--no-first-run"));
+    assert!(args2.iter().any(|a| a == "--force-device-scale-factor=2"));
+    assert!(!args2.iter().any(|a| a == "--ozone-platform=x11"));
+    assert!(args2.iter().any(|a| a == "--ozone-platform=wayland"));
+    assert!(!args2.iter().any(|a| a.contains("WebGPUService")));
+}

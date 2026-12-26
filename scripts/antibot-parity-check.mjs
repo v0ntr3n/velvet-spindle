@@ -277,29 +277,49 @@ function alignSpeechDefaultVoice(cfg, preserveCanonicalRemote = false) {
     return voices.findIndex((v) => pred(v) && primaryLang(v.lang) === "en");
   };
 
-  const targetIdx = findIdx(() => true);
+  const sameOsDesktop = Boolean(preserveCanonicalRemote) && !isMobileConfig(cfg);
+  const hasLocal = voices.some((v) => v?.local_service === true);
+  let targetIdx = -1;
+  if (sameOsDesktop && hasLocal) {
+    targetIdx = findIdx((v) => v?.local_service === true);
+    if (targetIdx < 0) {
+      targetIdx = voices.findIndex((v) => v?.local_service === true);
+    }
+  } else {
+    targetIdx = findIdx(() => true);
+  }
   if (targetIdx > 0) {
     const [matched] = voices.splice(targetIdx, 1);
     voices.unshift(matched);
   }
-  if (voices[0]?.local_service === true) {
-    const firstRemote = voices.findIndex((v) => v.local_service === false);
-    if (firstRemote >= 0) {
-      if (preserveCanonicalRemote) {
-        const order = new Map(CANONICAL_GOOGLE_REMOTE_VOICES.map((name, i) => [name, i]));
-        const remotes = voices.slice(firstRemote);
-        remotes.sort((a, b) => {
-          const ia = order.has(a.name) ? order.get(a.name) : Number.MAX_SAFE_INTEGER;
-          const ib = order.has(b.name) ? order.get(b.name) : Number.MAX_SAFE_INTEGER;
-          return ia - ib;
-        });
-        voices.splice(firstRemote, remotes.length, ...remotes);
-      } else {
-        const remoteIdx = findIdx((v) => v.local_service === false);
-        if (remoteIdx > firstRemote) {
-          const [matchedRemote] = voices.splice(remoteIdx, 1);
-          voices.splice(firstRemote, 0, matchedRemote);
+  if (sameOsDesktop) {
+    const normVoiceName = (name) =>
+      String(name || "").replace(/\u00a0/g, " ").trim().replace(/\s+/g, " ").toLowerCase();
+    const order = new Map(CANONICAL_GOOGLE_REMOTE_VOICES.map((name, i) => [normVoiceName(name), i]));
+    const remoteIndices = [];
+    for (let i = 1; i < voices.length; i++) {
+      if (voices[i]?.local_service === false) remoteIndices.push(i);
+    }
+    if (remoteIndices.length > 1) {
+      const tagged = remoteIndices.map((idx, pos) => {
+        const key = normVoiceName(voices[idx]?.name);
+        const rank = order.has(key) ? order.get(key) : Number.MAX_SAFE_INTEGER;
+        return { pos, rank, voice: voices[idx] };
+      });
+      tagged.sort((a, b) => a.rank - b.rank || a.pos - b.pos);
+      if (tagged.some((item, pos) => item.pos !== pos)) {
+        for (let i = 0; i < remoteIndices.length; i++) {
+          voices[remoteIndices[i]] = tagged[i].voice;
         }
+      }
+    }
+  } else if (voices[0]?.local_service === true) {
+    const firstRemote = voices.findIndex((v) => v?.local_service === false);
+    if (firstRemote >= 0) {
+      const remoteIdx = findIdx((v) => v?.local_service === false);
+      if (remoteIdx > firstRemote) {
+        const [matchedRemote] = voices.splice(remoteIdx, 1);
+        voices.splice(firstRemote, 0, matchedRemote);
       }
     }
   }
@@ -2294,6 +2314,15 @@ function summarizeDiffs(control, target) {
   if (control.mediaPerm && target.mediaPerm) {
     const cm = control.mediaPerm;
     const tm = target.mediaPerm;
+    if (Boolean(cm.gumError) !== Boolean(tm.gumError)) {
+      add(
+        "mediaDevices.getUserMedia",
+        cm.gumError || "ok",
+        tm.gumError || "ok",
+        isCrossOs && cfg.hasMediaDevices ? "ENGINE_CPP_ONLY" : "REPO_FIXABLE",
+        "Post-permission getUserMedia({ audio: true }) parity diverged from Stock Chrome",
+      );
+    }
     if (
       cm.count !== tm.count ||
       cm.shortestDeviceIdLen !== tm.shortestDeviceIdLen ||
@@ -2314,6 +2343,37 @@ function summarizeDiffs(control, target) {
 
   const cSp = c.mediaEtc.speech;
   const tSp = t.mediaEtc.speech;
+  if (tSp.count === 0 || tSp.defaultCount !== 1 || tSp.defaultIndices?.[0] !== 0) {
+    add(
+      "speechSynthesis.default_invariant",
+      `n=${cSp.count} defs=${JSON.stringify(cSp.defaultIndices)}`,
+      `n=${tSp.count} defs=${JSON.stringify(tSp.defaultIndices)}`,
+      "REPO_FIXABLE",
+      "speechSynthesis.getVoices() must be non-empty with default=true exclusively at index 0",
+    );
+  }
+  if (!isCrossOs && cfg.speechLocalConfigured && tSp.index0 && tSp.index0.localService !== true) {
+    add(
+      "speechSynthesis.local_first",
+      `local=${cSp.index0?.localService}`,
+      `[0]=${tSp.index0.name} (local=${tSp.index0.localService})`,
+      "REPO_FIXABLE",
+      "Same-OS desktop profile with local OS voices must keep localService=true at index 0",
+    );
+  }
+  if (cfg.language && String(cfg.language).toLowerCase() !== "auto" && tSp.index0?.lang) {
+    const wantPrimary = primaryLang(cfg.language);
+    const gotPrimary = primaryLang(tSp.index0.lang);
+    if (wantPrimary && gotPrimary !== wantPrimary && gotPrimary !== "en") {
+      add(
+        "speechSynthesis.index0_lang",
+        `control=${cSp.index0?.lang}`,
+        `[0]=${tSp.index0.name} (${tSp.index0.lang}) for profile lang=${cfg.language}`,
+        "REPO_FIXABLE",
+        "speechSynthesis.getVoices()[0].lang disagrees with profile navigator.language (and is not en-* fallback)",
+      );
+    }
+  }
   if (
     cSp.count !== tSp.count ||
     cSp.index0?.name !== tSp.index0?.name ||

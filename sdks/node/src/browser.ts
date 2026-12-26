@@ -258,6 +258,12 @@ export interface LaunchOptions {
   probeTimeoutMs?: number;
   /** Custom user-data-dir root. Defaults to ./shardx-profiles/<id>/. */
   userDataDir?: string;
+  /** Loopback sync-bus port (`1..=65535`) emitted as `--shardx-bus=127.0.0.1:<port>`. */
+  busPort?: number;
+  /** Shared secret token emitted as `--shardx-bus-token=<token>` when `busPort` is set. */
+  busToken?: string;
+  /** Sync profile identifier emitted as `--shardx-sync-profile=<id>` when `busPort` is set (defaults to `profile.id`). */
+  syncProfile?: string;
 }
 
 export interface BuildLaunchArgsInput {
@@ -371,6 +377,11 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
     // omitted so web pages cannot connect cross-origin to the ephemeral CDP port
     // while local CDP clients (no Origin header) still connect cleanly.
     argv.push("--remote-debugging-port=0", "--shardx-automation");
+  }
+  if (typeof opts.busPort === "number" && Number.isInteger(opts.busPort) && opts.busPort >= 1 && opts.busPort <= 65535) {
+    argv.push(`--shardx-bus=127.0.0.1:${opts.busPort}`);
+    argv.push(`--shardx-bus-token=${opts.busToken ?? ""}`);
+    argv.push(`--shardx-sync-profile=${opts.syncProfile && opts.syncProfile.length > 0 ? opts.syncProfile : profile.id}`);
   }
   if (opts.headless) {
     argv.push("--headless=new");

@@ -21,7 +21,7 @@ test("each bookmark keeps its root and its folders inside folders, in Chrome's o
     other: folder("Другие закладки", [url(" E ", " https://e.example/ "), folder(" Shop ", [url("F", "https://f.example/")])]),
   });
   const got = readChromeBookmarks(text);
-  assert.ok(got);
+  if (!got) throw new Error("expected Chrome bookmarks result");
   // The roots' own names (in Chrome's language) are not folders: the root says where.
   assert.deepEqual(got.marks.map(placed), [
     "bar:A", "bar:Work/B", "bar:Work/Deep/C", "bar:Work/B2", "bar:D",
@@ -44,7 +44,7 @@ test("a root a later Chrome adds becomes a folder of its name in Other bookmarks
     // Not a root Chrome knows, and inherited names are not roots either.
     toString: folder("", [url("X", "https://x.example/")]),
   }));
-  assert.ok(got);
+  if (!got) throw new Error("expected Chrome bookmarks result");
   assert.deepEqual(got.marks.map(placed), ["bar:A", "other:B", "other:Tablet bookmarks/T", "other:toString/X"]);
 });
 
@@ -60,7 +60,7 @@ test("bookmarklets come in as written; empty addresses, mailto: and data: are co
     ]),
     other: folder("Other bookmarks", []),
   }));
-  assert.ok(got);
+  if (!got) throw new Error("expected Chrome bookmarks result");
   assert.deepEqual(got.marks, [
     mark("Title", "javascript:alert(document.title)"),
     mark("Run", "JavaScript: void(0)", ["Tools", "Deeper"]),
@@ -91,7 +91,7 @@ test("the same address in two places comes in to both; twice in one folder, once
     // A folder named like a bar folder, in another root, is another place.
     other: folder("Other bookmarks", [url("GitHub", "https://github.com/"), folder("Work", [url("GitHub", "https://github.com/")])]),
   }));
-  assert.ok(got);
+  if (!got) throw new Error("expected Chrome bookmarks result");
   assert.equal(got.found, 7);
   assert.equal(got.skipped, 1);
   const { fresh, already, repeats } = newMarks(got.marks, []);

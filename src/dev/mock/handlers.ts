@@ -497,6 +497,14 @@ export const handlers: Record<string, Handler> = {
   },
   launcher_update_apply: () => { (window as { __shardxMockLauncherApplied?: boolean }).__shardxMockLauncherApplied = true; return null; },
   host_platform: () => hostPlatform(),
+  host_hardware: () => {
+    const dm = Number((navigator as { deviceMemory?: number }).deviceMemory);
+    return {
+      os: hostPlatform(),
+      cores: Math.max(1, Number(navigator.hardwareConcurrency) || 8),
+      memory_gb: dm >= 32 ? 32 : dm >= 16 ? 16 : dm > 0 ? 8 : 16,
+    };
+  },
   // `window.__shardxMockHostScreen = [w, h, dpr]` (or null: no monitor) stands in for the real one.
   host_screen: () => {
     const w = window as { __shardxMockHostScreen?: [number, number, number] | null };
@@ -698,7 +706,22 @@ export const handlers: Record<string, Handler> = {
     ctx.save();
     return metaOf(p);
   },
-  process_list: (_a, { state }) => Object.entries(state.running).filter(([id]) => state.profiles[id]).map(([profile_id, r]) => ({ profile_id, pid: r.pid, uptime_ms: Date.now() - r.started })),
+  process_list: (_a, { state }) => Object.entries(state.running).filter(([id]) => state.profiles[id]).map(([profile_id, r]) => ({
+    profile_id,
+    pid: r.pid,
+    uptime_ms: Date.now() - r.started,
+    ...(r.cdp ? {
+      cdp: {
+        port: 9222 + (r.pid % 100),
+        http_url: `http://127.0.0.1:${9222 + (r.pid % 100)}`,
+        web_socket_debugger_url: `ws://127.0.0.1:${9222 + (r.pid % 100)}/devtools/browser/mock`,
+      },
+    } : {}),
+  })),
+  profile_focus_window: ({ profileId }, { state }) => {
+    if (!state.running[String(profileId)]) throw "profile is not running";
+    return null;
+  },
   // A synced profile's session goes up as its browser closes.
   process_kill: ({ profileId }, ctx) => {
     const id = String(profileId);

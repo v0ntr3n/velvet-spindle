@@ -216,6 +216,37 @@ export const VALID_COLOR_GAMUTS = new Set(["srgb", "p3", "rec2020"]);
 export const ANDROID_CHROME_INSET_RANGE = Object.freeze({ min: 56, max: 200 });
 export const ANDROID_TABLET_MIN_SHORT_EDGE = 600;
 
+/** Canonical order of Chrome's built-in remote Google TTS voices (`launch.rs`). */
+export const CANONICAL_GOOGLE_REMOTE_VOICES = Object.freeze([
+  "Google Deutsch",
+  "Google US English",
+  "Google UK English Female",
+  "Google UK English Male",
+  "Google español",
+  "Google español de Estados Unidos",
+  "Google français",
+  "Google हिन्दी",
+  "Google Bahasa Indonesia",
+  "Google italiano",
+  "Google 日本語",
+  "Google 한국의",
+  "Google Nederlands",
+  "Google polski",
+  "Google português do Brasil",
+  "Google русский",
+  "Google 普通话（中国大陆）",
+  "Google 粤語（香港）",
+  "Google 國語（臺灣）",
+]);
+
+const CANONICAL_REMOTE_RANK = new Map(CANONICAL_GOOGLE_REMOTE_VOICES.map((name, i) => [name, i]));
+
+export function canonicalRemoteVoiceRank(voice) {
+  if (!isPlainObject(voice) || typeof voice.name !== "string") return -1;
+  const normalized = voice.name.replace(/\u00a0/g, " ");
+  return CANONICAL_REMOTE_RANK.get(normalized) ?? -1;
+}
+
 export const DEFAULT_MIN_DESKTOP_CORPUS = 10;
 
 const isPlainObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -1067,6 +1098,33 @@ export function validateTemplate(config, meta = {}) {
             "speech.voices[0].lang",
           );
         }
+      }
+
+      const hasLocalVoice = voices.some((v) => isPlainObject(v) && v.local_service === true);
+      if (hasLocalVoice && (!isPlainObject(voices[0]) || voices[0].local_service !== true)) {
+        err(
+          "speech-local-first-required",
+          `When local OS speech voices (local_service: true) exist, speech.voices[0] must be local_service: true`,
+          "speech.voices[0].local_service",
+        );
+      }
+
+      // Canonical Google remote voice order must be preserved in the remaining remote block
+      // after the promoted first remote voice.
+      const remoteVoices = voices.filter((v) => isPlainObject(v) && v.local_service === false);
+      let prevRemoteRank = -1;
+      for (const rv of remoteVoices.slice(1)) {
+        const rank = canonicalRemoteVoiceRank(rv);
+        if (rank === -1) continue;
+        if (rank < prevRemoteRank) {
+          err(
+            "speech-remote-order-invalid",
+            `Remote Google TTS voices after the first remote slot must preserve canonical Chrome ordering (found ${JSON.stringify(rv.name)} out of order)`,
+            "speech.voices",
+          );
+          break;
+        }
+        prevRemoteRank = rank;
       }
 
       // Cross-host speech safety: when voices[0] is local_service: true and the list

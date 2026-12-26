@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 // Resolve Vite-style extensionless `.ts` / directory `/index.ts` imports and stub
 // the React/JSON `shared/i18n` barrel (unused by `form.ts`, imported via `utils.ts`).
 registerHooks({
-  resolve(specifier, context, nextResolve) {
+  resolve(specifier: string, context: { parentURL?: string }, nextResolve: (specifier: string, context: unknown) => unknown) {
     if (specifier === "../i18n" && context.parentURL?.endsWith("/shared/lib/utils.ts")) {
       return { url: "data:text/javascript,export const appLocale = () => 'en-US';", shortCircuit: true };
     }

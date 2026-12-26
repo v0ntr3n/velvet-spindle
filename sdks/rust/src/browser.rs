@@ -318,6 +318,12 @@ pub struct LaunchOptions {
     pub camera: bool,
     /// Pass through the host's real GPU (strip spoofed webgl/webgpu and keep WebGPU enabled).
     pub real_gpu: bool,
+    /// Loopback sync-bus port (`1..=65535`) emitted as `--shardx-bus=127.0.0.1:<port>`.
+    pub bus_port: Option<u16>,
+    /// Shared secret token emitted as `--shardx-bus-token=<token>` when `bus_port` is set.
+    pub bus_token: Option<String>,
+    /// Sync profile identifier emitted as `--shardx-sync-profile=<id>` when `bus_port` is set (defaults to `profile.id`).
+    pub sync_profile: Option<String>,
 }
 
 impl Default for LaunchOptions {
@@ -343,6 +349,9 @@ impl Default for LaunchOptions {
             hide_profile_name: false,
             camera: true,
             real_gpu: false,
+            bus_port: None,
+            bus_token: None,
+            sync_profile: None,
         }
     }
 }
@@ -478,6 +487,19 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
         // omitted so web pages cannot connect cross-origin to the ephemeral
         // CDP port while local CDP clients (no Origin header) connect cleanly.
         argv.push("--shardx-automation".into());
+    }
+    if let Some(port) = opts.bus_port.filter(|&p| p > 0) {
+        argv.push(format!("--shardx-bus=127.0.0.1:{port}"));
+        argv.push(format!(
+            "--shardx-bus-token={}",
+            opts.bus_token.as_deref().unwrap_or("")
+        ));
+        let sync_id = opts
+            .sync_profile
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&profile.id);
+        argv.push(format!("--shardx-sync-profile={sync_id}"));
     }
     if opts.headless {
         argv.push("--headless=new".into());

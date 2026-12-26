@@ -83,10 +83,13 @@ test("Cmd+Z undoes a move to the Trash on any layout", async ({ page }) => {
   await expect(row(page, "Sandbox")).toHaveCount(0);
   // As a person does: the toast and its Undo are there first.
   await expect(page.locator("[data-toast]").filter({ hasText: "Sandbox" })).toBeVisible();
-  // "я" is what the Z key types on a Russian layout; the suite runs on macOS.
-  await page.evaluate(() => document.body.dispatchEvent(new KeyboardEvent("keydown", {
-    key: "я", code: "KeyZ", metaKey: true, bubbles: true, cancelable: true,
-  })));
+  // "я" is what the Z key types on a Russian layout.
+  await page.evaluate(() => {
+    const mac = /Mac/i.test(navigator.userAgent);
+    document.body.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "я", code: "KeyZ", metaKey: mac, ctrlKey: !mac, bubbles: true, cancelable: true,
+    }));
+  });
   await expect(row(page, "Sandbox")).toHaveCount(1);
 });
 

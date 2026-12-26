@@ -165,7 +165,7 @@ export function BlockPicker({ open, modulesSeen = 0, onPick, onManageModules, on
                   tabIndex={-1}
                   aria-pressed={chosen}
                   className={cn(
-                    "flex h-[28px] shrink-0 items-center justify-between gap-2 rounded-8 px-2 text-left text-ui transition-hover",
+                    "flex h-[28px] shrink-0 items-center justify-between gap-2 rounded-control px-2 text-left text-ui transition-hover",
                     chosen ? "bg-bg-active text-text-strong-950" : "text-text-sub-600 hover:bg-bg-hover hover:text-text-strong-950",
                     query && !n && "text-text-soft-400",
                   )}
@@ -217,7 +217,7 @@ export function BlockPicker({ open, modulesSeen = 0, onPick, onManageModules, on
                       aria-selected={mine === idx}
                       data-row={mine}
                       className={cn(
-                        "flex h-[44px] cursor-default flex-col justify-center rounded-8 px-2",
+                        "flex h-[44px] cursor-default flex-col justify-center rounded-control px-2",
                         mine === idx && "bg-bg-active",
                       )}
                       onMouseMove={() => { if (mine !== idx) setActive(mine); }}
@@ -239,7 +239,7 @@ export function BlockPicker({ open, modulesSeen = 0, onPick, onManageModules, on
               </div>
             ))}
             {broken.length > 0 && !query && (
-              <div className="mt-2 rounded-8 bg-warning-alpha-16 px-2.5 py-1.5 text-secondary text-warning-base">
+              <div className="mt-2 rounded-control bg-warning-alpha-16 px-2.5 py-1.5 text-secondary text-warning-base">
                 {broken.length === 1
                   ? t("blockPicker.modulesFailedOne", { n: broken.length })
                   : t("blockPicker.modulesFailedMany", { n: broken.length })}{" "}

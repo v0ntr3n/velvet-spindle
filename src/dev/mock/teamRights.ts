@@ -285,8 +285,9 @@ export function setMyGrants(state: MockState, grants: Grant[], emit: Ctx["emit"]
   if (!me) return;
   me.grants = grants.map((g) => ({ ...g, scope: { ...g.scope } }));
   me.epoch = (me.epoch ?? 1) + 1;
-  // A new permission edition: every row's rights are news (cache.rs).
+  // A new permission edition: every row's rights and the space's grants are news (cache.rs, live.rs).
   emit("store-changed", "profiles");
+  emit("space-changed");
 }
 
 /** Test knob: another device opens (or closes) a team profile; the team's live channel says so. */

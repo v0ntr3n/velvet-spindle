@@ -96,7 +96,7 @@ export function LineChart({ points, ticks, formatValue, label, className }: {
   };
   const shown: ReturnType<typeof placed>[] = [];
   for (const t of ticks.filter((k) => !k.first).map(placed)) {
-    if (t.left < (shown.at(-1)?.right ?? -Infinity) + 6) continue;
+    if (t.left < (shown[shown.length - 1]?.right ?? -Infinity) + 6) continue;
     shown.push(t);
   }
   const opening = ticks.find((k) => k.first);
@@ -116,7 +116,7 @@ export function LineChart({ points, ticks, formatValue, label, className }: {
             </g>
           ))}
           <path data-line d={line} fill="none" className="stroke-information-base" strokeWidth={LINE_W} strokeLinejoin="round" strokeLinecap="round" />
-          {points.length > 0 && <circle cx={x(points.length - 1)} cy={y(points.at(-1)!)} r={DOT_R} className="fill-information-base" />}
+          {points.length > 0 && <circle cx={x(points.length - 1)} cy={y(points[points.length - 1])} r={DOT_R} className="fill-information-base" />}
           {shown.map((t) => (
             // Proportional digits, as measured: the label stays centered on its point.
             <text key={t.at} data-x-label x={t.left} y={h - 4} textAnchor="start" className="fill-text-soft-400 text-micro">{t.label}</text>

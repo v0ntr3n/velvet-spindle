@@ -154,8 +154,8 @@ pub extern "C" fn manifest() -> i64 {
             "flows": ["Log in"],
             "modules": ["csv-tools"],
             // Naming what it reads is a claim the operator can see and the host
-            // enforces. Say nothing and you get every variable of the run —
-            // which is what the Modules list will then say about you.
+            // enforces. Say nothing and you see only what your module writes or
+            // names itself (via `into` / `name`), never the operator's other vars.
             "vars": ["account", "order_*"]
         })
         .to_string(),

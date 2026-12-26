@@ -75,6 +75,45 @@ fingerprint, build a `Profile` (`Profile::from_file(path)` or
 `Profile::new(serde_json::json!({ ... }), None)`) and hand it to `session` —
 `launch`/`session` only take a `Profile`, never a raw library id.
 
+### Stealth CDP (`StealthCdp`) & `Motion::from_cdp`
+
+To avoid `Runtime.enable` and persistent `DOM.enable` leaks (which slow DOM
+mutations under InspectorDOMAgent), use `launch_cdp` + `StealthCdp` +
+`Motion::from_cdp` (under the default `control` feature):
+
+```rust
+use shardx::{LaunchOptions, Motion, StealthCdp};
+
+let mut engine = sdk
+    .launch_cdp(
+        profile.clone(),
+        LaunchOptions {
+            bus_port: Some(41234),              // --shardx-bus=127.0.0.1:41234
+            bus_token: Some("secret".into()),   // --shardx-bus-token=secret
+            sync_profile: Some(profile.id.clone()), // --shardx-sync-profile=<id>
+            ..Default::default()
+        },
+    )
+    .await?;
+
+let cdp = StealthCdp::connect(engine.cdp_url.as_deref().unwrap()).await?;
+cdp.navigate("https://example.com").await?;
+cdp.wait_for_load(None).await?; // waits purely on Page.* events
+
+// Multi-step DOM queries share one DOM.enable -> query -> DOM.disable scope:
+let _doc = cdp
+    .with_dom(async { cdp.send("DOM.getDocument", serde_json::json!({})).await })
+    .await?;
+
+let motion = Motion::from_cdp(&cdp);
+motion.ensure_pointer(Some((320.0, 240.0))).await?; // one-time off-target createPointer
+motion.glide_to(320.0, 240.0, Some(120.0)).await?;
+motion.tap("left", 1).await?;
+
+cdp.close().await?;
+engine.stop().await?;
+```
+
 ### Without a driver (lighter build)
 
 If you don't want the CDP client, disable the feature
@@ -159,8 +198,8 @@ let session = sdk.session(profile, Default::default()).await?;
 let page = session.new_page("about:blank").await?;
 let motion = Motion::new(&page);
 
-// desktop profile
-motion.create_pointer(20.0, 20.0).await?;
+// desktop profile (or let glide_to/ensure_pointer initialize off-target once)
+motion.ensure_pointer(Some((640.0, 360.0))).await?;
 motion.glide_to(640.0, 360.0, Some(220.0)).await?;   // the field's real width
 motion.tap("left", 1).await?;
 motion.enter_text("hello there", false).await?;

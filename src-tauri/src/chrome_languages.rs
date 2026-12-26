@@ -42,7 +42,8 @@ const EN_US_REGIONS: &[&str] = &["", "US", "PH", "LR", "AS", "GU", "MH", "MP", "
 
 /// Language, script and region of a tag: ("es", "", "PE") for "es-PE".
 fn parts(tag: &str) -> (String, String, String) {
-    let mut it = tag.trim().split(['-', '_']);
+    let clean = tag.trim().split(['.', '@']).next().unwrap_or("");
+    let mut it = clean.split(['-', '_']).filter(|s| !s.is_empty());
     let lang = it.next().unwrap_or("").to_ascii_lowercase();
     let (mut script, mut region) = (String::new(), String::new());
     for p in it {
@@ -215,5 +216,59 @@ mod tests {
         assert_eq!(chrome_pack("pt-AO"), "pt-PT");
         assert_eq!(chrome_pack("zh-HK"), "zh-TW");
         assert_eq!(chrome_pack("kk-KZ"), "en-US");
+    }
+
+    #[test]
+    fn round15_bcp47_legacy_aliases_case_underscore_and_edge_cases() {
+        // Legacy ISO-639 codes map to Chrome's modern UI packs (`iw->he`, `in->id`, `tl->fil`, `no/nn->nb`).
+        assert_eq!(chrome_pack("iw"), "he");
+        assert_eq!(chrome_pack("iw-IL"), "he");
+        assert_eq!(chrome_pack("IW_il"), "he");
+        assert_eq!(chrome_pack("in"), "id");
+        assert_eq!(chrome_pack("in-ID"), "id");
+        assert_eq!(chrome_pack("IN_id"), "id");
+        assert_eq!(chrome_pack("tl"), "fil");
+        assert_eq!(chrome_pack("tl-PH"), "fil");
+        assert_eq!(chrome_pack("TL_ph"), "fil");
+        assert_eq!(chrome_pack("no-NO"), "nb");
+        assert_eq!(chrome_pack("nn-NO"), "nb");
+
+        // es-419, zh-HK/zh-TW/zh-MO/zh-Hant vs zh-CN/zh-Hans/zh-SG with case/underscore variants.
+        for tag in ["es-419", "es_419", "ES-419", "es_MX", "es_ar", "es-Latn-419"] {
+            assert_eq!(chrome_pack(tag), "es-419", "{tag}");
+        }
+        for tag in ["zh-HK", "zh_hk", "ZH-TW", "zh_tw", "zh-MO", "zh-Hant", "zh-Hant-HK", "zh_hant_tw"] {
+            assert_eq!(chrome_pack(tag), "zh-TW", "{tag}");
+        }
+        for tag in ["zh-CN", "zh_cn", "zh-SG", "zh-Hans", "zh_hans_cn"] {
+            assert_eq!(chrome_pack(tag), "zh-CN", "{tag}");
+        }
+
+        // Case and underscore normalization in `chrome_languages` and `accept_language_header`.
+        assert_eq!(langs("en_us"), ["en-US", "en"]);
+        assert_eq!(langs("ES_419"), ["es-419", "es"]);
+        assert_eq!(langs("zh_hk"), ["zh-HK", "zh-TW", "zh", "en-US", "en"]);
+        assert_eq!(langs("zh_tw"), ["zh-TW", "zh", "en-US", "en"]);
+        assert_eq!(langs("  de_at  "), ["de-AT", "de-DE", "de", "en-US", "en"]);
+        assert_eq!(
+            accept_language_header(&langs("zh_hk")),
+            "zh-HK,zh-TW;q=0.9,zh;q=0.8,en-US;q=0.7,en;q=0.6"
+        );
+        assert_eq!(langs("iw_il"), ["iw-IL", "iw", "he-IL", "he", "en-US", "en"]);
+        assert_eq!(langs("in_id"), ["in-ID", "in", "id-ID", "id", "en-US", "en"]);
+        assert_eq!(langs("tl_ph"), ["tl-PH", "fil-PH", "fil", "tl", "en-US", "en"]);
+
+        // POSIX codeset/modifier suffixes preserve region and pack mapping.
+        assert_eq!(chrome_pack("zh_HK.UTF-8"), "zh-TW");
+        assert_eq!(chrome_pack("es_419.UTF-8@latin"), "es-419");
+        assert_eq!(langs("en_US.UTF-8"), ["en-US", "en"]);
+        assert_eq!(langs("zh_HK.UTF-8"), ["zh-HK", "zh-TW", "zh", "en-US", "en"]);
+
+        // Empty, whitespace, separator-only, and unknown tags fall back safely to en-US defaults.
+        for empty in ["", "   ", "---", "___"] {
+            assert_eq!(chrome_pack(empty), "en-US", "{empty:?}");
+            assert_eq!(langs(empty), ["en-US", "en"], "{empty:?}");
+        }
+        assert_eq!(langs("zz-ZZ"), ["zz-ZZ", "zz", "en-US", "en"]);
     }
 }

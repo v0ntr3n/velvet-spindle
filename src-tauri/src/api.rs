@@ -136,6 +136,62 @@ fn fail_all<E: Into<anyhow::Error>>(fallback: StatusCode) -> impl Fn(E) -> ApiEr
     }
 }
 
+/// JSON body extractor that always returns deterministic `400` JSON errors on
+/// empty, malformed, type-mismatched, or oversized payloads instead of Axum's
+/// plain-text `400`/`415`/`422`/`413` rejections.
+struct ApiJson<T>(T);
+
+#[axum::async_trait]
+impl<S, T> axum::extract::FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(err(StatusCode::BAD_REQUEST, "request body must not be empty"));
+        }
+        serde_json::from_slice(&bytes)
+            .map(ApiJson)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+    }
+}
+
+/// Optional JSON body extractor: empty/whitespace payloads yield `T::default()`,
+/// while malformed, type-mismatched, or oversized payloads fail with `400` JSON.
+struct OptionalApiJson<T>(T);
+
+#[axum::async_trait]
+impl<S, T> axum::extract::FromRequest<S> for OptionalApiJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned + Default,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(OptionalApiJson(T::default()));
+        }
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?;
+        if !val.is_object() {
+            return Err(err(StatusCode::BAD_REQUEST, "request body must be a JSON object"));
+        }
+        serde_json::from_value(val)
+            .map(OptionalApiJson)
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))
+    }
+}
+
 // ---- the space a request is about ----
 
 /// Sent back on every answer: the space's edition the answer is about. A caller
@@ -665,14 +721,14 @@ async fn persist_created(door: Door, t: &Ticket, folder_override: Option<String>
     Ok(Json(serde_json::to_value(pm).unwrap_or(Value::Null)))
 }
 
-async fn create_profile(Extension(t): Extension<Ticket>, Json(body): Json<CreateReq>) -> ApiResult {
+async fn create_profile(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<CreateReq>) -> ApiResult {
     persist_created(Door("POST /profiles"), &t, None, body).await
 }
 
 async fn create_profile_in_folder(
     Extension(t): Extension<Ticket>,
     Path(folder): Path<String>,
-    Json(body): Json<CreateReq>,
+    ApiJson(body): ApiJson<CreateReq>,
 ) -> ApiResult {
     persist_created(Door("POST /folders/:folder/profiles"), &t, Some(folder), body).await
 }
@@ -697,7 +753,7 @@ struct TempReq {
 }
 
 /// Temporary profile (hidden, auto-deleted on close); pair with /start.
-async fn create_temporary(Extension(t): Extension<Ticket>, Json(body): Json<TempReq>) -> ApiResult {
+async fn create_temporary(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<TempReq>) -> ApiResult {
     // Kept on this machine and started at once: not a team's yet.
     if t.team().is_some() {
         return Err(refusal(&CmdError::NotOffered(space::TEAM_NOT_YET)));
@@ -879,7 +935,7 @@ fn validate_extension_ids(ids: &[String]) -> Result<(), ApiError> {
 }
 
 /// Edit profile; only provided fields change. Returns the updated profile.
-async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<EditReq>) -> ApiResult {
+async fn edit_profile(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(body): ApiJson<EditReq>) -> ApiResult {
     let door = Door("PATCH /profiles/:id");
     let mut stored = match body.password.as_deref() {
         // Edited whole and sealed again: the file's readable part has nothing to edit.
@@ -1009,7 +1065,7 @@ struct RenameFolderReq {
 async fn rename_folder_ep(
     Extension(t): Extension<Ticket>,
     Path(folder): Path<String>,
-    Json(body): Json<RenameFolderReq>,
+    ApiJson(body): ApiJson<RenameFolderReq>,
 ) -> ApiResult {
     let n = space::profile::rename_folder(Door("PATCH /folders/:folder"), &t, &folder, &body.name)
         .await
@@ -1052,6 +1108,9 @@ fn fail_locked(fallback: StatusCode) -> impl Fn(anyhow::Error) -> ApiError {
     }
 }
 
+const MAX_START_BODY_BYTES: usize = 64 * 1024;
+const MAX_START_PASSWORD_BYTES: usize = 4096;
+
 #[derive(Deserialize, Default)]
 struct StartReq {
     /// `true`, `false` or `"light"` (one process; a page crash closes the browser).
@@ -1081,6 +1140,40 @@ fn look_of(body: &StartReq) -> Result<crate::launch::Look, String> {
     Ok(crate::launch::Look { headless, light, lean: body.lean })
 }
 
+fn parse_start_req(raw: &[u8]) -> Result<StartReq, ApiError> {
+    if raw.len() > MAX_START_BODY_BYTES {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("start request body exceeds {MAX_START_BODY_BYTES} bytes"),
+        ));
+    }
+    if raw.iter().all(u8::is_ascii_whitespace) {
+        return Ok(StartReq::default());
+    }
+    let val: Value = serde_json::from_slice(raw)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid start request body: {e}")))?;
+    if !val.is_object() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "start request body must be a JSON object",
+        ));
+    }
+    let req: StartReq = serde_json::from_value(val)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid start request body: {e}")))?;
+    look_of(&req).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if req
+        .password
+        .as_ref()
+        .is_some_and(|p| p.len() > MAX_START_PASSWORD_BYTES)
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("password exceeds {MAX_START_PASSWORD_BYTES} bytes"),
+        ));
+    }
+    Ok(req)
+}
+
 fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::LaunchOutcome) -> Value {
     let headless = if look.light { json!("light") } else { json!(look.headless) };
     json!({
@@ -1093,13 +1186,31 @@ fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::L
 }
 
 /// Launch a profile; body `{ "headless": true | "light", "lean": true, "password": "…", "cdp": true | false }`, all optional.
-async fn start_profile(Path(id): Path<String>, body: Option<Json<StartReq>>) -> ApiResult {
-    let Json(body) = body.unwrap_or_default();
+async fn start_profile(
+    Path(id): Path<String>,
+    raw: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> ApiResult {
+    if id.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "profile id must not be empty"));
+    }
+    let raw = raw.map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
+    let body = parse_start_req(&raw)?;
     let look = look_of(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let enable_cdp = body.cdp.unwrap_or(true);
-    let outcome = crate::launch::launch_profile_unlocked(&id, enable_cdp, look, 0, "", body.password.as_deref(), crate::launch::ProxyTls::Unattended)
+    let b = crate::bus()
         .await
-        .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let outcome = crate::launch::launch_profile_unlocked(
+        &id,
+        enable_cdp,
+        look,
+        b.port,
+        &b.token,
+        body.password.as_deref(),
+        crate::launch::ProxyTls::Unattended,
+    )
+    .await
+    .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(start_response(&id, look, outcome)))
 }
 
@@ -1127,7 +1238,7 @@ struct ImportCookiesReq {
     cookies: Vec<crate::space::cookies::Cookie>,
 }
 
-async fn import_cookies(Path(id): Path<String>, Json(body): Json<ImportCookiesReq>) -> ApiResult {
+async fn import_cookies(Path(id): Path<String>, ApiJson(body): ApiJson<ImportCookiesReq>) -> ApiResult {
     // Running browser would clobber imports on exit.
     if crate::is_profile_running(&id) {
         return Err(err(
@@ -1183,7 +1294,7 @@ struct AddProxyReq {
 }
 
 /// Add proxy (an identical one already stored is reused); returns summary.
-async fn add_proxy(Extension(t): Extension<Ticket>, Json(body): Json<AddProxyReq>) -> ApiResult {
+async fn add_proxy(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<AddProxyReq>) -> ApiResult {
     let mut entry = if let Some(s) = body.proxy.as_ref() {
         crate::space::proxy::parse_single(s)
             .ok_or_else(|| err(StatusCode::BAD_REQUEST, format!("unparseable proxy: {s}")))?
@@ -1322,7 +1433,7 @@ struct AddExtensionReq {
 
 /// Add to the library. The response carries the icon, since the caller has
 /// just asked for exactly this one.
-async fn add_extension(Extension(t): Extension<Ticket>, Json(body): Json<AddExtensionReq>) -> ApiResult {
+async fn add_extension(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<AddExtensionReq>) -> ApiResult {
     let entry = match (body.url.as_deref(), body.path.as_deref()) {
         (Some(u), _) if !u.is_empty() => crate::space::extensions::import_url(Door("POST /extensions"), &t, u)
             .await
@@ -1362,13 +1473,6 @@ struct ExtUpdateQuery {
     id: Option<String>,
 }
 
-fn ext_update_req(raw: &[u8]) -> Result<ExtUpdateReq, ApiError> {
-    if raw.iter().all(u8::is_ascii_whitespace) {
-        return Ok(ExtUpdateReq::default());
-    }
-    serde_json::from_slice(raw).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid body: {e}")))
-}
-
 /// This machine's library only: a team's extensions are not updated yet.
 fn ext_updates_here(t: &Ticket) -> Result<(), ApiError> {
     match t.team() {
@@ -1401,8 +1505,7 @@ async fn list_extension_updates(Extension(t): Extension<Ticket>, Query(q): Query
 
 /// Asks the Web Store now. One request covers every linked extension, so `id`
 /// only narrows the answer; a check already under way is waited for.
-async fn check_extension_updates(Extension(t): Extension<Ticket>, raw: axum::body::Bytes) -> ApiResult {
-    let req = ext_update_req(&raw)?;
+async fn check_extension_updates(Extension(t): Extension<Ticket>, OptionalApiJson(req): OptionalApiJson<ExtUpdateReq>) -> ApiResult {
     ext_updates_here(&t)?;
     space::ready().await;
     ext_update_states(req.id.as_deref())?;
@@ -1420,8 +1523,7 @@ fn ext_update_eligible(u: &space::extensions::ExtensionUpdate) -> bool {
 /// Updates one at a time, as the window does. With `id`, that one, whatever its
 /// state (the updater refuses what it must). Without, every eligible one and
 /// never `confirmed`; the rest are listed as not eligible, with their state.
-async fn apply_extension_updates(Extension(t): Extension<Ticket>, raw: axum::body::Bytes) -> ApiResult {
-    let req = ext_update_req(&raw)?;
+async fn apply_extension_updates(Extension(t): Extension<Ticket>, OptionalApiJson(req): OptionalApiJson<ExtUpdateReq>) -> ApiResult {
     ext_updates_here(&t)?;
     space::ready().await;
     if req.confirmed && req.id.is_none() {
@@ -1478,7 +1580,7 @@ struct BookmarkReq {
 
 /// Upsert. Profiles pick the change up on their next launch, not immediately —
 /// the bookmarks file is written just before the browser reads it.
-async fn save_bookmark(Extension(t): Extension<Ticket>, Json(body): Json<BookmarkReq>) -> ApiResult {
+async fn save_bookmark(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<BookmarkReq>) -> ApiResult {
     let id = body.id.unwrap_or_default();
     let was = if id.is_empty() || (body.root.is_some() && body.path.is_some()) {
         None
@@ -1567,7 +1669,7 @@ struct TagReq {
 }
 
 /// Adds a tag or changes one. Two tags cannot share a name (case aside): 400.
-async fn save_tag_ep(Extension(t): Extension<Ticket>, Json(body): Json<TagReq>) -> ApiResult {
+async fn save_tag_ep(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<TagReq>) -> ApiResult {
     space::ready().await;
     let state = space::tags::list().map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
     let id = body.id.unwrap_or_default();
@@ -1617,7 +1719,7 @@ struct ProfileTagsReq {
 }
 
 /// Gives one profile exactly these tags.
-async fn set_profile_tags(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<ProfileTagsReq>) -> ApiResult {
+async fn set_profile_tags(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(body): ApiJson<ProfileTagsReq>) -> ApiResult {
     space::ready().await;
     let exists = space::profile::list_all()
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?
@@ -1657,7 +1759,7 @@ struct TemplateReq {
 
 /// Upsert. A template keeps a profile's settings and where its fingerprint came
 /// from, never the fingerprint, name, notes or cookies.
-async fn save_template(Extension(t): Extension<Ticket>, Json(body): Json<TemplateReq>) -> ApiResult {
+async fn save_template(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<TemplateReq>) -> ApiResult {
     crate::space::ready().await;
     let id = body.id.unwrap_or_default();
     let mut tpl = match id.as_str() {
@@ -1728,11 +1830,10 @@ fn numbered(base: &str) -> String {
 async fn create_from_template(
     Extension(t): Extension<Ticket>,
     Path(id): Path<String>,
-    body: Option<Json<FromTemplateReq>>,
+    OptionalApiJson(body): OptionalApiJson<FromTemplateReq>,
 ) -> ApiResult {
     crate::space::ready().await;
     let door = Door("POST /templates/:id/profiles");
-    let body = body.map(|b| b.0).unwrap_or_default();
     let tpl = space::templates::get(&id).map_err(fail(StatusCode::NOT_FOUND))?;
     let (mut cfg, fid) =
         crate::profile_from_template(crate::main_window().as_ref(), &tpl).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
@@ -1931,14 +2032,14 @@ async fn list_projects() -> ApiResult {
     Ok(Json(serde_json::to_value(list).unwrap_or(Value::Null)))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CreateProjectReq {
     #[serde(default)]
     name: String,
 }
 
-async fn create_project(Extension(t): Extension<Ticket>, body: Option<Json<CreateProjectReq>>) -> ApiResult {
-    let name = body.map(|Json(b)| b.name).unwrap_or_default();
+async fn create_project(Extension(t): Extension<Ticket>, OptionalApiJson(body): OptionalApiJson<CreateProjectReq>) -> ApiResult {
+    let name = body.name;
     let project = crate::space::automation::create(Door("POST /automation/projects"), &t, &name)
         .await
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
@@ -1961,7 +2062,7 @@ async fn get_project(Path(id): Path<String>) -> ApiResult {
 
 /// Whole-project replace. The id in the path wins over the body's, and an
 /// unknown id is a 404 rather than a silent create.
-async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(mut body): Json<Value>) -> ApiResult {
+async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(mut body): ApiJson<Value>) -> ApiResult {
     find_project(&id)?;
     if let Some(obj) = body.as_object_mut() {
         obj.insert("id".into(), Value::String(id.clone()));
@@ -1979,7 +2080,7 @@ async fn save_project(Extension(t): Extension<Ticket>, Path(id): Path<String>, J
 }
 
 /// Sets or clears (null) one project's schedule; the rest of the project is left alone.
-async fn set_schedule(Extension(t): Extension<Ticket>, Path(id): Path<String>, Json(body): Json<Value>) -> ApiResult {
+async fn set_schedule(Extension(t): Extension<Ticket>, Path(id): Path<String>, ApiJson(body): ApiJson<Value>) -> ApiResult {
     let mut project = find_project(&id)?;
     let schedule: Option<crate::space::automation::Schedule> = serde_json::from_value(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a schedule: {e}")))?;
@@ -2028,7 +2129,7 @@ async fn export_project(Path(id): Path<String>) -> ApiResult {
     Ok(Json(serde_json::to_value(bundle).unwrap_or(Value::Null)))
 }
 
-async fn import_project(Extension(t): Extension<Ticket>, Json(body): Json<Value>) -> ApiResult {
+async fn import_project(Extension(t): Extension<Ticket>, ApiJson(body): ApiJson<Value>) -> ApiResult {
     let bundle: crate::space::automation::Bundle = serde_json::from_value(body)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("that is not a project bundle: {e}")))?;
     let project = crate::space::automation::import(Door("POST /automation/import"), &t, bundle)
@@ -2114,7 +2215,7 @@ struct InstallModuleReq {
 
 /// `path` is a .wasm file on this machine; the API is local and a module is
 /// native code the operator built themselves.
-async fn install_module(Json(body): Json<InstallModuleReq>) -> ApiResult {
+async fn install_module(ApiJson(body): ApiJson<InstallModuleReq>) -> ApiResult {
     #[cfg(feature = "automation")]
     {
         if body.path.trim().is_empty() {
@@ -3804,5 +3905,70 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{patched_off}");
         assert!(patched_off["_meta"].get("media_devices_custom").is_none(), "{patched_off}");
+    }
+
+    #[tokio::test]
+    async fn start_req_and_api_json_validation_return_deterministic_400_json() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-validation").with_config();
+        set_secret("api-validation-test");
+        let token = mint("api-validation-test", 600).unwrap();
+
+        let post = |path: &str, raw_body: String| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(HOST, "127.0.0.1:40325")
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(raw_body))
+                .unwrap();
+            async move { read_json(router_for_port(40325).oneshot(req).await.unwrap()).await }
+        };
+
+        // Invalid StartReq payloads (types, malformed JSON, non-object, oversized body, oversized password).
+        let oversized_body = format!(r#"{{"password":"{}"}}"#, "x".repeat(MAX_START_BODY_BYTES + 32));
+        let oversized_pw = format!(r#"{{"password":"{}"}}"#, "p".repeat(MAX_START_PASSWORD_BYTES + 16));
+        for bad in [
+            r#"{"lean":"yes"}"#.to_string(),
+            r#"{"cdp":"true"}"#.to_string(),
+            r#"{"headless":123}"#.to_string(),
+            r#"{"headless":"bogus"}"#.to_string(),
+            r#"{"password":42}"#.to_string(),
+            "{bad".to_string(),
+            "[]".to_string(),
+            oversized_body,
+            oversized_pw,
+        ] {
+            let (status, _, text, val) = post("/profiles/p1/start", bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "payload={bad} body={text}");
+            assert!(
+                val.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "expected JSON error for payload={bad}, got {text}"
+            );
+        }
+
+        // Empty and invalid payloads on required-JSON endpoints return 400 JSON.
+        for bad in ["".to_string(), "   ".to_string(), "{bad".to_string(), r#"{"name":123}"#.to_string()] {
+            let (status, _, text, val) = post("/profiles", bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "payload={bad} body={text}");
+            assert!(
+                val.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "expected JSON error for /profiles payload={bad}, got {text}"
+            );
+        }
+
+        // Optional-body endpoints reject invalid JSON/types with 400 JSON instead of swallowing them.
+        for (path, bad) in [
+            ("/templates/t1/profiles", "{bad"),
+            ("/automation/projects", r#"{"name":123}"#),
+        ] {
+            let (status, _, text, val) = post(path, bad.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path={path} body={text}");
+            assert!(
+                val.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "expected JSON error for {path}, got {text}"
+            );
+        }
     }
 }

@@ -39,7 +39,7 @@ type Spot = { left: number; bottom: number; width: number; below: boolean; reach
 /** The dialog on top, unless it is already leaving. */
 function openDialog(): HTMLElement | null {
   const panels = [...document.querySelectorAll<HTMLElement>("[aria-modal='true']")].filter((el) => !el.closest("[data-ending-style]"));
-  return panels.at(-1) ?? null;
+  return panels[panels.length - 1] ?? null;
 }
 
 /** Open menus, popovers and listboxes (portaled, not modal), unless leaving. */

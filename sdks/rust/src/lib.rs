@@ -72,7 +72,7 @@ pub use browser::{
 #[cfg(feature = "control")]
 pub use chromiumoxide;
 #[cfg(feature = "control")]
-pub use control::{Session, StealthCdp};
+pub use control::{Session, StealthCdp, WaitUntil};
 #[cfg(feature = "control")]
 pub use motion::Motion;
 pub use geo::{geo_check_via, provider_chain, GeoInfo};

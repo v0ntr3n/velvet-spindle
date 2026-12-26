@@ -85,10 +85,9 @@ export function useGpuCompatReady() {
   }, [load]);
 }
 
-/** How long anything waits for the verdicts: a cold-start Chromium probe takes
- *  3-15 s on Windows, so awaiting an in-flight startup probe needs enough room
- *  to finish while still capping a wedged/no-GPU host. */
-export const VERDICT_WAIT_MS = 15_000;
+/** How long anything waits for the verdicts: a hung probe must not hold UI
+ *  actions (New profile, fingerprint pick, regenerate) past 1 s. */
+export const VERDICT_WAIT_MS = 1_000;
 
 /** Loads this machine's GPU verdicts, waiting at most `limitMs`; true when they are in. */
 export function verdictsLoaded(limitMs = VERDICT_WAIT_MS): Promise<boolean> {

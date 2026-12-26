@@ -349,6 +349,8 @@ async fn a_silent_store_times_out_and_an_offline_one_changes_nothing() {
     // Nobody listens there.
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     r.env.base = format!("http://127.0.0.1:{port}/service/update2/crx");
+    // Windows takes ~1-2s to fail SYN on a closed loopback port; restore the normal timeout so it reports "could not reach" rather than timing out at 300ms.
+    r.env.check_timeout = Duration::from_secs(5);
     let e = check(&r.env).await.unwrap_err();
     assert!(e.contains("could not reach"), "{e}");
     let u = r.view(&id);

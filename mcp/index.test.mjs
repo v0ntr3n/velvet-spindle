@@ -13,8 +13,19 @@ import {
   isAllowedOrigin,
   isValidLoopbackHost,
   resolveHttpToken,
+  validateContentLength,
+  validateHttpRequest,
   verifyBearerToken,
 } from "./security.js";
+import {
+  ensurePointerForEntry,
+  getMotionEntry,
+  guardStealthCdpSession,
+  invalidateMotionPage,
+  pickOffTarget,
+  releaseMotionPointer,
+} from "./motion.js";
+import { apiRequest, resolveApiTimeoutMs } from "./api.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -326,4 +337,288 @@ test("mcp/index.js includes Android platform enum and wires security/stealth hel
   assert.ok(src.includes("cleanupProfileState("), "stop_profile uses cleanupProfileState");
   assert.ok(src.includes("resolveHttpToken("), "HTTP mode requires token via resolveHttpToken");
   assert.ok(src.includes("createSecuredMcpHttpServer("), "HTTP mode uses createSecuredMcpHttpServer");
+  assert.equal(src.includes("Runtime.enable"), false, "mcp/index.js must never call Runtime.enable");
+
+  const pkg = JSON.parse(readFileSync(join(HERE, "package.json"), "utf8"));
+  assert.equal(pkg.dependencies?.["@proxyshard/shardx"], undefined, "must not depend on @proxyshard/shardx");
+});
+
+test("pickOffTarget clamps to viewport bounds and stays off-target", () => {
+  const p1 = pickOffTarget({ x: 192, y: 640 }, 1280, 800);
+  assert.ok(p1.x >= 1 && p1.x <= 1279 && p1.y >= 1 && p1.y <= 799);
+  assert.ok(Math.hypot(p1.x - 192, p1.y - 640) >= 40, "must avoid target near default origin");
+
+  const tiny = pickOffTarget({ x: 1, y: 1 }, 20, 20);
+  assert.ok(tiny.x >= 1 && tiny.x <= 19 && tiny.y >= 1 && tiny.y <= 19);
+  assert.ok(Math.hypot(tiny.x - 1, tiny.y - 1) >= 10);
+
+  const fallback = pickOffTarget(undefined, 0, -50);
+  assert.ok(fallback.x >= 1 && fallback.x <= 1279 && fallback.y >= 1 && fallback.y <= 799);
+});
+
+test("Motion session cache scopes per page across tab switches, close, and stealth guard", async () => {
+  const makeFakePage = (vw = 1280, vh = 800) => {
+    let closed = false;
+    const closeHandlers = [];
+    const sent = [];
+    let detached = false;
+    const session = {
+      send: async (method, params) => {
+        sent.push({ method, params });
+        if (method === "Page.getLayoutMetrics") {
+          return { cssVisualViewport: { clientWidth: vw, clientHeight: vh } };
+        }
+        return {};
+      },
+      detach: async () => {
+        detached = true;
+      },
+    };
+    const page = {
+      isClosed: () => closed,
+      close: () => {
+        closed = true;
+        for (const fn of closeHandlers) fn();
+      },
+      once: (ev, fn) => {
+        if (ev === "close") closeHandlers.push(fn);
+      },
+      context: () => ({
+        newCDPSession: async () => session,
+      }),
+    };
+    return { page, sent, isDetached: () => detached };
+  };
+
+  const motionMap = new Map();
+  const tabA = makeFakePage(1000, 700);
+  const tabB = makeFakePage(800, 600);
+
+  const entryA = await getMotionEntry(motionMap, "p1", tabA.page);
+  await Promise.all([
+    ensurePointerForEntry(entryA, tabA.page, { x: 150, y: 560 }),
+    ensurePointerForEntry(entryA, tabA.page, { x: 150, y: 560 }),
+  ]);
+  const createsA = tabA.sent.filter((c) => c.method === "Motion.createPointer");
+  assert.equal(createsA.length, 1, "concurrent ensurePointer must emit Motion.createPointer once");
+  assert.ok(Math.hypot(createsA[0].params.x - 150, createsA[0].params.y - 560) >= 40);
+
+  // Switch to tab B: creates its own session and pointer without detaching tab A
+  const entryB = await getMotionEntry(motionMap, "p1", tabB.page);
+  assert.notEqual(entryB, entryA);
+  assert.equal(tabA.isDetached(), false);
+  await ensurePointerForEntry(entryB, tabB.page, { x: 400, y: 300 });
+  assert.equal(tabB.sent.filter((c) => c.method === "Motion.createPointer").length, 1);
+
+  // Switch back to tab A: reuses cached entry and does not re-create pointer
+  const entryA2 = await getMotionEntry(motionMap, "p1", tabA.page);
+  assert.equal(entryA2, entryA);
+  await ensurePointerForEntry(entryA2, tabA.page, { x: 500, y: 300 });
+  assert.equal(tabA.sent.filter((c) => c.method === "Motion.createPointer").length, 1);
+
+  // Release pointer on tab A only
+  await releaseMotionPointer(motionMap, "p1", tabA.page);
+  assert.equal(entryA.pointer, false);
+  assert.equal(entryB.pointer, true);
+
+  // Close/invalidate tab B detaches tab B only
+  await invalidateMotionPage(motionMap, "p1", tabB.page);
+  assert.equal(tabB.isDetached(), true);
+  assert.equal(tabA.isDetached(), false);
+
+  // Stealth guard blocks Runtime.enable and Target.setAutoAttach waitForDebuggerOnStart
+  const guarded = guardStealthCdpSession({
+    send: async (m) => ({ ok: m }),
+    detach: async () => {},
+  });
+  await assert.rejects(() => guarded.send("Runtime.enable"), /stealth-unsafe/);
+  await assert.rejects(
+    () => guarded.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true }),
+    /stealth-unsafe/,
+  );
+  assert.deepEqual(await guarded.send("Motion.tap", { button: "left" }), { ok: "Motion.tap" });
+});
+
+test("apiRequest enforces AbortController timeout and handles non-JSON and network errors cleanly", async (t) => {
+  assert.equal(resolveApiTimeoutMs({}), 30_000);
+  assert.equal(resolveApiTimeoutMs({ SHARDX_API_TIMEOUT_MS: "1234" }), 1234);
+  assert.equal(resolveApiTimeoutMs({ SHARDX_API_TIMEOUT_MS: "-5" }), 30_000);
+
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    if (req.url === "/hang") {
+      // Intentionally never respond to trigger AbortController timeout
+      return;
+    }
+    if (req.url === "/html-502") {
+      res.writeHead(502, { "Content-Type": "text/html" });
+      res.end("<html><body>Bad Gateway</body></html>");
+      return;
+    }
+    if (req.url === "/bad-json-200") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{not valid json");
+      return;
+    }
+    if (req.url === "/json-400") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "bad profile id" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || null }));
+  });
+  server.on("connection", (sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const s of sockets) s.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  // 1. Hung response aborts cleanly within timeoutMs
+  await assert.rejects(
+    () => apiRequest(base, "/hang", { timeoutMs: 80 }),
+    /GET \/hang → request timed out after 80ms/,
+  );
+
+  // 2. Non-JSON 502 error preserves HTTP status and text snippet
+  await assert.rejects(
+    () => apiRequest(base, "/html-502", { timeoutMs: 1000 }),
+    /GET \/html-502 → HTTP 502: <html><body>Bad Gateway<\/body><\/html>/,
+  );
+
+  // 3. Malformed JSON with application/json 200 fails cleanly
+  await assert.rejects(
+    () => apiRequest(base, "/bad-json-200", { timeoutMs: 1000 }),
+    /GET \/bad-json-200 → invalid JSON response \(HTTP 200\)/,
+  );
+
+  // 4. JSON error uses data.error
+  await assert.rejects(
+    () => apiRequest(base, "/json-400", { timeoutMs: 1000 }),
+    /GET \/json-400 → bad profile id/,
+  );
+
+  // 5. Network failure (closed port) wraps cleanly
+  await assert.rejects(
+    () => apiRequest("http://127.0.0.1:1", "/profiles", { timeoutMs: 1000 }),
+    /GET \/profiles → network error:/,
+  );
+
+  // 6. Happy path sends Bearer token and parses JSON
+  const ok = await apiRequest(base, "/ok", { token: "tok-123", timeoutMs: 1000 });
+  assert.deepEqual(ok, { ok: true, auth: "Bearer tok-123" });
+});
+
+test("security.js validates IPv6 [::1] Host/Origin, header case/whitespace, Content-Length, and oversized/malformed JSON", async (t) => {
+  // IPv6 [::1] Host & Origin
+  assert.equal(isValidLoopbackHost("[::1]:40326", 40326), true);
+  assert.equal(isValidLoopbackHost("  [::1]:40326  ", 40326), true);
+  assert.equal(isValidLoopbackHost("[::1]", 40326), true);
+  assert.equal(isValidLoopbackHost("[::1]:9999", 40326), false);
+  assert.equal(isValidLoopbackHost("[::1]:040326", 40326), false);
+  assert.equal(isValidLoopbackHost("127.0.0.1 :40326", 40326), false);
+
+  assert.equal(isAllowedOrigin("http://[::1]:40326", 40326), true);
+  assert.equal(isAllowedOrigin("http://[::1]:9999", 40326), false);
+  assert.equal(isAllowedOrigin("https://[::1]:40326", 40326), false);
+
+  // Header case & whitespace tolerance in validateHttpRequest & verifyBearerToken
+  assert.equal(verifyBearerToken("  bearer\tsecret-123  ", "secret-123"), true);
+  assert.equal(verifyBearerToken("Bearer secret-123 extra", "secret-123"), false);
+  assert.deepEqual(
+    validateHttpRequest(
+      {
+        headers: {
+          Host: "[::1]:40326",
+          Origin: "http://[::1]:40326",
+          Authorization: "  BEARER\tsecret-123 ",
+        },
+      },
+      { expectedPort: 40326, token: "secret-123" },
+    ),
+    { ok: true },
+  );
+
+  // Content-Length edge cases
+  assert.deepEqual(validateContentLength(undefined, 1024), { ok: true, length: null });
+  assert.deepEqual(validateContentLength(" 128 ", 1024), { ok: true, length: 128 });
+  assert.equal(validateContentLength("abc", 1024).status, 400);
+  assert.equal(validateContentLength("-5", 1024).status, 400);
+  assert.equal(validateContentLength("10, 20", 1024).status, 400);
+  assert.equal(validateContentLength("2048", 1024).status, 413);
+
+  // End-to-end HTTP server checks for [::1], oversized body, and malformed JSON
+  let handled = 0;
+  const server = createSecuredMcpHttpServer({
+    token: "tok-r33",
+    maxBodyBytes: 64,
+    handleRequest: async (_req, res, parsed) => {
+      handled += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, parsed }));
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+
+  const ipv6Ok = await rawHttpRequest({
+    port,
+    headers: {
+      Host: `[::1]:${port}`,
+      Origin: `http://[::1]:${port}`,
+      Authorization: "Bearer tok-r33",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1 }),
+  });
+  assert.equal(ipv6Ok.status, 200);
+  assert.equal(handled, 1);
+
+  const tooBig = await rawHttpRequest({
+    port,
+    headers: {
+      Host: `127.0.0.1:${port}`,
+      Authorization: "Bearer tok-r33",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ pad: "x".repeat(120) }),
+  });
+  assert.equal(tooBig.status, 413);
+  assert.equal(tooBig.json?.error, "payload too large");
+
+  const badJson = await rawHttpRequest({
+    port,
+    headers: {
+      Host: `127.0.0.1:${port}`,
+      Authorization: "Bearer tok-r33",
+      "Content-Type": "application/json",
+    },
+    body: "{not-json",
+  });
+  assert.equal(badJson.status, 400);
+  assert.equal(badJson.json?.error, "invalid json");
+
+  const chunkedTooBig = await rawHttpRequest({
+    port,
+    headers: {
+      Host: `127.0.0.1:${port}`,
+      Authorization: "Bearer tok-r33",
+      "Transfer-Encoding": "chunked",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ pad: "y".repeat(120) }),
+  });
+  assert.equal(chunkedTooBig.status, 413);
+  assert.equal(chunkedTooBig.json?.error, "payload too large");
+
+  assert.equal(handled, 1, "rejected oversized/malformed requests must not reach handleRequest");
 });

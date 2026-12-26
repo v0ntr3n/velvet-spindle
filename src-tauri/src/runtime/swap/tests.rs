@@ -742,3 +742,42 @@ fn the_version_marker_is_read_per_platform() {
     assert_eq!(version_in(&tree, Marker::None), None);
     assert_eq!(version_in(&l.base.join("missing"), Marker::WinManifest), None);
 }
+
+#[test]
+fn round20_partial_stage_note_failure_and_corrupt_artifacts_sweep_cleanly() {
+    let (_b, l) = base();
+    live(&l, "156.0.0.1");
+
+    // 1. If writing `staged.json` fails (e.g. destination is a directory), stage rolls back
+    //    staging & download and leaves the live engine untouched.
+    let dl = download(&l, "157.0.0.1");
+    let mut o = ops();
+    let note_path = l.staged_note();
+    let root_name = l.root.clone();
+    o.rename = Box::new(move |a, b| {
+        fs::rename(a, b)?;
+        if b.file_name().and_then(|n| n.to_str()) == Some(root_name.as_str()) {
+            fs::create_dir_all(&note_path)?;
+        }
+        Ok(())
+    });
+    let f = stage(&l, &dl, &o).unwrap_err();
+    assert_eq!(f.stage, Stage::Extract);
+    assert_eq!(version_of(&l.live()).as_deref(), Some("156.0.0.1"));
+    assert!(!l.staging().exists(), "partial staging rolled back");
+    assert!(downloaded(&l).is_none(), "download cleaned on post-extract failure");
+
+    // 2. Corrupt `staged.json`, `.swap.tmp`, and zero-byte `.download` are swept cleanly.
+    fs::create_dir_all(l.staged_tree()).unwrap();
+    fs::write(l.staged_note(), "{truncated").unwrap();
+    fs::write(journal_tmp(&l), "{partial").unwrap();
+    fs::write(l.part(), b"").unwrap();
+    keep_download(&l, "empty").unwrap();
+    assert!(downloaded(&l).is_none(), "zero-byte download never counts");
+    assert!(staged(&l).is_none());
+    sweep(&l, &ops());
+    assert!(!l.staging().exists());
+    assert!(!journal_tmp(&l).exists());
+    assert!(!l.archive().exists());
+    assert_eq!(version_of(&l.live()).as_deref(), Some("156.0.0.1"));
+}

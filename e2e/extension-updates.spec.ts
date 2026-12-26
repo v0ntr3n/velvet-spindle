@@ -517,7 +517,7 @@ test.describe("elsewhere", () => {
     await openApp(page, { section: "settings" });
     const row = page.locator("[data-setting='ext-update-check']");
     await expect(row).toContainText("Check the Web Store for extension updates");
-    await expect(row.locator("[data-setting-help]")).toHaveText("Every 5 hours, from this computer’s IP, not through profile proxies.");
+    await expect(row.locator("[data-setting-help]")).toHaveText("Every 5 hours, through the Web Store proxy below. Without one, no check is made.");
     const sw = row.getByRole("switch");
     await expect(sw).toBeChecked();
     await sw.click();
@@ -584,18 +584,23 @@ test.describe("states that say what to do", () => {
   });
 
   test("needs a newer engine: Update comes back once the engine here is new enough, with its version on hover", async ({ page }) => {
-    await records(page, { ublock: { state: "needs_engine", latest: "2025.2.1.900", needs_engine: "150.0.0.0" } });
+    await records(page, { ublock: { state: "needs_engine", latest: "2025.2.1.900", needs_engine: "155.0.0.0" } });
     await openApp(page, { section: "extensions" });
-    expect(await items(page, "ublock")).toEqual(["Skip this version", "Open in Web Store", "Remove extension"]);
-    // The engine's version is known once the GPU check ran (152.0.7977.65 in the mock).
     await appModule(page, "/src/shared/model/gpuCompat.ts", "__gpu");
     type Gpu = { __gpu: { useGpuCompat: { getState(): { load(): Promise<void>; caps: { engine_version: string } | null } } } };
     await page.evaluate(() => (window as unknown as Gpu).__gpu.useGpuCompat.getState().load());
     await expect.poll(() => page.evaluate(() => (window as unknown as Gpu).__gpu.useGpuCompat.getState().caps?.engine_version)).toBe("152.0.7977.65");
+    expect(await items(page, "ublock")).toEqual(["Skip this version", "Open in Web Store", "Remove extension"]);
     await page.mouse.move(0, 0);
     await badge(page, "ublock").hover();
     await expect(page.getByRole("tooltip")).toHaveText("This computer has browser engine 152.0.7977.65.");
-    expect(await items(page, "ublock")).toEqual(["Update", "Skip this version", "Open in Web Store", "Remove extension"]);
+    await page.evaluate(() => {
+      const m = (window as unknown as { __shardxMock: { state: { extUpdates: Record<string, Record<string, unknown>> }; emit: (e: string, p?: unknown) => void; save: () => void } }).__shardxMock;
+      Object.assign(m.state.extUpdates.ublock, { needs_engine: "150.0.0.0" });
+      m.save();
+      m.emit("store-changed", "extension-updates");
+    });
+    await expect.poll(() => items(page, "ublock")).toEqual(["Update", "Skip this version", "Open in Web Store", "Remove extension"]);
   });
 
   test("an ID conflict from the Web Store says so, not another computer", async ({ page }) => {

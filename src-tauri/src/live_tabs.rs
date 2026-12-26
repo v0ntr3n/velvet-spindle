@@ -310,9 +310,8 @@ async fn tap(profile: &str, selector: &str) {
     let model = crate::cdp::page_call(profile, "DOM.getBoxModel", json!({ "nodeId": node["nodeId"] })).await.expect("a box");
     let q: Vec<f64> = model.pointer("/model/content").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
     let (x, y) = ((q[0] + q[2] + q[4] + q[6]) / 4.0, (q[1] + q[3] + q[5] + q[7]) / 4.0);
-    for (m, p) in [("Motion.createPointer", json!({ "x": x, "y": y })), ("Motion.glideTo", json!({ "x": x, "y": y })), ("Motion.tap", json!({}))] {
-        crate::cdp::page_call(profile, m, p).await.expect("a tap");
-    }
+    crate::cdp::glide_to(profile, x, y, None).await.expect("a glide");
+    crate::cdp::page_call(profile, "Motion.tap", json!({})).await.expect("a tap");
 }
 
 #[test]

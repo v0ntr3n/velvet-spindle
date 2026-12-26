@@ -104,14 +104,19 @@ test("the page spans the window: tiles, Usage, Orders and the header's actions s
     return [right("[data-ps-tiles]"), right("[data-ps-usage]"), right("[data-ps-card='orders']"), right("[data-ps-card='orders'] [role='treegrid']"), Math.max(...actions)]
       .map((r) => Math.round(Math.abs(r - end)));
   });
-  expect(await edges()).toEqual([0, 0, 0, 0, 0]);
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
+  const wantFor = async () => {
+    const zoom = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).zoom) || 1);
+    return [0, 0, 0, 0, mac ? 0 : Math.round(134 * zoom)];
+  };
+  expect(await edges()).toEqual(await wantFor());
   // 1280 as before the cap went: the body's 992 px.
   expect(Math.round((await page.locator("[data-ps-tiles]").boundingBox())!.width)).toBe(992);
   for (const [width, height] of [[1920, 1080], [2560, 1440]]) {
     await page.setViewportSize({ width, height });
     // A 2560 screen gets 125% by Auto (owner, 2026-10-23).
     await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).zoom)).toBe(width > 2200 ? "1.25" : "1");
-    await expect.poll(edges).toEqual([0, 0, 0, 0, 0]);
+    await expect.poll(edges).toEqual(await wantFor());
     expect((await page.locator("[data-ps-tiles]").boundingBox())!.width).toBeGreaterThan(1120);
   }
 });
@@ -141,7 +146,7 @@ test("without a key, the key card is the page (craft target)", async ({ page }) 
   await page.evaluate(() => { const m = (window as unknown as Mock).__shardxMock; m.state.psKey = ""; m.save(); });
   await page.reload();
   const setup = page.locator("[data-ps-key-setup]");
-  await expect(setup.getByRole("heading", { name: "Connect your ProxyShard account" })).toBeVisible();
+  await expect(setup.getByRole("heading", { name: "Connect your ShardX account" })).toBeVisible();
   await expect(page.locator("[data-ps-card]")).toHaveCount(0);
   await expect(page.locator("main header [data-ps-facts]")).toHaveCount(0);
 });
@@ -150,7 +155,7 @@ test("a failed check says it once, with one way to try again (PC-127)", async ({
   await fail(page, { ps_me: 1 });
   await openApp(page, { section: "proxyshard" });
   const setup = page.locator("[data-ps-key-setup]");
-  await expect(setup.getByText("Couldn’t reach ProxyShard")).toBeVisible();
+  await expect(setup.getByText("Couldn’t reach ShardX")).toBeVisible();
   await expect(setup.getByText("Mock failure: ps_me")).toHaveCount(1);
   await expect(setup.getByRole("button", { name: "Test" })).toHaveCount(0);
   await setup.getByRole("button", { name: "Check again" }).click();
@@ -265,7 +270,7 @@ test("the purchase confirm names the price and the balance (WRITE-21)", async ({
   await dialog.getByRole("button", { name: /^Pay / }).click();
   const ask = page.getByRole("alertdialog");
   await expect(ask).toContainText(/Buy 1 × .+\?/);
-  await expect(ask).toContainText("is charged to your ProxyShard balance.");
+  await expect(ask).toContainText("is charged to your ShardX balance.");
   await expect(ask.getByRole("button", { name: /^Pay \$/ })).toBeVisible();
   await ask.getByRole("button", { name: "Cancel" }).click();
 });

@@ -32,11 +32,12 @@ from __future__ import annotations
 import json
 import random
 import uuid
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from contextlib import asynccontextmanager
 
-from patchright.async_api import Browser as PatchrightBrowser, async_playwright
+if TYPE_CHECKING:
+    from patchright.async_api import Browser as PatchrightBrowser
 
 from .auto_resolve import (
     ANDROID_TTS_VOICES,
@@ -320,10 +321,23 @@ class ShardX:
         kwargs.setdefault("cdp", True)
         bsess = self.launch(profile, **kwargs)
         if not bsess.cdp_url:
+            rc = bsess.process.poll()
             bsess.stop()
-            raise RuntimeError("CDP endpoint unavailable — engine failed to expose remote-debugging port")
+            detail = f" (engine exited with code {rc})" if rc is not None else ""
+            raise RuntimeError(
+                f"CDP endpoint unavailable — engine failed to expose remote-debugging port{detail}"
+            )
 
         try:
+            try:
+                from patchright.async_api import async_playwright
+            except ImportError as exc:
+                raise ImportError(
+                    "ShardX.session() requires the optional `patchright` package. "
+                    "For patchright-free automation, use sdk.launch(..., cdp=True) "
+                    "with StealthCdp.connect(sess.cdp_url) and Motion.from_cdp(cdp)."
+                ) from exc
+
             async with async_playwright() as pw:
                 browser: PatchrightBrowser = await pw.chromium.connect_over_cdp(bsess.cdp_url)
                 browser._shardx = bsess  # type: ignore[attr-defined]

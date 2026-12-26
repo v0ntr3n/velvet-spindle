@@ -19,16 +19,64 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+const MAX_RETAINED_SESSIONS: usize = 64;
+
+#[derive(Default)]
+struct SessionStore {
+    clients: HashMap<String, wreq::Client>,
+    order: VecDeque<String>,
+}
+
+impl SessionStore {
+    fn get(&mut self, name: &str) -> Option<wreq::Client> {
+        let client = self.clients.get(name)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == name) {
+            self.order.remove(pos);
+            self.order.push_back(name.to_string());
+        }
+        Some(client)
+    }
+
+    fn insert(&mut self, name: String, client: wreq::Client) {
+        if let Some(pos) = self.order.iter().position(|k| k == &name) {
+            self.order.remove(pos);
+        } else {
+            while self.clients.len() >= MAX_RETAINED_SESSIONS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.clients.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(name.clone());
+        self.clients.insert(name, client);
+    }
+
+    fn remove(&mut self, name: &str) {
+        if self.clients.remove(name).is_some() {
+            if let Some(pos) = self.order.iter().position(|k| k == name) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.clients.clear();
+        self.order.clear();
+    }
+}
 
 /// Clients held open by name. Never keyed on the URL: a session is the
 /// operator's idea of "the same visitor", and only they know which calls
 /// belong to one.
-fn sessions() -> &'static Mutex<HashMap<String, wreq::Client>> {
-    static S: OnceLock<Mutex<HashMap<String, wreq::Client>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(HashMap::new()))
+fn sessions() -> &'static Mutex<SessionStore> {
+    static S: OnceLock<Mutex<SessionStore>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(SessionStore::default()))
 }
 
 /// Every fingerprint this build can wear, by the name it is chosen with —
@@ -97,8 +145,7 @@ pub async fn send(req: Request) -> Result<Value> {
             let existing = sessions()
                 .lock()
                 .map_err(|_| anyhow!("session lock poisoned"))?
-                .get(name)
-                .cloned();
+                .get(name);
             match existing {
                 Some(c) => c,
                 None => {
@@ -165,5 +212,59 @@ pub fn drop_session(name: &str) {
 pub fn drop_all_sessions() {
     if let Ok(mut g) = sessions().lock() {
         g.clear();
+    }
+}
+
+/// Alias for [`drop_all_sessions`] — clears all retained `wreq` sessions.
+#[allow(dead_code)]
+pub fn clear_sessions() {
+    drop_all_sessions();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_store_caps_at_max_and_evicts_oldest() {
+        let mut store = SessionStore::default();
+        let client = build_client(None, None, Duration::from_secs(5), true).unwrap();
+
+        for i in 0..(MAX_RETAINED_SESSIONS + 5) {
+            store.insert(format!("s-{i}"), client.clone());
+        }
+        assert_eq!(store.clients.len(), MAX_RETAINED_SESSIONS);
+        assert_eq!(store.order.len(), MAX_RETAINED_SESSIONS);
+
+        // Oldest 5 were evicted; newer ones remain.
+        for i in 0..5 {
+            assert!(store.get(&format!("s-{i}")).is_none(), "s-{i} should have been evicted");
+        }
+        assert!(store.get(&format!("s-{}", MAX_RETAINED_SESSIONS + 4)).is_some());
+
+        // Touching s-5 promotes it so s-6 becomes the next eviction victim.
+        assert!(store.get("s-5").is_some());
+        store.insert("s-extra".into(), client);
+        assert!(store.get("s-5").is_some(), "recently used s-5 should stay");
+        assert!(store.get("s-6").is_none(), "least recently used s-6 should be evicted");
+
+        store.remove("s-5");
+        assert!(store.get("s-5").is_none());
+        store.clear();
+        assert!(store.clients.is_empty());
+        assert!(store.order.is_empty());
+    }
+
+    #[test]
+    fn clear_sessions_empties_global_registry() {
+        let client = build_client(None, None, Duration::from_secs(5), true).unwrap();
+        {
+            let mut g = sessions().lock().unwrap();
+            g.insert("global-a".into(), client.clone());
+            g.insert("global-b".into(), client);
+            assert!(g.clients.len() >= 2);
+        }
+        clear_sessions();
+        assert!(sessions().lock().unwrap().clients.is_empty());
     }
 }

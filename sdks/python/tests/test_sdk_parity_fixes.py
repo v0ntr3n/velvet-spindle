@@ -496,6 +496,145 @@ class SdkParityFixesTest(unittest.TestCase):
         self.assertGreater(size[0], 0)
         self.assertGreater(size[1], 0)
 
+    def test_build_launch_args_bus_port_token_and_sync_profile(self):
+        p = profile_mod.Profile({"navigator": {"platform": "Windows"}}, id="prof-123")
+        full = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=p,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            bus_port=41234,
+            bus_token="secret-tok",
+            sync_profile="sync-alias",
+        )
+        self.assertIn("--shardx-bus=127.0.0.1:41234", full)
+        self.assertIn("--shardx-bus-token=secret-tok", full)
+        self.assertIn("--shardx-sync-profile=sync-alias", full)
+
+        defaults = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=p,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            bus_port=65535,
+            bus_token=None,
+            sync_profile="",
+        )
+        self.assertIn("--shardx-bus=127.0.0.1:65535", defaults)
+        self.assertIn("--shardx-bus-token=", defaults)
+        self.assertIn("--shardx-sync-profile=prof-123", defaults)
+
+        for bad_port in (True, False, 0, -1, 65536, None):
+            argv = browser_mod.build_launch_args(
+                binary_path="/bin/chrome",
+                profile=p,
+                fp_file="/tmp/fp.json",
+                udd="/tmp/udd",
+                use_real_screen=False,
+                use_real_gpu=False,
+                bus_port=bad_port,
+                bus_token="tok",
+                sync_profile="sp",
+            )
+            self.assertFalse(any(a.startswith("--shardx-bus") for a in argv), repr(bad_port))
+            self.assertFalse(any(a.startswith("--shardx-sync-profile") for a in argv), repr(bad_port))
+
+    def test_engine_config_and_sanitize_edge_cases_parity(self):
+        md = {"audio_input_count": 2, "audio_output_count": 1, "video_input_count": 1}
+
+        for val in (False, "true", 1, None):
+            out = browser_mod.engine_config({
+                "_meta": {"media_devices_custom": val},
+                "ui_language": "PROFILE",
+                "navigator": {"platform": "Win32", "language": "en-US"},
+                "media_devices": dict(md),
+            }, host_os="Windows")
+            self.assertNotIn("media_devices", out, repr(val))
+            self.assertNotIn("ui_language", out)
+            self.assertNotIn("_meta", out)
+
+        tablet = browser_mod.engine_config({
+            "client_hints": {"mobile": True},
+            "ui_language": "profile",
+            "navigator": {"language": "auto"},
+            "media_devices": dict(md),
+            "speech": {"voices": []},
+        }, host_os="Linux")
+        self.assertEqual(tablet["media_devices"], md)
+        self.assertEqual(tablet["ui_language"], "profile")
+        self.assertEqual(tablet["navigator"]["language"], "auto")
+        self.assertEqual(len(tablet["speech"]["voices"]), 60)
+        self.assertEqual(tablet["speech"]["voices"][0]["lang"], "en-US")
+        self.assertIs(tablet["speech"]["voices"][0]["is_default"], True)
+
+        legacy_speech = {
+            "navigator": {"platform": "Win32", "language": "iw-IL"},
+            "speech": {
+                "voices": [
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": True},
+                    {"name": "Hebrew Voice", "lang": "he-IL", "local_service": True, "is_default": True},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                ],
+            },
+        }
+        aligned = browser_mod.engine_config(legacy_speech, host_os="Windows")
+        self.assertEqual(aligned["speech"]["voices"][0]["lang"], "he-IL")
+        self.assertIs(aligned["speech"]["voices"][0]["is_default"], True)
+        self.assertIs(aligned["speech"]["voices"][1]["is_default"], False)
+        self.assertIs(aligned["speech"]["voices"][2]["is_default"], False)
+        self.assertEqual(browser_mod.engine_config(aligned, host_os="Windows"), aligned)
+
+    def test_build_launch_args_parity_across_all_seven_flags(self):
+        win = profile_mod.Profile({
+            "navigator": {"platform": "Windows"},
+            "screen": {"device_pixel_ratio": 1.25},
+        }, id="prof-r29")
+        args = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=win,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            x11=True,
+            bus_port=9123,
+            bus_token="tok-9123",
+            sync_profile="sync-9123",
+            extra_args=["--disable-features=TranslateUI"],
+        )
+        self.assertIn("--no-first-run", args)
+        self.assertIn("--shardx-bus=127.0.0.1:9123", args)
+        self.assertIn("--shardx-bus-token=tok-9123", args)
+        self.assertIn("--shardx-sync-profile=sync-9123", args)
+        self.assertIn("--force-device-scale-factor=1.25", args)
+        self.assertIn("--ozone-platform=x11", args)
+        self.assertEqual(args[-1], "--disable-features=TranslateUI,WebGPUService")
+
+        webgpu_prof = profile_mod.Profile({
+            "navigator": {"platform": "Windows"},
+            "webgpu": {"limits": {"maxBufferSize": 1024}},
+            "screen": {"device_pixel_ratio": 2.0},
+        }, id="prof-wgpu")
+        args2 = browser_mod.build_launch_args(
+            binary_path="/bin/chrome",
+            profile=webgpu_prof,
+            fp_file="/tmp/fp.json",
+            udd="/tmp/udd",
+            use_real_screen=False,
+            use_real_gpu=False,
+            x11=True,
+            extra_args=["--ozone-platform=wayland"],
+        )
+        self.assertIn("--no-first-run", args2)
+        self.assertIn("--force-device-scale-factor=2", args2)
+        self.assertNotIn("--ozone-platform=x11", args2)
+        self.assertIn("--ozone-platform=wayland", args2)
+        self.assertFalse(any("WebGPUService" in a for a in args2))
+
 
 if __name__ == "__main__":
     unittest.main()

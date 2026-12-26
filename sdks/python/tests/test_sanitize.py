@@ -510,6 +510,76 @@ class SanitizeFingerprintTest(unittest.TestCase):
         )
         self.assertFalse(auto_resolve.align_speech_default_voice(mac_en, host_os="macOS"))
 
+        # Same-OS desktop with local voices whose locales don't match navigator.language
+        # MUST keep a local_service=True voice strictly at index 0 AND canonically sort
+        # remote Google voices at i > 0 (never promote Google US English to index 0).
+        win_ja_en = {
+            "navigator": {"platform": "Win32", "language": "en-US"},
+            "speech": {
+                "voices": [
+                    {"name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "local_service": True, "is_default": True},
+                    {"name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": True, "is_default": False},
+                    {"name": "Google 日本語", "lang": "ja-JP", "local_service": False, "is_default": False},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": False},
+                ],
+            },
+        }
+        self.assertTrue(auto_resolve.align_speech_default_voice(win_ja_en, host_os="Windows"))
+        self.assertIs(win_ja_en["speech"]["voices"][0]["local_service"], True)
+        self.assertEqual(win_ja_en["speech"]["voices"][0]["name"], "Microsoft Ayumi - Japanese (Japan)")
+        self.assertIs(win_ja_en["speech"]["voices"][0]["is_default"], True)
+        self.assertEqual(
+            [v["name"] for v in win_ja_en["speech"]["voices"][2:]],
+            ["Google Deutsch", "Google US English", "Google 日本語"],
+        )
+        self.assertTrue(all(v["is_default"] is False for v in win_ja_en["speech"]["voices"][1:]))
+        self.assertFalse(auto_resolve.align_speech_default_voice(win_ja_en, host_os="Windows"))
+
+        # Same-OS desktop where voices[0] was remote while a local voice exists later:
+        # moves local voice to index 0 and sorts remaining remote voices canonically.
+        win_local_later = {
+            "navigator": {"platform": "Win32", "language": "fr-FR"},
+            "speech": {
+                "voices": [
+                    {"name": "Google français", "lang": "fr-FR", "local_service": False, "is_default": True},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": False},
+                    {"name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": True, "is_default": False},
+                ],
+            },
+        }
+        self.assertTrue(auto_resolve.align_speech_default_voice(win_local_later, host_os="Windows"))
+        self.assertIs(win_local_later["speech"]["voices"][0]["local_service"], True)
+        self.assertEqual(win_local_later["speech"]["voices"][0]["name"], "Microsoft Haruka - Japanese (Japan)")
+        self.assertEqual(
+            [v["name"] for v in win_local_later["speech"]["voices"][1:]],
+            ["Google Deutsch", "Google US English", "Google français"],
+        )
+        self.assertFalse(auto_resolve.align_speech_default_voice(win_local_later, host_os="Windows"))
+
+        # Same-OS desktop with ONLY remote voices (has_local=False, e.g. Linux desktop):
+        # promotes matched locale to index 0 AND unconditionally sorts remaining remotes (i > 0) canonically.
+        linux_remote = {
+            "navigator": {"platform": "Linux x86_64", "language": "fr-FR"},
+            "speech": {
+                "voices": [
+                    {"name": "Google 日本語", "lang": "ja-JP", "local_service": False, "is_default": True},
+                    {"name": "Google US English", "lang": "en-US", "local_service": False, "is_default": False},
+                    {"name": "Google français", "lang": "fr-FR", "local_service": False, "is_default": False},
+                    {"name": "Google Deutsch", "lang": "de-DE", "local_service": False, "is_default": False},
+                ],
+            },
+        }
+        self.assertTrue(auto_resolve.align_speech_default_voice(linux_remote, host_os="Linux"))
+        self.assertEqual(linux_remote["speech"]["voices"][0]["name"], "Google français")
+        self.assertIs(linux_remote["speech"]["voices"][0]["is_default"], True)
+        self.assertEqual(
+            [v["name"] for v in linux_remote["speech"]["voices"][1:]],
+            ["Google Deutsch", "Google US English", "Google 日本語"],
+        )
+        self.assertFalse(auto_resolve.align_speech_default_voice(linux_remote, host_os="Linux"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -617,7 +617,14 @@ pub struct LibraryEntry {
 }
 
 fn safe_id(id: &str) -> Result<String> {
-    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed != id
+        || trimmed == "."
+        || trimmed == ".."
+        || id.contains(['/', '\\', '\0'])
+        || id.contains("..")
+    {
         anyhow::bail!("invalid fingerprint id");
     }
     Ok(id.to_string())
@@ -691,6 +698,8 @@ fn wrap_payload(id: &str, p: &Value) -> LibraryEntry {
     let label = payload
         .get("name")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(id)
         .to_string();
     let platform = payload
@@ -707,7 +716,7 @@ fn wrap_payload(id: &str, p: &Value) -> LibraryEntry {
         .to_string();
     let gpu = payload
         .get("webgl")
-        .and_then(|w| w.get("renderer"))
+        .and_then(|w| w.get("renderer").or_else(|| w.get("unmasked_renderer")))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -724,7 +733,14 @@ fn wrap_payload(id: &str, p: &Value) -> LibraryEntry {
 }
 
 pub fn get(id: &str) -> Result<Option<LibraryEntry>> {
-    Ok(list_all()?.into_iter().find(|e| e.id == id))
+    let entries = list_all()?;
+    if let Some(hit) = entries.iter().find(|e| e.id == id) {
+        return Ok(Some(hit.clone()));
+    }
+    if let Some(successor) = crate::runtime::retired_successor(id) {
+        return Ok(entries.into_iter().find(|e| e.id == successor));
+    }
+    Ok(None)
 }
 
 /// Import a raw FingerprintConfig JSON.  Accepts the user's text and
@@ -733,15 +749,17 @@ pub fn get(id: &str) -> Result<Option<LibraryEntry>> {
 pub fn import(json_text: &str, id_hint: Option<String>) -> Result<LibraryEntry> {
     let payload: Value =
         serde_json::from_str(json_text).context("not a valid JSON FingerprintConfig")?;
-    let raw_id = id_hint
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            payload
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(slugify)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-        });
+    if !payload.is_object() {
+        anyhow::bail!("FingerprintConfig JSON must be an object");
+    }
+    let raw_id = match id_hint.filter(|s| !s.trim().is_empty()) {
+        Some(hint) => safe_id(&hint)?,
+        None => payload
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(slugify)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+    };
     let id = ensure_unique_id(&raw_id)?;
     let entry = wrap_payload(&id, &payload);
     let path = path_for(&id)?;
@@ -1286,5 +1304,63 @@ mod tests {
         assert_eq!(got_android.payload["webgl"]["extensions"], json!(["WEBGL_compressed_texture_astc"]));
         assert_eq!(got_android.payload["webgl"]["extensions_v2"], json!([]));
         assert!(got_android.payload["webgpu"]["limits"].get("maxImmediateSize").is_none());
+    }
+
+    #[test]
+    fn round13_retired_aliasing_meta_preservation_and_error_handling() {
+        let _root = crate::store::test_root("fingerprints-round13").with_config();
+        let dir = crate::store::fingerprints_dir().unwrap();
+
+        // 1. Retired template id aliases cleanly to its successor via `get()`.
+        let successor = json!({
+            "name": "RX 6800",
+            "navigator": { "platform": "Linux x86_64" },
+            "webgl": { "renderer": "ANGLE (AMD, Radeon RX 6800, OpenGL 4.6)" }
+        });
+        fs::write(dir.join("linux-navi21.json"), successor.to_string()).unwrap();
+
+        let aliased = get("linux-unknown-amdcedardr").unwrap().expect("retired alias resolves");
+        assert_eq!(aliased.id, "linux-navi21");
+        assert_eq!(aliased.label, "RX 6800");
+        assert!(get("definitely-unknown-id").unwrap().is_none());
+
+        // 2. Importing/sanitizing/cloning preserves custom `_meta.real_gpu` and `_meta.media_devices_custom`.
+        let custom_profile = json!({
+            "name": "   ",
+            "_meta": {
+                "real_gpu": true,
+                "media_devices_custom": true
+            },
+            "navigator": { "platform": "Windows", "platform_version": "10.0.0", "max_touch_points": 5 },
+            "battery": { "laptop": false },
+            "media_devices": { "audio_input_count": 2, "audio_output_count": 1, "video_input_count": 0 }
+        });
+        let imported = import(&custom_profile.to_string(), Some("custom-meta-fp".into())).unwrap();
+        assert_eq!(imported.label, "custom-meta-fp", "blank name falls back to id");
+        assert_eq!(imported.payload["_meta"]["real_gpu"], json!(true));
+        assert_eq!(imported.payload["_meta"]["media_devices_custom"], json!(true));
+        assert_eq!(imported.payload["navigator"]["max_touch_points"], json!(0), "sanitizer still runs");
+        assert_eq!(imported.payload["media_devices"]["audio_input_count"], json!(2));
+
+        let mut cloned = imported.payload.as_object().unwrap().clone();
+        assert!(!sanitize_fingerprint_config(&mut cloned), "idempotent");
+        assert_eq!(cloned["_meta"]["real_gpu"], json!(true));
+        assert_eq!(cloned["_meta"]["media_devices_custom"], json!(true));
+
+        let reloaded = get("custom-meta-fp").unwrap().expect("reloaded");
+        assert_eq!(reloaded.payload["_meta"]["real_gpu"], json!(true));
+        assert_eq!(reloaded.payload["_meta"]["media_devices_custom"], json!(true));
+
+        // 3. Error handling: non-object JSON, invalid id_hint, invalid delete id, and corrupt disk JSON skipped.
+        for bad_json in ["null", "123", "[1, 2]", "\"str\"", "{not-json"] {
+            assert!(import(bad_json, Some("bad".into())).is_err(), "{bad_json}");
+        }
+        for bad_id in ["../evil", "a/b", "a\\b", ".", "..", " leading", "bad\0id"] {
+            assert!(import(r#"{"name":"ok"}"#, Some(bad_id.into())).is_err(), "{bad_id}");
+            assert!(delete(bad_id).is_err(), "delete {bad_id}");
+        }
+        fs::write(dir.join("corrupt.json"), "{broken json").unwrap();
+        let listed = list_all().unwrap();
+        assert_eq!(listed.len(), 2, "corrupt.json skipped without breaking list_all");
     }
 }

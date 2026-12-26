@@ -154,9 +154,13 @@ struct Disk {
 const DISK_FORMAT: u32 = 4;
 
 /// Whether an answer is kept for later runs. A machine without WebGPU is an
-/// answer; no WebGL, an unasked WebGPU or another engine build is not.
+/// answer; no WebGL, an unasked WebGPU, a poisoned Metal empty-adapter record,
+/// or another engine build is not.
 fn worth_keeping(caps: &HostGlCaps, engine: &str) -> bool {
-    !caps.webgl1.is_empty() && caps.webgpu.is_some() && caps.engine_version == engine
+    let has_gl = caps.webgl1.iter().any(|s| !s.trim().is_empty());
+    let poisoned_metal =
+        caps.renderer.contains("Metal Renderer") && caps.webgpu.as_ref().is_some_and(Vec::is_empty);
+    has_gl && caps.webgpu.is_some() && !poisoned_metal && caps.engine_version == engine
 }
 
 fn read_disk(text: &str, engine: &str, build: &str) -> Option<HostGlCaps> {
@@ -173,12 +177,57 @@ fn read_disk_cached(text: &str, engine: &str, build: &str) -> Option<HostGlCaps>
         return Some(exact);
     }
     let disk: Disk = serde_json::from_str(text).ok()?;
-    (disk.format == DISK_FORMAT && !disk.caps.webgl1.is_empty() && disk.caps.webgpu.is_some())
+    let has_gl = disk.caps.webgl1.iter().any(|s| !s.trim().is_empty());
+    let poisoned_metal = disk.caps.renderer.contains("Metal Renderer")
+        && disk.caps.webgpu.as_ref().is_some_and(Vec::is_empty);
+    (disk.format == DISK_FORMAT && has_gl && disk.caps.webgpu.is_some() && !poisoned_metal)
         .then_some(disk.caps)
 }
 
+/// Remove a corrupt or obsolete (`format < DISK_FORMAT`) cache file so future
+/// calls do not repeatedly parse garbage; preserves newer-format caches.
+fn prune_corrupt_cache_file(path: &Path, text: &str) {
+    let should_remove = match serde_json::from_str::<Disk>(text) {
+        Ok(d) => d.format < DISK_FORMAT,
+        Err(_) => true,
+    };
+    if should_remove {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn read_cache_file(path: &Path, engine: &str, build: &str, allow_stale_build: bool) -> Option<HostGlCaps> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let hit = if allow_stale_build {
+        read_disk_cached(&text, engine, build)
+    } else {
+        read_disk(&text, engine, build)
+    };
+    if hit.is_none() {
+        prune_corrupt_cache_file(path, &text);
+    }
+    hit
+}
+
+fn write_disk_cache(path: &Path, disk: &Disk) -> Result<()> {
+    let text = serde_json::to_string_pretty(disk)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+    std::fs::write(&tmp, text)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn cached_for(engine: &str, build: &str) -> Option<HostGlCaps> {
-    read_disk(&std::fs::read_to_string(cache_path().ok()?).ok()?, engine, build)
+    let path = cache_path().ok()?;
+    read_cache_file(&path, engine, build, false)
 }
 
 /// Read the cached `HostGlCaps` without launching the engine or waiting on a
@@ -198,8 +247,8 @@ pub fn cached_host_caps() -> Option<HostGlCaps> {
             }
         }
     }
-    let text = std::fs::read_to_string(cache_path().ok()?).ok()?;
-    read_disk_cached(&text, &engine, &build)
+    let path = cache_path().ok()?;
+    read_cache_file(&path, &engine, &build, true)
 }
 
 /// The JS the probe runs. Kept here rather than in a file so there is nothing
@@ -351,6 +400,13 @@ async fn evaluate_in_core(port: u16) -> Result<String> {
         };
         let v: Value = serde_json::from_str(&text)?;
         if v["id"] == 1 {
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                return Err(anyhow!("probe CDP error: {err}"));
+            }
+            if let Some(exc) = v["result"].get("exceptionDetails").filter(|e| !e.is_null()) {
+                let text = exc["text"].as_str().unwrap_or("exception");
+                return Err(anyhow!("probe JS exception: {text}"));
+            }
             return v["result"]["result"]["value"]
                 .as_str()
                 .map(str::to_string)
@@ -412,7 +468,19 @@ impl Flight {
                 // Cached from disk earlier in this run, but shader cache is
                 // missing/empty: run the engine once to harvest shader caches.
                 Some(Ok(_)) => {}
-                Some(Err(why)) => return Err(anyhow!("the GPU check failed earlier in this run: {why}")),
+                Some(Err(why)) => {
+                    if shader_ok {
+                        if let Some(hit) = disk() {
+                            *memo = Memo {
+                                engine: engine.to_string(),
+                                answer: Some(Ok(hit.clone())),
+                                probed: false,
+                            };
+                            return Ok(hit);
+                        }
+                    }
+                    return Err(anyhow!("the GPU check failed earlier in this run: {why}"));
+                }
                 None => {}
             }
         }
@@ -719,9 +787,7 @@ async fn ask_engine(binary: &Path, engine: &str, build: &str) -> Result<HostGlCa
     // A cache that cannot be written costs a probe next run, not this answer.
     if let (true, Ok(path)) = (worth_keeping(&caps, engine), cache_path()) {
         let disk = Disk { format: DISK_FORMAT, engine_build: build.to_string(), caps: caps.clone() };
-        if let Ok(text) = serde_json::to_string_pretty(&disk) {
-            let _ = std::fs::write(path, text);
-        }
+        let _ = write_disk_cache(&path, &disk);
     }
     Ok(caps)
 }
@@ -731,7 +797,12 @@ fn parse_answer(raw: &str, engine: &str) -> Result<HostGlCaps> {
     let parsed: Value = serde_json::from_str(raw)?;
     let list = |v: &Value| -> Vec<String> {
         v.as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default()
     };
     let opt_str = |key: &str| -> Option<String> {
@@ -2071,5 +2142,85 @@ mod tests {
         assert!(!shader_cache_ready_in(&cache, "160.0.0.0", "1"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round14_corrupt_disk_cache_recovery_and_atomic_write() {
+        let base = std::env::temp_dir().join(format!(
+            "shardx-glcaps-corrupt-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("host-gl-caps.json");
+
+        // 1. Truncated / corrupt JSON is rejected and removed from disk on read.
+        std::fs::write(&path, r#"{"format":4,"renderer":"truncated"#).unwrap();
+        assert!(read_cache_file(&path, "159", "1", true).is_none());
+        assert!(!path.exists(), "corrupt cache file must be pruned");
+
+        // 2. Obsolete format (< DISK_FORMAT) is also pruned on read.
+        let mut c = caps();
+        c.engine_version = "159".into();
+        let old = serde_json::to_string(&Disk { format: 2, engine_build: "1".into(), caps: c.clone() }).unwrap();
+        std::fs::write(&path, old).unwrap();
+        assert!(read_cache_file(&path, "159", "1", true).is_none());
+        assert!(!path.exists(), "obsolete cache file must be pruned");
+
+        // 3. Future format (> DISK_FORMAT) returns None but is NOT deleted.
+        let future = serde_json::to_string(&Disk { format: DISK_FORMAT + 1, engine_build: "1".into(), caps: c.clone() }).unwrap();
+        std::fs::write(&path, future).unwrap();
+        assert!(read_cache_file(&path, "159", "1", true).is_none());
+        assert!(path.exists(), "newer-format cache must not be destroyed");
+
+        // 4. Poisoned Metal record with empty `webgpu: []` is rejected even in `read_disk_cached`.
+        let mut poisoned = c.clone();
+        poisoned.renderer = M3_MAX.into();
+        poisoned.webgpu = Some(vec![]);
+        assert!(!worth_keeping(&poisoned, "159"));
+        let poisoned_json = serde_json::to_string(&Disk { format: DISK_FORMAT, engine_build: "1".into(), caps: poisoned }).unwrap();
+        assert!(read_disk(&poisoned_json, "159", "1").is_none());
+        assert!(read_disk_cached(&poisoned_json, "159", "1").is_none());
+
+        // 5. Atomic write replaces cache cleanly and leaves no temp files behind.
+        let disk = Disk { format: DISK_FORMAT, engine_build: "1".into(), caps: c };
+        write_disk_cache(&path, &disk).unwrap();
+        assert_eq!(read_cache_file(&path, "159", "1", false).unwrap().renderer, "Apple M3");
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+
+        // 6. parse_answer rejects blank-only webgl1 extension lists.
+        let blank_gl = r#"{"renderer":"R","vendor":"V","webgl1":["","  "],"webgl2":[],"webgpu":[]}"#;
+        assert!(parse_answer(blank_gl, "159").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn round14_probe_timeout_and_missing_binary_cleanup() {
+        // Missing binary fails fast without hanging and leaves no scratch dir behind.
+        let missing = std::env::temp_dir().join(format!(
+            "shardx-missing-engine-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let err = run_probe(&missing, Duration::from_millis(200)).await.unwrap_err();
+        assert!(err.to_string().contains("start the engine for a GPU probe"), "{err:#}");
+
+        // Force probe failure when a valid disk cache exists still returns the error on `force=true`,
+        // while subsequent non-forced call recovers from disk fallback.
+        let flight = Flight::default();
+        let asked = &AtomicUsize::new(0);
+        let fail = move || async move {
+            asked.fetch_add(1, SeqCst);
+            Err::<HostGlCaps, _>(anyhow!("timed out"))
+        };
+        assert!(flight.answer_with_cache(true, "159+1", || Some(caps()), || true, fail).await.is_err());
+        assert_eq!(asked.load(SeqCst), 1);
+        let recovered = flight.answer_with_cache(false, "159+1", || Some(caps()), || true, fail).await.unwrap();
+        assert_eq!(recovered.renderer, "Apple M3");
+        assert_eq!(asked.load(SeqCst), 1);
     }
 }

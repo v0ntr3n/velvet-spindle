@@ -255,8 +255,8 @@ const page = await browser.newPage();
 // Motion acts on a page's widget, so it attaches to a page.
 const motion = await Motion.attach(page);
 
-// desktop profile
-await motion.createPointer(20, 20);
+// desktop profile (or let glideTo/ensurePointer initialize off-target once)
+await motion.ensurePointer({ x: 640, y: 360 });
 await motion.glideTo(640, 360, 220);   // 220 = the field's real width
 await motion.tap();
 await motion.enterText("hello there");
@@ -414,18 +414,46 @@ const profile = await sdk.createProfile("win-rtx4060");
 const { browser, close } = await sdk.session(profile);
 ```
 
-## Advanced: raw launch without patchright
+## Advanced: raw launch & `StealthCdp` without patchright
 
-If you'd rather drive the browser with a different CDP client (raw
-`chrome-remote-interface`, puppeteer-core's `connect`, your own
-WebSocket), skip `session()` and use `launch()` directly:
+If you'd rather drive the browser without `patchright` (zero `Runtime.enable`
+and zero persistent `DOM.enable`, avoiding InspectorDOMAgent mutation
+slowdowns), launch with `cdp: true` and connect `StealthCdp` + `Motion.fromCdp`:
 
 ```ts
+import { ShardX, StealthCdp, Motion } from "@proxyshard/shardx";
+
+const sdk = new ShardX();
 const profile = await sdk.createProfile("win-rtx4060");
 const sess = await sdk.launch(profile, { proxy: "socks5://...", cdp: true });
-console.log(sess.cdpUrl);              // ws://127.0.0.1:54113/devtools/browser/...
-// ... drive it yourself ...
-await sess.stop();
+const cdp = await StealthCdp.connect(sess.cdpUrl!);
+try {
+  await cdp.navigate("https://example.com");
+  await cdp.waitForLoad(); // waits purely on Page.* events (zero Runtime.enable)
+
+  // Multi-step DOM queries stay inside a scoped DOM.enable -> query -> DOM.disable block:
+  const doc = await cdp.withDom((c) => c.send("DOM.getDocument", {}));
+
+  const motion = Motion.fromCdp(cdp);
+  await motion.ensurePointer({ x: 320, y: 240 }); // one-time off-target createPointer
+  await motion.glideTo(320, 240, 120);
+  await motion.tap();
+} finally {
+  await cdp.close();
+  await sess.stop();
+}
+```
+
+`launch()` / `session()` also accept sync-bus options for attaching the engine
+to a local ShardX control bus:
+
+```ts
+await sdk.launch(profile, {
+  cdp: true,
+  busPort: 41234,           // emits --shardx-bus=127.0.0.1:41234
+  busToken: "secret-token", // emits --shardx-bus-token=secret-token
+  syncProfile: profile.id,  // emits --shardx-sync-profile=<id> (defaults to profile.id)
+});
 ```
 
 `launch()` runs the same pre-launch pipeline (auto-resolve, screen

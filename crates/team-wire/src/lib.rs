@@ -38,6 +38,8 @@ pub const VOUCH: &str = "/wire/vouch";
 pub const PLAIN_REFUSED: &str = "upgrade_required";
 /// The code a vouch for a token the server never issued answers with.
 pub const UNKNOWN_TOKEN: &str = "unknown_token";
+/// Maximum HTTP head bytes permitted during the `/wire` upgrade handshake.
+pub const MAX_HEAD_BYTES: usize = 16 * 1024;
 
 /// An Ed25519 public key, raw.
 pub type Key = [u8; 32];
@@ -257,14 +259,22 @@ impl Vouch {
     }
 
     pub fn challenge_bytes(&self) -> Option<Vec<u8>> {
+        if self.challenge.len() != 43 {
+            return None;
+        }
         URL_SAFE_NO_PAD.decode(&self.challenge).ok().filter(|c| c.len() == 32)
     }
 }
 
 /// The admin token is a JWT: header and claims are not secret, the signature is.
 fn admin_signed_part(token: &str) -> Option<&str> {
-    let (signed, _) = token.rsplit_once('.')?;
-    (signed.matches('.').count() == 1).then_some(signed)
+    let (signed, sig) = token.rsplit_once('.')?;
+    let (hdr, claims) = signed.split_once('.')?;
+    if hdr.is_empty() || claims.is_empty() || sig.is_empty() || claims.contains('.') {
+        return None;
+    }
+    let valid_b64url = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (valid_b64url(hdr) && valid_b64url(claims) && valid_b64url(sig)).then_some(signed)
 }
 
 /// The server's answer at [`VOUCH`].
@@ -281,9 +291,169 @@ impl Vouched {
 
     /// Whether this answers `challenge` for `token`, from the server showing `server_key`.
     pub fn holds(&self, token: &str, challenge: &[u8], server_key: &Key) -> bool {
+        if self.proof.len() != 43 {
+            return false;
+        }
         let Ok(got) = URL_SAFE_NO_PAD.decode(&self.proof) else { return false };
         proof_holds(&token_hash(token), challenge, server_key, &got)
     }
+}
+
+/// Error returned when reading or validating a `/wire` HTTP upgrade head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadError {
+    TooLarge,
+    TruncatedEof,
+    Malformed(&'static str),
+    MissingUpgrade,
+}
+
+impl std::fmt::Display for HeadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HeadError::TooLarge => write!(f, "HTTP upgrade head exceeds length limit"),
+            HeadError::TruncatedEof => write!(f, "unexpected EOF before end of HTTP upgrade head"),
+            HeadError::Malformed(msg) => write!(f, "malformed HTTP upgrade head: {msg}"),
+            HeadError::MissingUpgrade => write!(f, "missing required Upgrade / Connection headers"),
+        }
+    }
+}
+
+impl std::error::Error for HeadError {}
+
+/// Read an HTTP head up to and including `\r\n\r\n` without consuming any
+/// subsequent TLS handshake bytes, enforcing `max_bytes` and detecting
+/// truncated EOF and NUL bytes.
+pub fn read_head_frame<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    if max_bytes < 4 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "max_bytes must be at least 4",
+        ));
+    }
+    let mut head = Vec::with_capacity(256.min(max_bytes));
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                HeadError::TooLarge,
+            ));
+        }
+        if reader.read(&mut byte)? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                HeadError::TruncatedEof,
+            ));
+        }
+        if byte[0] == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                HeadError::Malformed("NUL byte in HTTP head"),
+            ));
+        }
+        head.push(byte[0]);
+    }
+    Ok(head)
+}
+
+fn parse_head_lines(head: &[u8]) -> Result<(&str, Vec<(&str, &str)>), HeadError> {
+    if head.len() > MAX_HEAD_BYTES {
+        return Err(HeadError::TooLarge);
+    }
+    let body = head
+        .strip_suffix(b"\r\n\r\n")
+        .ok_or(HeadError::TruncatedEof)?;
+    let text = std::str::from_utf8(body).map_err(|_| HeadError::Malformed("non-UTF-8 head"))?;
+    let mut lines = text.split("\r\n");
+    let start = lines.next().ok_or(HeadError::Malformed("missing start line"))?;
+    if start.is_empty() || start.bytes().any(|b| b == b'\n' || b == b'\r' || b < 0x20 || b == 0x7f) {
+        return Err(HeadError::Malformed("invalid control char in start line"));
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            return Err(HeadError::Malformed("unexpected blank line in head"));
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(HeadError::Malformed("obsolete header line folding"));
+        }
+        let (name, val) = line
+            .split_once(':')
+            .ok_or(HeadError::Malformed("header missing colon"))?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+        {
+            return Err(HeadError::Malformed("invalid header name"));
+        }
+        if val
+            .bytes()
+            .any(|b| b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(HeadError::Malformed("invalid control char in header value"));
+        }
+        headers.push((name, val.trim()));
+    }
+    Ok((start, headers))
+}
+
+fn has_header_token(headers: &[(&str, &str)], name: &str, token: &str) -> bool {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .flat_map(|(_, v)| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case(token))
+}
+
+/// Validate a client's HTTP/1.1 `/wire` upgrade request head.
+pub fn validate_upgrade_request_head(head: &[u8]) -> Result<(), HeadError> {
+    let (start, headers) = parse_head_lines(head)?;
+    let mut parts = start.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HeadError::Malformed("invalid request line"));
+    };
+    if method != "GET" || target != PATH || version != "HTTP/1.1" {
+        return Err(HeadError::Malformed("unexpected method, path, or HTTP version"));
+    }
+    if !has_header_token(&headers, "upgrade", UPGRADE)
+        || !has_header_token(&headers, "connection", "upgrade")
+    {
+        return Err(HeadError::MissingUpgrade);
+    }
+    Ok(())
+}
+
+/// Validate a server's HTTP/1.1 `/wire` upgrade response head, returning its
+/// status code and enforcing `Upgrade` + `Connection` headers on `101`.
+pub fn validate_upgrade_response_head(head: &[u8]) -> Result<u16, HeadError> {
+    let (start, headers) = parse_head_lines(head)?;
+    let rest = start
+        .strip_prefix("HTTP/1.1 ")
+        .ok_or(HeadError::Malformed("invalid HTTP/1.1 status line"))?;
+    let code_str = rest.get(..3).ok_or(HeadError::Malformed("missing status code"))?;
+    if !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HeadError::Malformed("non-numeric status code"));
+    }
+    if let Some(after) = rest.as_bytes().get(3) {
+        if *after != b' ' {
+            return Err(HeadError::Malformed("status code must be followed by space"));
+        }
+    }
+    let code: u16 = code_str.parse().map_err(|_| HeadError::Malformed("bad status code"))?;
+    if code == 101
+        && (!has_header_token(&headers, "upgrade", UPGRADE)
+            || !has_header_token(&headers, "connection", "upgrade"))
+    {
+        return Err(HeadError::MissingUpgrade);
+    }
+    Ok(code)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -403,5 +573,114 @@ mod tests {
     #[test]
     fn the_hash_is_the_one_the_server_keeps() {
         assert_eq!(token_hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn spki_and_jwt_and_vouch_reject_malformed_or_oversized_inputs() {
+        let (_, key) = team_key();
+        let mut oversized_spki = spki(&key);
+        oversized_spki.push(0);
+        assert_eq!(key_of(&oversized_spki), None);
+        let mut bad_oid = spki(&key);
+        bad_oid[0] ^= 0xff;
+        assert_eq!(key_of(&bad_oid), None);
+
+        assert_eq!(key_from_text(&format!("{}=", key_text(&key))), None);
+        assert_eq!(key_from_text(&format!("{} a", &key_text(&key)[..10])), None);
+
+        assert_eq!(admin_signed_part("a.b."), None);
+        assert_eq!(admin_signed_part(".b.c"), None);
+        assert_eq!(admin_signed_part("a..c"), None);
+        assert_eq!(admin_signed_part("a.b.c.d"), None);
+        assert_eq!(admin_signed_part("a.b.c\n"), None);
+        assert_eq!(admin_signed_part("eyJh.eyJz.c2ln"), Some("eyJh.eyJz"));
+
+        let oversized_challenge = Vouch {
+            member: Some("m".into()),
+            admin: None,
+            challenge: "A".repeat(1024),
+        };
+        assert_eq!(oversized_challenge.challenge_bytes(), None);
+
+        let oversized_proof = Vouched { proof: "A".repeat(1024) };
+        assert!(!oversized_proof.holds("stm_abc", &[1u8; 32], &key));
+    }
+
+    #[test]
+    fn truncated_tls_handshake_eof_fails_cleanly() {
+        let (pkcs8, key) = team_key();
+        let (_server, _) = server_config(&pkcs8).unwrap();
+        let mut client = rustls::ClientConnection::new(
+            client_config(Pin::to(key)),
+            ServerName::try_from("127.0.0.1").unwrap(),
+        )
+        .unwrap();
+        // Feed a truncated TLS record header (only 3 bytes) and hit EOF.
+        let truncated = [0x16u8, 0x03, 0x03];
+        let mut rd = &truncated[..];
+        let n = client.read_tls(&mut rd).unwrap();
+        assert_eq!(n, 3);
+        assert!(client.is_handshaking());
+        // Still handshaking with no complete record, not panicked.
+        assert!(client.process_new_packets().is_ok());
+        // Sending a corrupt record to a fresh connection yields a TLS error.
+        let mut client2 = rustls::ClientConnection::new(
+            client_config(Pin::to(key)),
+            ServerName::try_from("127.0.0.1").unwrap(),
+        )
+        .unwrap();
+        let corrupt = [0x16u8, 0x03, 0x03, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff];
+        let mut rd2 = &corrupt[..];
+        client2.read_tls(&mut rd2).unwrap();
+        assert!(client2.process_new_packets().is_err());
+    }
+
+    #[test]
+    fn head_frame_enforces_length_limits_truncated_eof_and_header_validation() {
+        use std::io::Cursor;
+
+        // 1. Valid upgrade request + trailing TLS bytes remain untouched in reader
+        let req = format!(
+            "GET {PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: {UPGRADE}\r\n\r\n\x16\x03\x01"
+        );
+        let mut cur = Cursor::new(req.as_bytes());
+        let head = read_head_frame(&mut cur, MAX_HEAD_BYTES).unwrap();
+        assert_eq!(validate_upgrade_request_head(&head), Ok(()));
+        assert_eq!(cur.position() as usize, req.len() - 3, "must not consume TLS bytes past \\r\\n\\r\\n");
+
+        // 2. Valid 101 response
+        let resp = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: {UPGRADE}\r\n\r\n");
+        assert_eq!(validate_upgrade_response_head(resp.as_bytes()), Ok(101));
+
+        // 3. Truncated EOF (empty and partial)
+        let mut empty = Cursor::new(b"" as &[u8]);
+        assert_eq!(read_head_frame(&mut empty, MAX_HEAD_BYTES).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        let mut partial = Cursor::new(b"GET /wire HTTP/1.1\r\nHost: x\r\n" as &[u8]);
+        assert_eq!(read_head_frame(&mut partial, MAX_HEAD_BYTES).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 4. Length limit enforcement
+        let oversized = format!("GET {PATH} HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "a".repeat(64));
+        let mut cur_big = Cursor::new(oversized.as_bytes());
+        assert_eq!(read_head_frame(&mut cur_big, 48).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+        // 5. NUL byte rejection in frame reader
+        let mut with_nul = Cursor::new(b"GET /wire HTTP/1.1\r\nX: a\0b\r\n\r\n" as &[u8]);
+        assert_eq!(read_head_frame(&mut with_nul, MAX_HEAD_BYTES).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+
+        // 6. Malformed headers rejected
+        let bare_lf = b"GET /wire HTTP/1.1\r\nHost: x\nUpgrade: shardx-tls/1\r\n\r\n";
+        assert!(matches!(validate_upgrade_request_head(bare_lf), Err(HeadError::Malformed(_))));
+
+        let obs_fold = b"GET /wire HTTP/1.1\r\nHost: x\r\n continued\r\nConnection: Upgrade\r\nUpgrade: shardx-tls/1\r\n\r\n";
+        assert!(matches!(validate_upgrade_request_head(obs_fold), Err(HeadError::Malformed(_))));
+
+        let bad_name = b"GET /wire HTTP/1.1\r\nBad Header: x\r\nConnection: Upgrade\r\nUpgrade: shardx-tls/1\r\n\r\n";
+        assert!(matches!(validate_upgrade_request_head(bad_name), Err(HeadError::Malformed(_))));
+
+        let missing_conn = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: {UPGRADE}\r\n\r\n");
+        assert_eq!(validate_upgrade_response_head(missing_conn.as_bytes()), Err(HeadError::MissingUpgrade));
+
+        let refused_426 = b"HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/json\r\n\r\n";
+        assert_eq!(validate_upgrade_response_head(refused_426), Ok(426));
     }
 }

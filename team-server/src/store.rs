@@ -743,12 +743,13 @@ fn acquire_in(
         .optional()?
         .map(|v| v as u64);
     let acquired = renewing.unwrap_or(t);
+    let expires = t.saturating_add(ttl_secs).min(i64::MAX as u64);
     let lease = Lease {
         member_id: member_id.into(),
         device_id: device_id.into(),
         device_name: device_name.into(),
         acquired_at: acquired,
-        expires_at: t + ttl_secs,
+        expires_at: expires,
     };
     db.execute(
         "INSERT INTO leases(item_id, member_id, device_id, device_name, acquired_at, expires_at)
@@ -2108,10 +2109,11 @@ impl Store {
     pub fn lease_extend(&self, id: &str, member_id: &str, device_id: &str, ttl_secs: u64) -> Result<bool> {
         let db = self.lock();
         let t = lease_now();
+        let until = t.saturating_add(ttl_secs).min(i64::MAX as u64);
         Ok(db.execute(
             "UPDATE leases SET expires_at = MAX(expires_at, ?5)
              WHERE item_id = ?1 AND member_id = ?2 AND device_id = ?3 AND expires_at > ?4",
-            params![id, member_id, device_id, t as i64, (t + ttl_secs) as i64],
+            params![id, member_id, device_id, t as i64, until as i64],
         )? > 0)
     }
 
@@ -2120,7 +2122,7 @@ impl Store {
     /// anyone else can take it.
     pub fn leases_resume(&self, ttl_secs: u64) -> Result<usize> {
         let db = self.lock();
-        let until = (lease_now() + ttl_secs) as i64;
+        let until = lease_now().saturating_add(ttl_secs).min(i64::MAX as u64) as i64;
         Ok(db.execute("UPDATE leases SET expires_at = MAX(expires_at, ?1)", params![until])?)
     }
 
@@ -5120,5 +5122,117 @@ mod tests {
         assert_eq!(s.profile_meta("p1").unwrap().unwrap().0.created_at, Some(MADE as u64));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_lease_contention_takeover_and_overflow_ttl_are_safe() {
+        use std::sync::Arc;
+        let s = Arc::new(Store::open_memory().unwrap());
+        s.add_member("m1", "Vera", "h1").unwrap();
+        s.add_member("m2", "Sam", "h2").unwrap();
+        s.put_profile("p1", "Shop", "Ads", b"x", "m1").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let store = Arc::clone(&s);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let dev = format!("dev-{idx}");
+                store.lease_take(TEAM, "p1", "m1", &dev, &dev, 60, |_, _| Ok(())).unwrap()
+            }));
+        }
+        let mut wins = 0usize;
+        let mut losses = 0usize;
+        let mut winner_dev = None;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(taken) => {
+                    wins += 1;
+                    assert!(taken.fresh);
+                    winner_dev = Some(taken.lease.device_id);
+                }
+                Err(Refusal::Leased(_)) => losses += 1,
+                Err(other) => panic!("unexpected refusal: {other:?}"),
+            }
+        }
+        assert_eq!((wins, losses), (1, 3));
+        let winner = winner_dev.unwrap();
+
+        // Another member CANNOT take over m1's lease via lease_take_over
+        let other = s.lease_take_over(TEAM, "p1", "m2", "m2-dev", "Sam", 60, |_, _| Ok(())).unwrap();
+        assert!(matches!(other, Err(Refusal::Leased(ref l)) if l.member_id == "m1" && l.device_id == winner));
+
+        // Same member's second device CAN take over
+        let taken = s.lease_take_over(TEAM, "p1", "m1", "dev-new", "Vera 2", 60, |_, _| Ok(())).unwrap().unwrap();
+        assert!(taken.fresh);
+        assert_eq!(taken.lease.device_id, "dev-new");
+
+        // Huge TTL saturates instead of wrapping i64 negative
+        assert!(s.lease_extend("p1", "m1", "dev-new", u64::MAX).unwrap());
+        let live = s.lease_live("p1").unwrap().unwrap();
+        assert!(live.expires_at <= i64::MAX as u64);
+    }
+
+    #[test]
+    fn failed_commit_rollback_and_snapshot_isolation_preserve_consistency() {
+        let s = Store::open_memory().unwrap();
+        s.add_member("m1", "Vera", "h1").unwrap();
+        s.put_profile("p1", "Shop", "Ads", b"v1", "m1").unwrap();
+        s.lease_take(TEAM, "p1", "m1", "d1", "Laptop", 60, |_, _| Ok(())).unwrap().unwrap();
+
+        // Commit session v1 (2 chunks)
+        let v1 = vec![0x11u8; CHUNK + 123];
+        let (_, meta1) = s.session_write(TEAM, "p1", w("m1", "d1"), 0, v1.clone(), |_, _, _| Ok(())).unwrap().unwrap();
+        assert_eq!(meta1.rev, 1);
+        let chunks_v1 = s.chunk_count();
+        assert_eq!(chunks_v1, 2);
+
+        // Open snapshot reader for v1
+        let (head1, body1) = s.session_open(TEAM, "p1", w("m1", "d1"), |_, _| Ok(())).unwrap().unwrap();
+        let body1 = body1.unwrap();
+        assert_eq!(head1.session.unwrap().rev, 1);
+
+        // Commit session v2 while reader still holds v1 snapshot
+        let v2 = vec![0x22u8; CHUNK + 77];
+        let (_, meta2) = s.session_write(TEAM, "p1", w("m1", "d1"), 1, v2.clone(), |_, _, _| Ok(())).unwrap().unwrap();
+        assert_eq!(meta2.rev, 2);
+
+        // GC runs while reader still holds body1 -> v1 chunks must NOT be collected
+        assert_eq!(s.collect_bodies().unwrap(), 0);
+        let mut snap_buf = Vec::new();
+        s.read_body(&body1, &mut snap_buf).unwrap();
+        assert_eq!(snap_buf, v1, "held snapshot remains readable after overwrite + GC");
+
+        // Release reader hold -> v1 chunks are now collected cleanly, leaving only v2
+        s.let_go(body1.body);
+        assert_eq!(s.collect_bodies().unwrap(), 2);
+        assert_eq!(s.chunk_count(), 2);
+
+        // Failed session_commit (stale base_rev = 0) rolls back without touching v2
+        let mut orphan_up = s.session_upload("p1").unwrap();
+        s.upload_put(&mut orphan_up, b"orphan", true).unwrap();
+        let stale = s.session_commit(TEAM, "p1", w("m1", "d1"), 0, &orphan_up, |_, _, _| Ok(())).unwrap();
+        assert_eq!(stale.unwrap_err(), Refusal::SessionStale { current: 2 });
+        assert_eq!(s.collect_bodies().unwrap(), 0, "held upload not GC'd prematurely");
+        s.let_go(orphan_up.body);
+        assert_eq!(s.collect_bodies().unwrap(), 1, "orphaned upload GC'd after let_go");
+
+        // Failed put_profile_with (BadProxy) rolls back profile & leaves regranted empty
+        s.take_regranted();
+        let card = Card { proxy_id: Some("missing-proxy".into()), ..Card::default() };
+        let bad = s.put_profile_with(
+            TEAM,
+            "p1",
+            &ProfileFields { name: "Changed", folder: "Other", data: b"v2", card: Some(&card), created_at: None },
+            w("m1", "d1"),
+            Some(1),
+            |_, _, _| Ok(()),
+        ).unwrap();
+        assert_eq!(bad.unwrap_err(), Refusal::BadProxy);
+        assert!(s.take_regranted().is_empty());
+        let (p, _) = s.profile_meta("p1").unwrap().unwrap();
+        assert_eq!((p.name.as_str(), p.folder.as_str(), p.revision), ("Shop", "Ads", 1));
     }
 }

@@ -2312,29 +2312,39 @@ fn dir_has_json(dir: &Path) -> bool {
 }
 
 /// Copy `.json` templates from `src` into `dst` when `dst` currently has none,
-/// skipping any retired templates. Returns the number of files copied.
+/// skipping any retired templates. Rolls back any partial copies on failure so a
+/// half-seeded directory does not block future seeding. Returns the number of files copied.
 fn seed_fingerprints_from_dir(src: &Path, dst: &Path) -> Result<usize> {
     if !src.is_dir() || dir_has_json(dst) {
         return Ok(0);
     }
     fs::create_dir_all(dst)?;
-    let mut copied = 0usize;
-    for ent in fs::read_dir(src)? {
-        let ent = ent?;
-        let p = ent.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
+    let mut created: Vec<PathBuf> = Vec::new();
+    let res = (|| -> Result<usize> {
+        for ent in fs::read_dir(src)? {
+            let ent = ent?;
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if RETIRED_TEMPLATES.iter().any(|(old, _)| *old == stem) {
+                continue;
+            }
+            if let Some(name) = p.file_name() {
+                let target = dst.join(name);
+                fs::copy(&p, &target)?;
+                created.push(target);
+            }
         }
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if RETIRED_TEMPLATES.iter().any(|(old, _)| *old == stem) {
-            continue;
-        }
-        if let Some(name) = p.file_name() {
-            fs::copy(&p, dst.join(name))?;
-            copied += 1;
+        Ok(created.len())
+    })();
+    if res.is_err() {
+        for p in created {
+            let _ = fs::remove_file(p);
         }
     }
-    Ok(copied)
+    res
 }
 
 /// For all-in-one builds that ship `runtime/shardx-fingerprints/`: populate an
@@ -2389,6 +2399,13 @@ async fn install_fingerprints(
     let staging = dir.join(".staging");
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging)?;
+    struct StagingCleanup<'a>(&'a Path);
+    impl Drop for StagingCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0);
+        }
+    }
+    let _cleanup = StagingCleanup(&staging);
     let zip = staging.join(format!("{}.part", spec.key));
     let etag = fetch(window, &spec, &zip, |_| Ok(())).await?;
     progress(window, &spec, "extract", 0, 0, 100);
@@ -2704,6 +2721,14 @@ mod bundled_runtime_tests {
             fs::read_to_string(dst.join("win-rtx3060.json")).unwrap(),
             r#"{"custom":true}"#
         );
+
+        // Partial copy failure rolls back already-copied templates so dir_has_json(dst) stays false.
+        let src_partial = root.join("src-partial");
+        let dst_partial = root.join("dst-partial");
+        fs::create_dir_all(src_partial.join("aaa-dir.json")).unwrap();
+        fs::write(src_partial.join("000-good.json"), br#"{"id":"good"}"#).unwrap();
+        assert!(seed_fingerprints_from_dir(&src_partial, &dst_partial).is_err());
+        assert!(!dir_has_json(&dst_partial), "partial seed must roll back");
 
         let _ = fs::remove_dir_all(&root);
     }

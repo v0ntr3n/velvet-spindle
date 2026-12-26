@@ -1163,8 +1163,13 @@ async fn start_browser(bin: &Path, input: LaunchInput, opts: &LaunchOpts<'_>) ->
 fn engine_config(stored: &profile::StoredProfile) -> serde_json::Map<String, serde_json::Value> {
     let mut raw = stored.config.clone();
     raw.remove("_meta");
-    if raw.get("ui_language").and_then(|v| v.as_str()) != Some("profile") {
-        raw.remove("ui_language");
+    match raw.get("ui_language").and_then(|v| v.as_str()).map(str::trim) {
+        Some("profile") => {
+            raw.insert("ui_language".into(), serde_json::Value::String("profile".into()));
+        }
+        _ => {
+            raw.remove("ui_language");
+        }
     }
     raw
 }
@@ -1275,11 +1280,16 @@ fn is_same_os_desktop(cfg: &serde_json::Map<String, serde_json::Value>, host_os:
 /// Omit `media_devices` from the runtime UDD payload on same-OS desktop launches
 /// unless `_meta.media_devices_custom` is `true`, so Chromium uses native OS
 /// media device enumeration (preserving OS virtual entries and per-UDD salted IDs).
+/// Also strips invalid non-object `media_devices` sentinels (e.g. `"auto"` / `null`)
+/// even on cross-OS or custom profiles so the engine never receives non-dict payloads.
 fn strip_same_os_media_devices_for_host(
     raw: &mut serde_json::Map<String, serde_json::Value>,
     media_devices_custom: bool,
     host_os: &str,
 ) -> bool {
+    if raw.get("media_devices").is_some_and(|v| !v.is_object()) {
+        return raw.remove("media_devices").is_some();
+    }
     let custom_in_meta = raw
         .get("_meta")
         .and_then(|m| m.get("media_devices_custom"))
@@ -1597,21 +1607,20 @@ async fn read_devtools_endpoint(udd: &Path) -> Option<process::CdpInfo> {
     None
 }
 
+fn is_auto_sentinel(v: Option<&serde_json::Value>) -> bool {
+    v.and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("auto"))
+}
+
 /// Resolve "auto" sentinels in profile JSON; with proxy: live → cached → country tag → host warn.
 async fn resolve_auto_fields(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
     proxy_opt: Option<&proxy::ProxyEntry>,
 ) {
-    let want_tz_auto = cfg.get("timezone").and_then(|v| v.as_str()) == Some("auto");
-    let want_lang_auto = cfg
-        .get("navigator")
-        .and_then(|n| n.get("language"))
-        .and_then(|v| v.as_str())
-        == Some("auto");
-    let want_geo_auto = matches!(
-        cfg.get("geolocation").and_then(|g| g.get("mode")).and_then(|v| v.as_str()),
-        Some("auto")
-    );
+    let want_tz_auto = is_auto_sentinel(cfg.get("timezone"));
+    let want_lang_auto = is_auto_sentinel(cfg.get("navigator").and_then(|n| n.get("language")));
+    let want_geo_auto = is_auto_sentinel(cfg.get("geolocation").and_then(|g| g.get("mode")));
 
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
         align_speech_default_voice_for_host(cfg, current_host_os());
@@ -1950,17 +1959,20 @@ fn align_speech_default_voice_for_host(
 /// ShardX's `chrome.dll` ignores JSON `is_default` and unconditionally sets
 /// `default = (index == 0)`, so the matched voice is moved to index `0` while
 /// also normalizing `is_default: true` on index `0` and `false` on all others.
-/// When `voices[0]` is `local_service: true` and `voices` also contains
-/// `local_service: false` entries (e.g. macOS/Windows templates):
-/// - If `preserve_canonical_remote_order` is `true` (same-OS desktop launch
-///   where local voices stay intact), restore canonical Chrome remote Google
-///   voice ordering (`Google Deutsch` first, `Google US English` second, etc.)
-///   in place among the `local_service: false` entries.
-/// - If `preserve_canonical_remote_order` is `false` (cross-OS launch where
-///   ShardX drops cross-OS `local_service: true` voices), promote the
-///   locale-matching `local_service: false` voice (`is_default: false`) to the
-///   first `local_service: false` slot so the browser does not default to
-///   `Google Deutsch [de-DE]`.
+/// On same-OS desktop (`preserve_canonical_remote_order == true`), when any
+/// `local_service: true` voice exists, index `0` is strictly kept on a
+/// `local_service: true` voice (matching locale among local voices first, else
+/// the first local voice) so a remote voice is never promoted ahead of local
+/// OS voices.
+/// When `preserve_canonical_remote_order` is `true` (same-OS desktop launch),
+/// canonical Chrome remote Google voice ordering (`Google Deutsch` first,
+/// `Google US English` second, etc.) is unconditionally restored in place
+/// among `local_service: false` entries at `i > 0`.
+/// When `preserve_canonical_remote_order` is `false` (cross-OS launch where
+/// ShardX drops cross-OS `local_service: true` voices) and `voices[0]` is
+/// `local_service: true`, the locale-matching `local_service: false` voice
+/// (`is_default: false`) is promoted to the first `local_service: false` slot
+/// so the browser does not default to `Google Deutsch [de-DE]`.
 /// Matching precedence: exact case-insensitive BCP-47 locale -> primary language
 /// prefix -> fallback to `en-US` -> fallback to `en-*`.
 /// On Android profiles where `speech.voices` is absent or empty, seeds a
@@ -1970,21 +1982,15 @@ fn align_speech_default_voice(
     cfg: &mut serde_json::Map<String, serde_json::Value>,
     preserve_canonical_remote_order: bool,
 ) -> bool {
-    let Some(locale) = cfg
+    let is_mobile = profile::claims_mobile(cfg);
+    let raw_lang = cfg
         .get("navigator")
         .and_then(|n| n.get("language"))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
-        .map(str::to_string)
-    else {
-        return false;
-    };
-    let target_norm = norm_bcp47(&locale);
-    let target_primary = primary_language(&locale);
-    if target_primary.is_empty() {
-        return false;
-    }
+        .unwrap_or("")
+        .to_string();
+    let is_auto_lang = raw_lang.eq_ignore_ascii_case("auto");
 
     let mut populated = false;
     let voices_missing_or_empty = cfg
@@ -1994,7 +2000,24 @@ fn align_speech_default_voice(
         .is_none_or(|a| a.is_empty());
 
     if voices_missing_or_empty {
-        if !profile::claims_mobile(cfg) {
+        if !is_mobile {
+            // Strip non-array `speech.voices` sentinels (e.g. `"auto"` / `null`) or non-object `speech`
+            // so `chrome.exe` never receives an invalid non-array value.
+            if let Some(speech_val) = cfg.get_mut("speech") {
+                if !speech_val.is_object() {
+                    cfg.remove("speech");
+                    return true;
+                }
+                if let Some(speech_obj) = speech_val.as_object_mut() {
+                    if speech_obj.get("voices").is_some_and(|v| !v.is_array()) {
+                        speech_obj.remove("voices");
+                        if speech_obj.is_empty() {
+                            cfg.remove("speech");
+                        }
+                        return true;
+                    }
+                }
+            }
             return false;
         }
         let seeded: Vec<serde_json::Value> = ANDROID_TTS_VOICES
@@ -2019,6 +2042,21 @@ fn align_speech_default_voice(
             .expect("speech is an object")
             .insert("voices".into(), serde_json::Value::Array(seeded));
         populated = true;
+    }
+
+    let locale = if raw_lang.is_empty() || is_auto_lang {
+        if populated {
+            "en-US".to_string()
+        } else {
+            return populated;
+        }
+    } else {
+        raw_lang
+    };
+    let target_norm = norm_bcp47(&locale);
+    let target_primary = primary_language(&locale);
+    if target_primary.is_empty() {
+        return populated;
     }
 
     let Some(voices) = cfg
@@ -2070,9 +2108,13 @@ fn align_speech_default_voice(
             })
     }
 
-    let Some(target_idx) = find_matching_voice(voices, &target_norm, &target_primary, |_| true)
-    else {
-        return populated;
+    let has_local = voices.iter().any(is_local_voice);
+    let target_idx = if preserve_canonical_remote_order && has_local {
+        find_matching_voice(voices, &target_norm, &target_primary, is_local_voice)
+            .or_else(|| voices.iter().position(is_local_voice))
+            .unwrap_or(0)
+    } else {
+        find_matching_voice(voices, &target_norm, &target_primary, |_| true).unwrap_or(0)
     };
 
     let mut changed = populated;
@@ -2083,33 +2125,33 @@ fn align_speech_default_voice(
         changed = true;
     }
 
-    if is_local_voice(&voices[0]) {
-        if preserve_canonical_remote_order {
-            let remote_indices: Vec<usize> = voices
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| is_remote_voice(v).then_some(i))
-                .collect();
-            if remote_indices.len() > 1 {
-                let mut order: Vec<usize> = (0..remote_indices.len()).collect();
-                order.sort_by_key(|&pos| {
-                    match canonical_remote_voice_rank(&voices[remote_indices[pos]]) {
-                        Some(rank) => (0usize, rank, pos),
-                        None => (1usize, 0usize, pos),
-                    }
-                });
-                if order.iter().enumerate().any(|(i, &p)| i != p) {
-                    let reordered: Vec<serde_json::Value> = order
-                        .into_iter()
-                        .map(|pos| voices[remote_indices[pos]].clone())
-                        .collect();
-                    for (slot_idx, voice) in remote_indices.into_iter().zip(reordered) {
-                        voices[slot_idx] = voice;
-                    }
-                    changed = true;
+    if preserve_canonical_remote_order {
+        let remote_indices: Vec<usize> = voices
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| (i > 0 && is_remote_voice(v)).then_some(i))
+            .collect();
+        if remote_indices.len() > 1 {
+            let mut order: Vec<usize> = (0..remote_indices.len()).collect();
+            order.sort_by_key(|&pos| {
+                match canonical_remote_voice_rank(&voices[remote_indices[pos]]) {
+                    Some(rank) => (0usize, rank, pos),
+                    None => (1usize, 0usize, pos),
                 }
+            });
+            if order.iter().enumerate().any(|(i, &p)| i != p) {
+                let reordered: Vec<serde_json::Value> = order
+                    .into_iter()
+                    .map(|pos| voices[remote_indices[pos]].clone())
+                    .collect();
+                for (slot_idx, voice) in remote_indices.into_iter().zip(reordered) {
+                    voices[slot_idx] = voice;
+                }
+                changed = true;
             }
-        } else if let Some(first_remote) = voices.iter().position(is_remote_voice) {
+        }
+    } else if is_local_voice(&voices[0]) {
+        if let Some(first_remote) = voices.iter().position(is_remote_voice) {
             if let Some(remote_idx) =
                 find_matching_voice(voices, &target_norm, &target_primary, is_remote_voice)
             {
@@ -4062,6 +4104,109 @@ mod tests {
     }
 
     #[test]
+    fn same_os_never_promotes_remote_voice_ahead_of_local_and_always_sorts_remote_voices() {
+        // 1. Windows profile with ja-JP local SAPI voices and en-US navigator.language:
+        //    must keep local_service: true at index 0 AND canonically sort remote Google voices.
+        let mut win_ja_en = obj(json!({
+            "navigator": { "platform": "Win32", "user_agent": WIN_UA, "language": "en-US" },
+            "speech": {
+                "voices": [
+                    { "name": "Microsoft Ayumi - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": true },
+                    { "name": "Microsoft Haruka - Japanese (Japan)", "lang": "ja-JP", "local_service": true, "is_default": false },
+                    { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false },
+                    { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice_for_host(&mut win_ja_en, "Windows"));
+        let voices = win_ja_en["speech"]["voices"].as_array().unwrap();
+        assert_eq!(voices[0]["name"], json!("Microsoft Ayumi - Japanese (Japan)"));
+        assert_eq!(voices[0]["local_service"], json!(true));
+        assert_eq!(voices[0]["is_default"], json!(true));
+        let names: Vec<&str> = voices.iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "Microsoft Ayumi - Japanese (Japan)",
+                "Microsoft Haruka - Japanese (Japan)",
+                "Google Deutsch",
+                "Google US English",
+                "Google français",
+            ]
+        );
+        assert!(voices[1..].iter().all(|v| v["is_default"] == json!(false)));
+        assert!(!super::align_speech_default_voice_for_host(&mut win_ja_en, "Windows"), "idempotent");
+
+        // 2. Same-OS desktop with a remote voice already at index 0 and a local voice later:
+        //    must promote the local voice to index 0 and canonically sort all remote voices.
+        let mut remote_first = obj(json!({
+            "navigator": { "platform": "Win32", "user_agent": WIN_UA, "language": "fr-FR" },
+            "speech": {
+                "voices": [
+                    { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": true },
+                    { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                    { "name": "Microsoft Zira - English (United States)", "lang": "en-US", "local_service": true, "is_default": false },
+                    { "name": "Microsoft Hortense - French (France)", "lang": "fr-FR", "local_service": true, "is_default": false },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice_for_host(&mut remote_first, "Windows"));
+        let names2: Vec<&str> = remote_first["speech"]["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names2,
+            [
+                "Microsoft Hortense - French (France)",
+                "Google Deutsch",
+                "Google US English",
+                "Google français",
+                "Microsoft Zira - English (United States)",
+            ]
+        );
+        assert_eq!(remote_first["speech"]["voices"][0]["is_default"], json!(true));
+        assert!(!super::align_speech_default_voice_for_host(&mut remote_first, "Windows"), "idempotent");
+
+        // 3. Same-OS desktop with ONLY remote voices (no local_service: true):
+        //    promotes locale-matched remote voice to index 0 and canonically sorts i > 0.
+        let mut linux_remote_only = obj(json!({
+            "navigator": { "platform": "Linux x86_64", "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36", "language": "fr-FR" },
+            "speech": {
+                "voices": [
+                    { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": true },
+                    { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false },
+                    { "name": "Google italiano", "lang": "it-IT", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice_for_host(&mut linux_remote_only, "Linux"));
+        let names3: Vec<&str> = linux_remote_only["speech"]["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names3,
+            [
+                "Google français",
+                "Google Deutsch",
+                "Google US English",
+                "Google italiano",
+            ]
+        );
+        assert_eq!(linux_remote_only["speech"]["voices"][0]["is_default"], json!(true));
+        assert!(linux_remote_only["speech"]["voices"].as_array().unwrap()[1..].iter().all(|v| v["is_default"] == json!(false)));
+        assert!(!super::align_speech_default_voice_for_host(&mut linux_remote_only, "Linux"), "idempotent");
+    }
+
+    #[test]
     fn webrtc_launch_never_emits_shardx_webrtc_public_ip() {
         let proxy = json!({
             "id": "x1",
@@ -4354,5 +4499,111 @@ mod tests {
         assert!(crate::fingerprints::sanitize_fingerprint_config(&mut post_clamp));
         assert_eq!(post_clamp["window"]["outer_height"], json!(820));
         assert_eq!(post_clamp["window"]["inner_height"], json!(733));
+    }
+
+    #[tokio::test]
+    async fn round11_ui_language_speech_auto_and_cross_os_media_devices_edge_cases() {
+        let _root = crate::store::test_root("round11-edge");
+        // 1. ui_language whitespace normalization vs case/invalid rejection in engine_config.
+        let mk_stored = |ui: serde_json::Value| -> crate::space::profile::StoredProfile {
+            serde_json::from_value(json!({
+                "_meta": { "id": "p-ui" },
+                "name": "UI",
+                "ui_language": ui,
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            super::engine_config(&mk_stored(json!("  profile  "))).get("ui_language"),
+            Some(&json!("profile"))
+        );
+        for dropped in [json!("Profile"), json!("system"), json!("auto"), json!(""), json!(true)] {
+            assert_eq!(super::engine_config(&mk_stored(dropped.clone())).get("ui_language"), None, "{dropped}");
+        }
+
+        // 2. Desktop `speech: "auto"` / `speech.voices: "auto"` is stripped instead of leaked to engine.
+        let mut desktop_auto_voices = obj(json!({
+            "navigator": { "platform": "Windows", "user_agent": WIN_UA, "language": "en-US" },
+            "speech": { "voices": "auto" }
+        }));
+        assert!(super::align_speech_default_voice(&mut desktop_auto_voices, true));
+        assert!(desktop_auto_voices.get("speech").is_none());
+        assert!(!super::align_speech_default_voice(&mut desktop_auto_voices, true));
+
+        let mut desktop_auto_speech = obj(json!({
+            "navigator": { "platform": "Windows", "user_agent": WIN_UA, "language": "en-US" },
+            "speech": "auto"
+        }));
+        assert!(super::align_speech_default_voice(&mut desktop_auto_speech, true));
+        assert!(desktop_auto_speech.get("speech").is_none());
+
+        // 3. Android with missing/empty/`"auto"` language and missing/`"auto"`/`[]` speech.voices seeds en-US at index 0.
+        for (lang, speech) in [
+            (None, None),
+            (Some(""), Some(json!({ "voices": [] }))),
+            (Some("auto"), Some(json!({ "voices": "auto" }))),
+        ] {
+            let mut nav = serde_json::Map::new();
+            nav.insert("platform".into(), json!("Android"));
+            nav.insert("user_agent".into(), json!(PHONE_UA));
+            if let Some(l) = lang {
+                nav.insert("language".into(), json!(l));
+            }
+            let mut mobile = serde_json::Map::new();
+            mobile.insert("navigator".into(), serde_json::Value::Object(nav));
+            if let Some(s) = speech {
+                mobile.insert("speech".into(), s);
+            }
+            assert!(super::align_speech_default_voice(&mut mobile, false), "lang={lang:?}");
+            let voices = mobile["speech"]["voices"].as_array().unwrap();
+            assert_eq!(voices[0]["lang"], json!("en-US"));
+            assert_eq!(voices[0]["is_default"], json!(true));
+            assert!(!super::align_speech_default_voice(&mut mobile, false), "idempotent");
+        }
+
+        // 4. Non-matching desktop voice list still restores canonical remote order and normalizes is_default.
+        let mut unmatched = obj(json!({
+            "navigator": { "platform": "Linux x86_64", "user_agent": LINUX_UA, "language": "ja-JP" },
+            "speech": {
+                "voices": [
+                    { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false },
+                    { "name": "Google italiano", "lang": "it-IT", "local_service": false, "is_default": false },
+                    { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": true },
+                ]
+            }
+        }));
+        assert!(super::align_speech_default_voice(&mut unmatched, true));
+        assert_eq!(unmatched["speech"]["voices"][0]["name"], json!("Google français"));
+        assert_eq!(unmatched["speech"]["voices"][1]["name"], json!("Google Deutsch"));
+        assert_eq!(unmatched["speech"]["voices"][2]["name"], json!("Google italiano"));
+        assert_eq!(unmatched["speech"]["voices"][0]["is_default"], json!(true));
+        assert_eq!(unmatched["speech"]["voices"][1]["is_default"], json!(false));
+        assert_eq!(unmatched["speech"]["voices"][2]["is_default"], json!(false));
+
+        // 5. Case/whitespace-insensitive `"AUTO"` sentinels are caught by resolve_auto_fields.
+        let mut auto_caps = obj(json!({
+            "timezone": " AUTO ",
+            "navigator": { "platform": "Windows", "user_agent": WIN_UA, "language": "Auto" },
+            "geolocation": { "mode": " AUTO " }
+        }));
+        assert!(super::is_auto_sentinel(auto_caps.get("timezone")));
+        assert!(super::is_auto_sentinel(auto_caps["navigator"].get("language")));
+        assert!(super::is_auto_sentinel(auto_caps["geolocation"].get("mode")));
+        let offline_proxy: crate::space::proxy::ProxyEntry = serde_json::from_value(json!({
+            "id": "px-r11", "name": "offline", "kind": "http", "host": "127.0.0.1", "port": 9
+        }))
+        .unwrap();
+        super::resolve_auto_fields(&mut auto_caps, Some(&offline_proxy)).await;
+        assert_eq!(auto_caps["timezone"], json!("UTC"));
+        assert_eq!(auto_caps["navigator"]["language"], json!("en-US"));
+        assert!(auto_caps.get("geolocation").is_none());
+
+        // 6. Cross-OS / custom non-object `media_devices` ("auto" / null) is stripped cleanly while objects stay.
+        let mut cross_auto_md = obj(json!({
+            "navigator": { "platform": "MacIntel", "user_agent": MAC_UA },
+            "media_devices": "auto"
+        }));
+        assert!(super::strip_same_os_media_devices_for_host(&mut cross_auto_md, true, "Windows"));
+        assert!(cross_auto_md.get("media_devices").is_none());
     }
 }

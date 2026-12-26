@@ -36,6 +36,12 @@ class StealthCdp:
         self._closed = False
         self._dom_depth = 0
         self._manual_dom_enabled = False
+        self._top_frame_id: Optional[str] = None
+        self._loader_id: Optional[str] = None
+        self._loading = False
+        self._dom_content_loaded = False
+        self._load_fired = False
+        self._saw_load_event = False
 
     @classmethod
     def connect(cls, cdp_url: str, *, timeout: float = 30.0) -> "StealthCdp":
@@ -52,8 +58,8 @@ class StealthCdp:
             path = f"{path}?{u.query}"
 
         sock = socket.create_connection((host, port), timeout=timeout)
-        sock.settimeout(timeout)
         try:
+            sock.settimeout(timeout)
             key = base64.b64encode(os.urandom(16)).decode("ascii")
             expected_accept = base64.b64encode(
                 hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()
@@ -87,12 +93,16 @@ class StealthCdp:
             if " 101 " not in status_line and not status_line.endswith(" 101"):
                 raise ConnectionError(f"connect stealth CDP {cdp_url}: unexpected HTTP response {status_line!r}")
 
+            got_accept = False
             for line in lines[1:]:
                 if ":" in line:
                     name, val = line.split(":", 1)
                     if name.strip().lower() == "sec-websocket-accept":
+                        got_accept = True
                         if val.strip() != expected_accept:
                             raise ConnectionError(f"connect stealth CDP {cdp_url}: invalid Sec-WebSocket-Accept")
+            if not got_accept:
+                raise ConnectionError(f"connect stealth CDP {cdp_url}: missing Sec-WebSocket-Accept")
 
             client = cls(sock, buf, timeout=timeout)
             if "/devtools/browser/" in path:
@@ -126,7 +136,7 @@ class StealthCdp:
             # or persistent DOM.enable (which causes 2.5x–5x DOM mutation slowdown).
             client._raw_send("Page.enable", {}, session_id=client._session_id, timeout=timeout)
             return client
-        except Exception:
+        except BaseException:
             try:
                 sock.close()
             except OSError:
@@ -138,9 +148,45 @@ class StealthCdp:
         """The attached flattened target session id, when connected via a browser endpoint."""
         return self._session_id
 
+    @property
+    def closed(self) -> bool:
+        """Whether the underlying CDP WebSocket has been closed."""
+        return self._closed
+
     def navigate(self, url: str) -> dict[str, Any]:
         """Navigate the active page to `url` via `Page.navigate`."""
         return self.send("Page.navigate", {"url": url})
+
+    def wait_for_load(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        wait_until: str = "load",
+    ) -> None:
+        """Wait for top-frame page load readiness using purely `Page.*` events
+        (zero `Runtime.enable` / `Runtime.evaluate`)."""
+        if wait_until not in ("load", "domcontentloaded"):
+            raise ValueError(f"wait_until must be 'load' or 'domcontentloaded', got {wait_until!r}")
+        if self._closed:
+            raise ConnectionError("CDP wait_for_load failed: socket is closed")
+        if self._is_load_satisfied(wait_until):
+            return
+        eff_timeout = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + eff_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"CDP wait_for_load ({wait_until}) timed out")
+            self._sock.settimeout(remaining)
+            try:
+                text = self._recv_text(deadline)
+            except TimeoutError as exc:
+                raise TimeoutError(f"CDP wait_for_load ({wait_until}) timed out") from exc
+            msg = json.loads(text)
+            if isinstance(msg, dict) and msg.get("id") is None:
+                self._handle_event(msg)
+                if self._is_load_satisfied(wait_until):
+                    return
 
     @contextmanager
     def dom(self) -> Iterator["StealthCdp"]:
@@ -192,7 +238,7 @@ class StealthCdp:
             return
         self._closed = True
         try:
-            self._raw_send("Browser.close", {}, session_id=None, timeout=2.0)
+            self._raw_send("Browser.close", {}, session_id=None, timeout=2.0, allow_when_closed=True)
         except Exception:
             pass
         try:
@@ -212,6 +258,98 @@ class StealthCdp:
 
     # ---- low-level RFC 6455 transport ----
 
+    def _is_top_frame(self, frame_id: Any) -> bool:
+        if not isinstance(frame_id, str) or not frame_id:
+            return True
+        return self._top_frame_id is None or self._top_frame_id == frame_id
+
+    def _is_load_satisfied(self, wait_until: str) -> bool:
+        if not self._saw_load_event:
+            return False
+        if wait_until == "domcontentloaded":
+            return self._dom_content_loaded
+        return self._load_fired and not self._loading
+
+    def _handle_event(self, msg: dict[str, Any]) -> None:
+        sid = msg.get("sessionId")
+        if self._session_id is not None and isinstance(sid, str) and sid != self._session_id:
+            return
+        method = msg.get("method")
+        if not isinstance(method, str):
+            return
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
+
+        if method == "Page.frameStartedLoading":
+            fid = params.get("frameId")
+            if not self._is_top_frame(fid):
+                return
+            if self._top_frame_id is None and isinstance(fid, str) and fid:
+                self._top_frame_id = fid
+            self._loading = True
+            self._dom_content_loaded = False
+            self._load_fired = False
+            self._saw_load_event = True
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame")
+            if not isinstance(frame, dict) or frame.get("parentId") is not None:
+                return
+            fid = frame.get("id")
+            if isinstance(fid, str) and fid:
+                self._top_frame_id = fid
+            new_loader = frame.get("loaderId")
+            if isinstance(new_loader, str) and new_loader and new_loader != self._loader_id:
+                self._loader_id = new_loader
+                self._loading = True
+                self._dom_content_loaded = False
+                self._load_fired = False
+            self._saw_load_event = True
+        elif method == "Page.domContentEventFired":
+            self._dom_content_loaded = True
+            self._saw_load_event = True
+        elif method == "Page.loadEventFired":
+            self._dom_content_loaded = True
+            self._load_fired = True
+            self._loading = False
+            self._saw_load_event = True
+        elif method == "Page.frameStoppedLoading":
+            if not self._is_top_frame(params.get("frameId")):
+                return
+            self._loading = False
+            self._load_fired = True
+            self._saw_load_event = True
+        elif method == "Page.lifecycleEvent":
+            fid = params.get("frameId")
+            if not self._is_top_frame(fid):
+                return
+            name = params.get("name") or ""
+            loader = params.get("loaderId")
+            loader_str = loader if isinstance(loader, str) and loader else None
+            if name == "init":
+                if self._top_frame_id is None and isinstance(fid, str) and fid:
+                    self._top_frame_id = fid
+                if loader_str is not None and loader_str != self._loader_id:
+                    self._loader_id = loader_str
+                    self._loading = True
+                    self._dom_content_loaded = False
+                    self._load_fired = False
+                elif not self._load_fired:
+                    self._loading = True
+                self._saw_load_event = True
+            elif name == "DOMContentLoaded":
+                if self._loader_id is None and loader_str is not None:
+                    self._loader_id = loader_str
+                self._dom_content_loaded = True
+                self._saw_load_event = True
+            elif name in ("load", "networkAlmostIdle", "networkIdle"):
+                if self._loader_id is None and loader_str is not None:
+                    self._loader_id = loader_str
+                self._dom_content_loaded = True
+                self._load_fired = True
+                self._loading = False
+                self._saw_load_event = True
+
     def _raw_send(
         self,
         method: str,
@@ -219,7 +357,14 @@ class StealthCdp:
         *,
         session_id: Optional[str],
         timeout: float,
+        allow_when_closed: bool = False,
     ) -> dict[str, Any]:
+        if self._closed and not allow_when_closed:
+            raise ConnectionError(f"CDP {method} failed: socket is closed")
+        if method == "Page.navigate":
+            self._loading = True
+            self._dom_content_loaded = False
+            self._load_fired = False
         self._next_id += 1
         req_id = self._next_id
         payload: dict[str, Any] = {"id": req_id, "method": method, "params": params}
@@ -233,9 +378,14 @@ class StealthCdp:
             if remaining <= 0:
                 raise TimeoutError(f"CDP {method} timed out")
             self._sock.settimeout(remaining)
-            text = self._recv_text(deadline)
+            try:
+                text = self._recv_text(deadline)
+            except TimeoutError as exc:
+                raise TimeoutError(f"CDP {method} timed out") from exc
             msg = json.loads(text)
             if not isinstance(msg, dict) or msg.get("id") != req_id:
+                if isinstance(msg, dict) and msg.get("id") is None:
+                    self._handle_event(msg)
                 continue  # skip async CDP events
             if "error" in msg:
                 raise RuntimeError(f"CDP {method} error: {msg['error']!r}")
@@ -253,7 +403,11 @@ class StealthCdp:
             header = struct.pack("!BBQ", fin_op, 0x80 | 127, n)
         mask = os.urandom(4)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-        self._sock.sendall(header + mask + masked)
+        try:
+            self._sock.sendall(header + mask + masked)
+        except OSError:
+            self._closed = True
+            raise
 
     def _read_exact(self, n: int, deadline: float) -> bytes:
         while len(self._buf) < n:
@@ -261,8 +415,15 @@ class StealthCdp:
             if remaining <= 0:
                 raise TimeoutError("CDP read timed out")
             self._sock.settimeout(remaining)
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except TimeoutError:
+                raise
+            except OSError:
+                self._closed = True
+                raise
             if not chunk:
+                self._closed = True
                 raise ConnectionError("CDP socket closed")
             self._buf.extend(chunk)
         out = bytes(self._buf[:n])
@@ -292,6 +453,7 @@ class StealthCdp:
             if opcode == 0xA:  # Pong -> ignore
                 continue
             if opcode == 0x8:  # Close
+                self._closed = True
                 try:
                     self._send_frame(0x8, b"")
                 except OSError:

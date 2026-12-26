@@ -37,8 +37,11 @@ const ANDROID_MAJORS: std::ops::RangeInclusive<u32> = 10..=17;
 
 /// A version Chrome on Android reports: the release as "<major>.0.0".
 pub(crate) fn is_android_release(version: &str) -> bool {
-    let mut parts = version.split('.');
-    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let mut parts = version.trim().split('.');
+    let major = parts
+        .next()
+        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|p| p.parse::<u32>().ok());
     major.is_some_and(|m| ANDROID_MAJORS.contains(&m))
         && parts.next() == Some("0")
         && parts.next() == Some("0")
@@ -49,28 +52,41 @@ fn platform_of(payload: &Map<String, Value>) -> &'static str {
     if crate::space::profile::claims_mobile(payload) {
         return "Android";
     }
-    let raw = payload
-        .get("navigator")
-        .and_then(|n| n.get("platform"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    match crate::space::templates::os_of(raw).as_str() {
-        "Windows" => "Windows",
-        "macOS" => "macOS",
-        "Linux" => "Linux",
-        "Android" => "Android",
-        _ => "",
+    for (block, key) in [("navigator", "platform"), ("client_hints", "platform")] {
+        let raw = payload
+            .get(block)
+            .and_then(|n| n.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match crate::space::templates::os_of(raw).as_str() {
+            "Windows" => return "Windows",
+            "macOS" => return "macOS",
+            "Linux" => return "Linux",
+            "Android" => return "Android",
+            _ => {}
+        }
     }
+    ""
 }
 
 /// The first macOS major the claimed Apple chip shipped with: M4 came with 15, M5 with 26.
 fn mac_first_major(payload: &Map<String, Value>) -> u32 {
-    let generation: Option<u32> = payload
+    let renderer = payload
         .get("webgl")
-        .and_then(|w| w.get("renderer"))
+        .and_then(|w| w.get("renderer").or_else(|| w.get("unmasked_renderer")))
         .and_then(|v| v.as_str())
-        .and_then(|r| r.find("Apple M").map(|i| &r[i + 7..]))
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        .unwrap_or("");
+    let generation: Option<u32> = renderer
+        .match_indices("Apple M")
+        .find_map(|(i, _)| {
+            let rest = &renderer[i + 7..];
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u32>().ok()
+            }
+        });
     match generation {
         Some(g) if g >= 5 => 26,
         Some(4) => 15,
@@ -79,7 +95,11 @@ fn mac_first_major(payload: &Map<String, Value>) -> u32 {
 }
 
 fn major_of(version: &str) -> Option<u32> {
-    version.split('.').next()?.parse().ok()
+    let head = version.trim().split('.').next()?;
+    if head.is_empty() || !head.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    head.parse().ok()
 }
 
 fn write(payload: &mut Map<String, Value>, version: &str) -> bool {
@@ -98,11 +118,12 @@ fn write(payload: &mut Map<String, Value>, version: &str) -> bool {
 pub(crate) const WINDOWS11_WEBGPU_FEATURES: &[&str] =
     &["subgroup-size-control", "texture-compression-unaligned", "atomic-vec2u-min-max"];
 
-/// The version the engine reads: client_hints over navigator, the first non-empty.
+/// The version the engine reads: client_hints over navigator, the first non-empty (trimmed).
 fn current_version(payload: &Map<String, Value>) -> String {
     ["client_hints", "navigator"]
         .iter()
         .filter_map(|k| payload.get(*k)?.get("platform_version")?.as_str())
+        .map(str::trim)
         .find(|v| !v.is_empty())
         .unwrap_or("")
         .to_string()
@@ -235,18 +256,29 @@ pub(crate) fn randomize_platform_version(payload: &mut Map<String, Value>) {
 }
 
 fn settled_windows(version: &str) -> &str {
-    if matches!(version, "10.0.0" | "14.0.0" | "15.0.0" | "19.0.0") {
-        return version;
+    let v = version.trim();
+    if matches!(v, "10.0.0" | "14.0.0" | "15.0.0" | "19.0.0") {
+        return v;
     }
     // The engine counts an unreadable version as Windows 11, and picks its fonts by that.
-    match major_of(version) {
+    match major_of(v) {
         Some(m) if m < 13 => "10.0.0",
         _ => "19.0.0",
     }
 }
 
 fn settled_macos(version: &str, first_major: u32) -> String {
-    let parts: Option<Vec<u32>> = version.split('.').map(|p| p.parse().ok()).collect();
+    let v = version.trim();
+    let parts: Option<Vec<u32>> = v
+        .split('.')
+        .map(|p| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                p.parse().ok()
+            }
+        })
+        .collect();
     let Some(mut parts) = parts.filter(|p| (1..=3).contains(&p.len()) && p[0] >= 12) else {
         return MACOS_SETTLED.into();
     };
@@ -589,5 +621,81 @@ mod tests {
         randomize_platform_version_for_host(&mut phone, Some(19045));
         assert_eq!(phone, before);
         assert!(!settle_platform_version_for_host(&mut phone, Some(19045)));
+    }
+
+    #[test]
+    fn round12_whitespace_malformed_chip_generation_and_non_desktop_edge_cases() {
+        // 1. Whitespace-padded and whitespace-only platform_version handling on Windows & macOS.
+        let mut win_ws = profile("Windows", "  10.0.0  ", "ANGLE (NVIDIA)");
+        assert!(claims_windows10(&win_ws));
+        assert!(settle_platform_version_for_host(&mut win_ws, None));
+        assert_eq!(pv(&win_ws), ("10.0.0".into(), "10.0.0".into()));
+        assert!(!settle_platform_version_for_host(&mut win_ws, None));
+
+        // Blank client_hints.platform_version falls through to navigator.platform_version.
+        let mut win_blank_ch = profile("Windows", "   ", "ANGLE (NVIDIA)");
+        win_blank_ch["navigator"]["platform_version"] = json!("15.0.0");
+        assert!(settle_platform_version_for_host(&mut win_blank_ch, None));
+        assert_eq!(pv(&win_blank_ch), ("15.0.0".into(), "15.0.0".into()));
+
+        // Malformed "+10.0.0" / "+15.6.1" / "15.+6.1" / "15..1" do not slip past digit validation.
+        let mut win_plus = profile("Windows", "+10.0.0", "ANGLE (NVIDIA)");
+        assert!(settle_platform_version_for_host(&mut win_plus, None));
+        assert_eq!(pv(&win_plus), ("19.0.0".into(), "19.0.0".into()));
+
+        let mut mac_ws = profile("macOS", " 15.6.1 ", "Apple M4");
+        assert!(settle_platform_version_for_host(&mut mac_ws, None));
+        assert_eq!(pv(&mac_ws), ("15.6.1".into(), "15.6.1".into()));
+
+        for bad_mac in ["+15.6.1", "15.+6.1", "15..1", "15.6.1.", "v15.6.1"] {
+            let mut m = profile("macOS", bad_mac, "Apple M1");
+            assert!(settle_platform_version_for_host(&mut m, None), "{bad_mac}");
+            assert_eq!(pv(&m), ("26.7.2".into(), "26.7.2".into()), "{bad_mac}");
+        }
+
+        // 2. Mac chip generations M1-M5 including prefix trap ("Apple Metal" / "Apple Motion" before "Apple M5")
+        //    and fallback to `webgl.unmasked_renderer`.
+        for (renderer, from, want) in [
+            ("ANGLE (Apple, Apple M1)", "14.7", "14.7.0"),
+            ("ANGLE (Apple, Apple M2 Max)", "14.7", "14.7.0"),
+            ("ANGLE (Apple, Apple M3 Pro)", "14.7", "14.7.0"),
+            ("ANGLE (Apple, Apple M4)", "14.7", "15.8.2"),
+            ("ANGLE (Apple, Apple Metal Renderer: Apple M5)", "15.8.2", "26.7.2"),
+        ] {
+            let mut mac = profile("macOS", from, renderer);
+            settle_platform_version_for_host(&mut mac, None);
+            assert_eq!(pv(&mac).0, want, "{renderer} from {from}");
+        }
+        let mut unmasked_m5 = json!({
+            "navigator": { "platform": "MacIntel", "platform_version": "15.8.2" },
+            "client_hints": { "platform_version": "15.8.2" },
+            "webgl": { "unmasked_renderer": "Apple M5 Pro" }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert!(settle_platform_version_for_host(&mut unmasked_m5, None));
+        assert_eq!(pv(&unmasked_m5).0, "26.7.2");
+
+        // 3. client_hints.platform fallback when navigator.platform is absent.
+        let mut ch_only_win = json!({
+            "navigator": { "platform_version": "13.0.0" },
+            "client_hints": { "platform": "Windows", "platform_version": "13.0.0" }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert!(settle_platform_version_for_host(&mut ch_only_win, None));
+        assert_eq!(pv(&ch_only_win), ("19.0.0".into(), "19.0.0".into()));
+
+        // 4. Non-desktop platforms (iPhone, iPad, CrOS, Android) are left completely untouched.
+        for non_desktop in ["iPhone", "iPad", "CrOS", "Android"] {
+            let mut p = profile(non_desktop, "17.4.1", "");
+            let before = p.clone();
+            assert!(!settle_platform_version_for_host(&mut p, Some(19045)), "{non_desktop}");
+            assert_eq!(p, before, "{non_desktop}");
+            randomize_platform_version_for_host(&mut p, Some(19045));
+            assert_eq!(p, before, "{non_desktop} randomize");
+        }
     }
 }

@@ -118,7 +118,10 @@ class Profile:
     @property
     def has_webgpu(self) -> bool:
         wgp = self.config.get("webgpu")
-        return wgp is not None and bool(wgp.get("limits"))
+        if not isinstance(wgp, dict):
+            return False
+        limits = wgp.get("limits")
+        return isinstance(limits, dict) and len(limits) > 0
 
 
 def apply_real_gpu(config: dict) -> None:

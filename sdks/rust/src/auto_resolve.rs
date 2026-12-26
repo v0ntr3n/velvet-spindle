@@ -651,7 +651,10 @@ pub fn align_speech_default_voice_for_host(cfg: &mut Value, host_os: &str) -> bo
 
     let profile_os = profile_os_name(cfg);
     let norm_host_os = crate::randomize::normalize_platform(host_os);
-    let same_os = !profile_os.is_empty() && !norm_host_os.is_empty() && profile_os == norm_host_os;
+    let same_os_desktop = !claims_android_or_mobile(cfg)
+        && !profile_os.is_empty()
+        && !norm_host_os.is_empty()
+        && profile_os == norm_host_os;
 
     let Some(voices) = cfg.pointer_mut("/speech/voices").and_then(|v| v.as_array_mut()) else {
         return populated;
@@ -686,7 +689,14 @@ pub fn align_speech_default_voice_for_host(cfg: &mut Value, host_os: &str) -> bo
             })
     };
 
-    let Some(target_idx) = find_match(voices, &|_| true) else {
+    let has_local = voices.iter().any(|v| is_local(v) == Some(true));
+    let target_idx = if same_os_desktop && has_local {
+        find_match(voices, &|v| is_local(v) == Some(true))
+            .or_else(|| voices.iter().position(|v| is_local(v) == Some(true)))
+    } else {
+        find_match(voices, &|_| true)
+    };
+    let Some(target_idx) = target_idx else {
         return populated;
     };
 
@@ -702,35 +712,37 @@ pub fn align_speech_default_voice_for_host(cfg: &mut Value, host_os: &str) -> bo
         changed = true;
     }
 
-    if is_local(&voices[0]) == Some(true) {
-        if same_os {
-            // Same-OS profiles preserve local voices natively; keep/restore canonical
-            // Chrome remote Google voice order (`Google Deutsch` first, `Google US English`
-            // second, ...) among `local_service: false` voices (#110 Issue 4C).
-            let remote_indices: Vec<usize> = voices
+    if same_os_desktop {
+        // Same-OS desktop profiles preserve local voices natively; unconditionally
+        // keep/restore canonical Chrome remote Google voice order (`Google Deutsch`
+        // first, `Google US English` second, ...) among `local_service: false`
+        // voices at `i > 0` (#110 Issue 4C).
+        let remote_indices: Vec<usize> = voices
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, v)| (is_local(v) == Some(false)).then_some(i))
+            .collect();
+        if remote_indices.len() > 1 {
+            let mut order: Vec<(usize, usize)> = remote_indices
                 .iter()
                 .enumerate()
-                .filter_map(|(i, v)| (is_local(v) == Some(false)).then_some(i))
+                .map(|(pos, &idx)| (canonical_google_remote_rank(&voices[idx]), pos))
                 .collect();
-            if remote_indices.len() > 1 {
-                let mut order: Vec<(usize, usize)> = remote_indices
+            order.sort_by_key(|&(rank, pos)| (rank, pos));
+            if order.iter().enumerate().any(|(i, &(_, pos))| i != pos) {
+                let mut taken: Vec<Value> = remote_indices
                     .iter()
-                    .enumerate()
-                    .map(|(pos, &idx)| (canonical_google_remote_rank(&voices[idx]), pos))
+                    .map(|&idx| std::mem::take(&mut voices[idx]))
                     .collect();
-                order.sort_by_key(|&(rank, pos)| (rank, pos));
-                if order.iter().enumerate().any(|(i, &(_, pos))| i != pos) {
-                    let mut taken: Vec<Value> = remote_indices
-                        .iter()
-                        .map(|&idx| std::mem::take(&mut voices[idx]))
-                        .collect();
-                    for (slot, &(_, orig_pos)) in remote_indices.iter().zip(order.iter()) {
-                        voices[*slot] = std::mem::take(&mut taken[orig_pos]);
-                    }
-                    changed = true;
+                for (slot, &(_, orig_pos)) in remote_indices.iter().zip(order.iter()) {
+                    voices[*slot] = std::mem::take(&mut taken[orig_pos]);
                 }
+                changed = true;
             }
-        } else if let Some(first_remote_idx) = voices.iter().position(|v| is_local(v) == Some(false)) {
+        }
+    } else if is_local(&voices[0]) == Some(true) {
+        if let Some(first_remote_idx) = voices.iter().position(|v| is_local(v) == Some(false)) {
             // On cross-OS profiles (e.g. macOS on Windows hosts), ShardX hides/drops
             // `local_service: true` voices and assigns `default = (index == 0)` to the
             // first `local_service: false` voice. Promote the locale-matching remote voice

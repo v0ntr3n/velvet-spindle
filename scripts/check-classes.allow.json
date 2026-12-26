@@ -3,15 +3,10 @@
   "hover-weak": [],
   "raw-color": [],
   "palette-color": [],
-  "text-size": [
-    "src/widgets/BlockCanvas/BlockCanvas.tsx"
-  ],
+  "text-size": [],
   "old-type": [],
   "two-roles": [],
-  "radius": [
-    "src/features/automation-blocks/ui/BlockPicker.tsx",
-    "src/widgets/BlockCanvas/BlockCanvas.tsx"
-  ],
+  "radius": [],
   "outline-none": [],
   "shadow-focus": [],
   "transition": []

@@ -77,10 +77,12 @@ test("every list key the registry lists is the key the list runs", async ({ page
       if ((c as { keyWhere?: string }).keyWhere && (c as { keyWhere?: string }).keyWhere !== "list") continue;
       const parts = c.keys[0].split("+");
       const key = parts.pop()!;
+      const mac = /Mac/i.test(navigator.userAgent);
       const e = new KeyboardEvent("keydown", {
         key: key.length === 1 ? key.toLowerCase() : key === "Space" ? " " : key,
         code: /^[A-Z]$/.test(key) ? `Key${key}` : key,
-        metaKey: parts.includes("Mod"),
+        metaKey: mac && parts.includes("Mod"),
+        ctrlKey: !mac && parts.includes("Mod"),
         shiftKey: parts.includes("Shift"),
       });
       const got = a.commandForKey(e, "profiles")?.id ?? null;

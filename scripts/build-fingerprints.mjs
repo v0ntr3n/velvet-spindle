@@ -9,7 +9,7 @@
 // Usage: node scripts/build-fingerprints.mjs [--dir fingerprints] [--out ShardX-Fingerprints.zip] [--json]
 
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
@@ -200,8 +200,9 @@ export function buildFingerprintsArchive({ dir = DEFAULT_DIR, out = DEFAULT_OUT,
     return { ok: false, report };
   }
 
-  const jsonFiles = readdirSync(dir)
-    .filter((f) => f.endsWith(".json"))
+  const jsonFiles = readdirSync(dir, { withFileTypes: true })
+    .filter((d) => d.isFile() && d.name.endsWith(".json"))
+    .map((d) => d.name)
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   const zipEntries = [{ name: `${FINGERPRINTS_ZIP_TOP_DIR}/`, isDir: true }];
@@ -217,7 +218,14 @@ export function buildFingerprintsArchive({ dir = DEFAULT_DIR, out = DEFAULT_OUT,
 
   const zipBuffer = createDeterministicZip(zipEntries);
   mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, zipBuffer);
+  const tmpOut = `${out}.tmp-${process.pid}`;
+  writeFileSync(tmpOut, zipBuffer);
+  try {
+    renameSync(tmpOut, out);
+  } catch (e) {
+    rmSync(tmpOut, { force: true });
+    throw e;
+  }
 
   const sha256 = createHash("sha256").update(zipBuffer).digest("hex");
   const md5 = createHash("md5").update(zipBuffer).digest("hex");

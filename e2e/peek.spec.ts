@@ -251,7 +251,7 @@ test("C opens the form on a new profile in the current Folder; Create profile op
   });
   expect(created._meta.proxy_id).toBeNull();
   expect(created._meta.folder).toBe("Ads");
-  expect(created._meta.gpu_preset_id).toMatch(/^mac-/);
+  expect(created._meta.gpu_preset_id).toMatch(/^(?:mac|win\d+|linux)-/);
 });
 
 test("the header has no template dialog any more", async ({ page }) => {

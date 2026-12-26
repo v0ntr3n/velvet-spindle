@@ -329,5 +329,6 @@ export {
 } from "./sanitize.js";
 export { seedWidevineFromLauncher } from "./widevine.js";
 export { Motion } from "./motion.js";
-export type { MouseButton, ScreenAngle, OrientationResult } from "./motion.js";
+export type { CdpTransport, MouseButton, PointerPosition, ScreenAngle, OrientationResult } from "./motion.js";
 export { StealthCdp } from "./stealthCdp.js";
+export type { WaitForLoadOptions } from "./stealthCdp.js";

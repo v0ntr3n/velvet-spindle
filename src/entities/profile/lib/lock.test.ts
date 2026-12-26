@@ -48,7 +48,7 @@ const rust = (path: string) => readFileSync(join(ROOT, "src-tauri/src", path), "
 /** A `pub const NAME: &str = "…";` of a Rust source. */
 function rustConst(src: string, name: string): string {
   const m = new RegExp(`pub const ${name}: &str = "([^"]*)";`).exec(src);
-  assert.ok(m, `${name} not found`);
+  if (!m) throw new Error(`${name} not found`);
   return m[1];
 }
 

@@ -497,7 +497,11 @@ impl From<Refusal> for ApiError {
 /// The token out of `Authorization: Bearer`. Nothing reads a credential from
 /// the query string, not even the WebSocket route: a URL ends up in logs.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let mut all = headers.get_all(AUTHORIZATION).iter();
+    let raw = all.next()?.to_str().ok()?;
+    if all.next().is_some() {
+        return None;
+    }
     let (scheme, token) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
@@ -1758,11 +1762,23 @@ async fn put_chunk(st: &AppState, mut inc: Incoming, chunk: Vec<u8>, last: bool)
 
 /// A body that says up front it is past `limit` is refused before anything is made for it.
 fn declared_within(headers: &HeaderMap, limit: usize) -> Result<(), ApiError> {
-    let declared = headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    if declared.is_some_and(|n| n > limit as u64) {
+    let mut all = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(first) = all.next() else {
+        return Ok(());
+    };
+    if all.next().is_some() {
+        return Err(ApiError::bad("duplicate Content-Length"));
+    }
+    let raw = first
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| ApiError::bad("invalid Content-Length"))?;
+    let declared = raw
+        .parse::<u64>()
+        .map_err(|_| ApiError::bad("invalid Content-Length"))?;
+    if declared > limit as u64 {
         Err(ApiError::too_large())
     } else {
         Ok(())
@@ -7110,5 +7126,54 @@ mod tests {
         let mut reply = String::new();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.read_to_string(&mut reply)).await;
         assert!(reply.starts_with("HTTP/1.1 401") && reply.contains("token_replaced"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_auth_headers_and_malformed_or_oversized_content_length_and_expired_jwt_are_rejected() {
+        let st = state();
+
+        // 1. Duplicate Authorization headers must be rejected
+        let mut dup_auth = HeaderMap::new();
+        let tok = admin(&st);
+        dup_auth.append(AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {tok}")).unwrap());
+        dup_auth.append(AUTHORIZATION, HeaderValue::from_static("Bearer other"));
+        assert!(bearer(&dup_auth).is_none());
+
+        // 2. declared_within rejects malformed, negative, duplicate, and oversized Content-Length
+        for bad in ["abc", "-5", "10, 20", ""] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_LENGTH, HeaderValue::from_static(bad));
+            let err = declared_within(&h, 1024).unwrap_err();
+            assert_eq!((err.status, err.code), (StatusCode::BAD_REQUEST, code::BAD_REQUEST), "for {bad:?}");
+        }
+        let mut dup_cl = HeaderMap::new();
+        dup_cl.append(CONTENT_LENGTH, HeaderValue::from_static("10"));
+        dup_cl.append(CONTENT_LENGTH, HeaderValue::from_static("10"));
+        assert_eq!(declared_within(&dup_cl, 1024).unwrap_err().status, StatusCode::BAD_REQUEST);
+
+        let mut too_big = HeaderMap::new();
+        too_big.insert(CONTENT_LENGTH, HeaderValue::from_static("1025"));
+        let err = declared_within(&too_big, 1024).unwrap_err();
+        assert_eq!((err.status, err.code), (StatusCode::PAYLOAD_TOO_LARGE, code::TOO_LARGE));
+
+        let mut ok_cl = HeaderMap::new();
+        ok_cl.insert(CONTENT_LENGTH, HeaderValue::from_static("1024"));
+        assert!(declared_within(&ok_cl, 1024).is_ok());
+
+        // 3. Expired admin JWT past clock-skew leeway is rejected by admin & member gates
+        let now = auth::unix_now();
+        let expired_claims = serde_json::json!({
+            "sub": "admin",
+            "iat": now - 200,
+            "exp": now - 65,
+        });
+        let expired_tok = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &expired_claims,
+            &jsonwebtoken::EncodingKey::from_secret(st.admin_secret.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(answer(&st, ask("GET", "/admin/members", &expired_tok), None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer(&st, ask("GET", "/me", &expired_tok), None).await.0, StatusCode::UNAUTHORIZED);
     }
 }

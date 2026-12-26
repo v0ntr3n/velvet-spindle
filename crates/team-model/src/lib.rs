@@ -413,4 +413,117 @@ mod tests {
         assert_eq!((c.bound_proxy(), c.tags.len()), (None, 0));
         assert_eq!(Card { proxy_id: Some("x1".into()), ..Card::default() }.bound_proxy(), Some("x1"));
     }
+
+    #[test]
+    fn full_specificity_matrix_and_permutation_invariance() {
+        let non_team_actions = [
+            Action::See,
+            Action::Start,
+            Action::Edit,
+            Action::Delete,
+            Action::Cookies,
+            Action::TakeOut,
+        ];
+        let target = Target::profile("p1", "Ads");
+
+        for action in non_team_actions {
+            // Team allow < Folder refuse < Profile allow
+            let grants = vec![
+                allow(Scope::Team, action),
+                refuse(folder("Ads"), action),
+                allow(profile("p1"), action),
+            ];
+            assert_eq!(decide(&grants, action, &target), Decision::Allowed { by: profile("p1") });
+
+            // Reversed order must yield the exact same decision
+            let rev: Vec<Grant> = grants.iter().cloned().rev().collect();
+            assert_eq!(decide(&rev, action, &target), Decision::Allowed { by: profile("p1") });
+
+            // Team allow < Folder allow < Profile refuse
+            let grants2 = vec![
+                allow(Scope::Team, action),
+                allow(folder("Ads"), action),
+                refuse(profile("p1"), action),
+            ];
+            assert_eq!(decide(&grants2, action, &target), Decision::Refused { by: profile("p1") });
+
+            // Same-width refusal beats multiple allowances in any order
+            let same_width = vec![
+                allow(folder("Ads"), action),
+                refuse(folder("Ads"), action),
+                allow(folder("Ads"), action),
+            ];
+            assert_eq!(decide(&same_width, action, &target), Decision::Refused { by: folder("Ads") });
+        }
+
+        // Action isolation: granting every action except one never grants that one
+        for omitted in Action::ALL {
+            let grants: Vec<Grant> = Action::ALL
+                .into_iter()
+                .filter(|&a| a != omitted)
+                .map(|a| allow(Scope::Team, a))
+                .collect();
+            assert_eq!(decide(&grants, omitted, &target), Decision::NoRule);
+        }
+    }
+
+    #[test]
+    fn target_folder_none_and_exact_folder_boundaries() {
+        let grants = vec![
+            allow(folder(""), Action::See),
+            allow(folder("Ads"), Action::Edit),
+            allow(profile("p1"), Action::Start),
+        ];
+
+        // A profile target with folder = None (e.g. cache lookup without folder)
+        // must NOT match Folder("") or any other Folder grant.
+        let folderless = Target { profile_id: Some("p1"), folder: None };
+        assert_eq!(decide(&grants, Action::See, &folderless), Decision::NoRule);
+        assert_eq!(decide(&grants, Action::Edit, &folderless), Decision::NoRule);
+        assert_eq!(decide(&grants, Action::Start, &folderless), Decision::Allowed { by: profile("p1") });
+
+        // Exact folder matching: case and prefix differences do not match.
+        for other in ["ads", "Ads/sub", "Ads2", ""] {
+            assert_eq!(decide(&grants, Action::Edit, &Target::profile("p1", other)), Decision::NoRule);
+        }
+    }
+
+    #[test]
+    fn creates_somewhere_and_reads_items_edge_cases() {
+        // Profile-level Create (allow or refuse) is ignored
+        assert!(!creates_somewhere(&[allow(profile("p1"), Action::Create)]));
+        assert_eq!(
+            decide(&[refuse(profile("p1"), Action::Create)], Action::Create, &Target::profile("p1", "Ads")),
+            Decision::NoRule
+        );
+
+        // Team Create allowed, one folder refused -> can still create elsewhere
+        let partial = vec![
+            allow(Scope::Team, Action::Create),
+            refuse(folder("Locked"), Action::Create),
+        ];
+        assert!(creates_somewhere(&partial));
+        assert!(!decide(&partial, Action::Create, &Target::folder("Locked")).is_allowed());
+        assert!(decide(&partial, Action::Create, &Target::folder("Open")).is_allowed());
+
+        // Team Create refused, one folder allowed -> can create in that folder
+        let scoped = vec![
+            refuse(Scope::Team, Action::Create),
+            allow(folder("Sandbox"), Action::Create),
+        ];
+        assert!(creates_somewhere(&scoped));
+        assert!(reads_items(&scoped, "template"));
+
+        // Folder See alone grants none of ITEM_KINDS (not even template)
+        let folder_see = vec![allow(folder("Ads"), Action::See)];
+        for kind in ITEM_KINDS {
+            assert!(!reads_items(&folder_see, kind), "folder See must not read {kind}");
+        }
+
+        // Team See grants all ITEM_KINDS
+        let team_see = vec![allow(Scope::Team, Action::See)];
+        for kind in ITEM_KINDS {
+            assert!(reads_items(&team_see, kind), "team See must read {kind}");
+        }
+    }
 }

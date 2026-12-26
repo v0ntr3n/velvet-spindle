@@ -315,8 +315,9 @@ test("results print the key that does the same: Go to Proxies G then P, New prof
   await search(page).fill("new profile");
   await expect(palette(page).getByRole("option", { name: /^New profile/ }).locator("kbd")).toHaveText(["C"]);
   await expect(palette(page).getByRole("option", { name: /^New profile/ })).toHaveAttribute("aria-keyshortcuts", "C");
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
   await search(page).fill("ads");
-  await expect(palette(page).getByRole("option", { name: /^Ads/ }).locator("kbd")).toHaveText(["⌘1"]);
+  await expect(palette(page).getByRole("option", { name: /^Ads/ }).locator("kbd")).toHaveText([mac ? "⌘1" : "Ctrl+1"]);
 });
 
 test("a key shows only where it works: off Profiles, New profile prints no C; an app key still prints", async ({ page }) => {
@@ -386,13 +387,15 @@ test("a click on a heading keeps the keyboard in the search (PC-104)", async ({ 
 });
 
 test("the footer shows Mod+Enter only when the highlighted result has it (PC-107)", async ({ page }) => {
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
+  const modEnter = mac ? "⌘Enter" : "Ctrl+Enter";
   await openApp(page);
   await page.keyboard.press("ControlOrMeta+k");
   const footer = palette(page).locator("[data-palette-footer]");
   await search(page).fill("trash");
-  await expect(footer).not.toContainText("⌘Enter");
+  await expect(footer).not.toContainText(modEnter);
   await search(page).fill("sandbox");
-  await expect(footer).toContainText("⌘Enter");
+  await expect(footer).toContainText(modEnter);
   // The sheet's words for the same key (one name everywhere).
   await expect(footer).toContainText("Open in Peek");
 });
@@ -410,7 +413,8 @@ test("with two rows selected, the first group acts on them (O7, IFACE-10)", asyn
     // "Start" is a prefix of "Start in sync" (G2), which the group also lists.
     await expect(first.getByRole("option", { name: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?! in sync)`) })).toBeVisible();
   }
-  await expect(first.getByRole("option", { name: /^Move to Trash/ }).locator("kbd")).toHaveText(["⌫"]);
+  const mac = await page.evaluate(() => /Mac/i.test(navigator.userAgent));
+  await expect(first.getByRole("option", { name: /^Move to Trash/ }).locator("kbd")).toHaveText([mac ? "⌫" : "Del"]);
   await first.getByRole("option", { name: "Start", exact: true }).click();
   await expect(row(page, "Sandbox").locator("[data-cell='status'] [data-status-label]")).toHaveText("Running");
   // The run keeps the selection exactly as it was (owner rule).

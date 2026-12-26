@@ -121,7 +121,7 @@ impl Tracker {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StopAck>(1);
 
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let previous = g.insert(
                 profile_id.clone(),
                 ChildEntry { pid, gen, killer: tx, cdp: None, started_at: Instant::now(), extensions },
@@ -164,7 +164,8 @@ impl Tracker {
             // stays honest; `after_exit` waits for the browser that is really
             // there rather than for the shell that launched it.
             watch_lock(&profile_id, &udd, &mut rx).await;
-            if let Ok(mut g) = Self::shared().inner.lock() {
+            {
+                let mut g = Self::shared().inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.get(&profile_id).is_some_and(|e| e.gen == gen) {
                     g.remove(&profile_id);
                 }
@@ -195,10 +196,9 @@ impl Tracker {
 
     /// Attach CDP to a tracked profile; no-op if the profile already exited.
     pub fn set_cdp(&self, profile_id: &str, cdp: CdpInfo) {
-        if let Ok(mut g) = self.inner.lock() {
-            if let Some(e) = g.get_mut(profile_id) {
-                e.cdp = Some(cdp);
-            }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.get_mut(profile_id) {
+            e.cdp = Some(cdp);
         }
     }
 
@@ -207,12 +207,17 @@ impl Tracker {
     pub fn is_running(&self, profile_id: &str) -> bool {
         self.inner
             .lock()
-            .map(|g| g.contains_key(profile_id))
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(profile_id)
     }
 
     pub fn cdp(&self, profile_id: &str) -> Option<CdpInfo> {
-        self.inner.lock().ok()?.get(profile_id)?.cdp.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(profile_id)?
+            .cdp
+            .clone()
     }
 
     /// Profiles running with library extension `lib_id`.
@@ -225,7 +230,7 @@ impl Tracker {
     }
 
     pub fn running(&self) -> Vec<RunningProfile> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.iter()
             .map(|(id, e)| RunningProfile {
                 profile_id: id.clone(),
@@ -242,7 +247,7 @@ impl Tracker {
     /// has been asked to close, not when its window is gone.
     pub async fn kill(&self, profile_id: &str) -> Result<bool> {
         let killer = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.get(profile_id).map(|e| e.killer.clone())
         };
         let Some(k) = killer else { return Ok(false) };
@@ -968,5 +973,47 @@ mod tests {
     fn end(pid: u32) {
         // SAFETY: a signal to the test's own stray process.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[tokio::test]
+    async fn tracker_recovers_from_poisoned_mutex() {
+        let tracker = Box::leak(Box::new(super::Tracker::new()));
+        let (tx, rx) = tokio::sync::mpsc::channel::<super::StopAck>(1);
+        drop(rx);
+
+        // Poison `tracker.inner` on purpose from another thread while inserting an entry.
+        let t_ref: &'static super::Tracker = tracker;
+        let handle = std::thread::spawn(move || {
+            let mut g = t_ref.inner.lock().unwrap();
+            g.insert(
+                "p-poison".to_string(),
+                super::ChildEntry {
+                    pid: 4242,
+                    gen: 1,
+                    killer: tx,
+                    cdp: None,
+                    started_at: std::time::Instant::now(),
+                    extensions: vec!["ext-1".to_string()],
+                },
+            );
+            panic!("intentional poison");
+        });
+        assert!(handle.join().is_err());
+
+        // Every Tracker accessor recovers cleanly rather than panicking or returning false negatives.
+        assert!(tracker.is_running("p-poison"));
+        assert_eq!(tracker.users_of("ext-1"), vec!["p-poison".to_string()]);
+        assert_eq!(tracker.running().len(), 1);
+        tracker.set_cdp(
+            "p-poison",
+            super::CdpInfo {
+                port: 9222,
+                http_url: "http://127.0.0.1:9222".into(),
+                web_socket_debugger_url: "ws://127.0.0.1:9222/devtools/browser/1".into(),
+            },
+        );
+        assert_eq!(tracker.cdp("p-poison").map(|c| c.port), Some(9222));
+        // Channel receiver was dropped when thread exited, so kill returns Ok(false) without panicking.
+        assert_eq!(tracker.kill("p-poison").await.unwrap(), false);
     }
 }

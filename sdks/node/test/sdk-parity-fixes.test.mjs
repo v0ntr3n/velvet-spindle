@@ -474,3 +474,149 @@ test("hostScreenSize and hostScreenScale return DPI-aware CSS dimensions on Wind
   assert.ok(size !== null && size[0] > 0 && size[1] > 0, `unexpected hostScreenSize: ${JSON.stringify(size)}`);
   assert.ok(scale !== null && Number.isFinite(scale) && scale > 0, `unexpected hostScreenScale: ${scale}`);
 });
+
+test("buildLaunchArgs wires busPort, busToken, and syncProfile with port bounds validation", () => {
+  const p = new Profile({ navigator: { platform: "Windows" } }, "prof-123");
+  const full = buildLaunchArgs({
+    profile: p,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { busPort: 41234, busToken: "secret-tok", syncProfile: "sync-alias" },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+  });
+  assert.ok(full.includes("--shardx-bus=127.0.0.1:41234"));
+  assert.ok(full.includes("--shardx-bus-token=secret-tok"));
+  assert.ok(full.includes("--shardx-sync-profile=sync-alias"));
+
+  // Empty/omitted busToken and syncProfile fall back to "" and profile.id.
+  const defaults = buildLaunchArgs({
+    profile: p,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { busPort: 65535, syncProfile: "" },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+  });
+  assert.ok(defaults.includes("--shardx-bus=127.0.0.1:65535"));
+  assert.ok(defaults.includes("--shardx-bus-token="));
+  assert.ok(defaults.includes("--shardx-sync-profile=prof-123"));
+
+  // Invalid or out-of-range busPort omits all --shardx-bus* flags.
+  for (const badPort of [0, -1, 65536, 1.5, Number.NaN, undefined]) {
+    const args = buildLaunchArgs({
+      profile: p,
+      fpFile: "/tmp/fp.json",
+      udd: "/tmp/udd",
+      opts: { busPort: badPort, busToken: "tok", syncProfile: "sp" },
+      useRealScreen: false,
+      useRealGpu: false,
+      webrtcMode: "auto",
+    });
+    assert.equal(args.some((a) => a.startsWith("--shardx-bus")), false, String(badPort));
+    assert.equal(args.some((a) => a.startsWith("--shardx-sync-profile")), false, String(badPort));
+  }
+});
+
+test("engineConfig and sanitizeFingerprintConfig parity: media_devices_custom, ui_language, and speech.voices edge cases", () => {
+  const md = { audio_input_count: 2, audio_output_count: 1, video_input_count: 1 };
+
+  // Non-boolean truthy string or false _meta.media_devices_custom must NOT preserve media_devices on same-OS desktop.
+  for (const val of [false, "true", 1, null]) {
+    const out = engineConfig({
+      _meta: { media_devices_custom: val },
+      ui_language: "PROFILE",
+      navigator: { platform: "Win32", language: "en-US" },
+      media_devices: { ...md },
+    }, "Windows");
+    assert.equal("media_devices" in out, false, `val=${String(val)}`);
+    assert.equal("ui_language" in out, false, "case-sensitive ui_language !== 'profile'");
+    assert.equal("_meta" in out, false);
+  }
+
+  // client_hints.mobile: true alone marks mobile and preserves media_devices on any host.
+  const tablet = engineConfig({
+    client_hints: { mobile: true },
+    ui_language: "profile",
+    navigator: { language: "auto" },
+    media_devices: { ...md },
+    speech: { voices: [] },
+  }, "Linux");
+  assert.deepEqual(tablet.media_devices, md);
+  assert.equal(tablet.ui_language, "profile");
+  assert.equal(tablet.navigator.language, "auto");
+  assert.equal(tablet.speech.voices.length, 60);
+  assert.equal(tablet.speech.voices[0].lang, "en-US");
+  assert.equal(tablet.speech.voices[0].is_default, true);
+
+  // Idempotency + legacy BCP-47 + duplicate is_default cleanup via engineConfig.
+  const legacySpeech = {
+    navigator: { platform: "Win32", language: "iw-IL" },
+    speech: {
+      voices: [
+        { name: "Google Deutsch", lang: "de-DE", local_service: false, is_default: true },
+        { name: "Hebrew Voice", lang: "he-IL", local_service: true, is_default: true },
+        { name: "Google US English", lang: "en-US", local_service: false, is_default: false },
+      ],
+    },
+  };
+  const aligned = engineConfig(legacySpeech, "Windows");
+  assert.equal(aligned.speech.voices[0].lang, "he-IL");
+  assert.equal(aligned.speech.voices[0].is_default, true);
+  assert.equal(aligned.speech.voices[1].is_default, false);
+  assert.equal(aligned.speech.voices[2].is_default, false);
+  assert.deepEqual(engineConfig(aligned, "Windows"), aligned);
+});
+
+test("buildLaunchArgs parity across all 7 required flags", () => {
+  const win = new Profile({
+    navigator: { platform: "Windows" },
+    screen: { device_pixel_ratio: 1.25 },
+  }, "prof-r29");
+  const args = buildLaunchArgs({
+    profile: win,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: {
+      busPort: 9123,
+      busToken: "tok-9123",
+      syncProfile: "sync-9123",
+      extraArgs: ["--disable-features=TranslateUI"],
+    },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+    x11: true,
+  });
+  assert.ok(args.includes("--no-first-run"));
+  assert.ok(args.includes("--shardx-bus=127.0.0.1:9123"));
+  assert.ok(args.includes("--shardx-bus-token=tok-9123"));
+  assert.ok(args.includes("--shardx-sync-profile=sync-9123"));
+  assert.ok(args.includes("--force-device-scale-factor=1.25"));
+  assert.ok(args.includes("--ozone-platform=x11"));
+  assert.equal(args.at(-1), "--disable-features=TranslateUI,WebGPUService");
+
+  // extraArgs --ozone-platform overrides x11 default; WebGPU limits skip WebGPUService.
+  const webgpuProf = new Profile({
+    navigator: { platform: "Windows" },
+    webgpu: { limits: { maxBufferSize: 1024 } },
+    screen: { device_pixel_ratio: 2.0 },
+  }, "prof-wgpu");
+  const args2 = buildLaunchArgs({
+    profile: webgpuProf,
+    fpFile: "/tmp/fp.json",
+    udd: "/tmp/udd",
+    opts: { extraArgs: ["--ozone-platform=wayland"] },
+    useRealScreen: false,
+    useRealGpu: false,
+    webrtcMode: "auto",
+    x11: true,
+  });
+  assert.ok(args2.includes("--no-first-run"));
+  assert.ok(args2.includes("--force-device-scale-factor=2"));
+  assert.equal(args2.includes("--ozone-platform=x11"), false);
+  assert.ok(args2.includes("--ozone-platform=wayland"));
+  assert.equal(args2.some((a) => a.includes("WebGPUService")), false);
+});
