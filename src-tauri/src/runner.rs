@@ -4177,7 +4177,7 @@ mod tests {
             "Windows",
             json!({
                 "webgl": { "vendor": "Google Inc. (Intel)", "renderer": "ANGLE (Intel, Iris)", "extensions": ["EXT_float_blend"], "extensions_v2": ["EXT_float_blend"] },
-                "webgpu": { "vendor": "intel", "features": ["shader-f16"], "subgroupMinSize": 0, "subgroupMaxSize": 0 }
+                "webgpu": { "vendor": "intel", "features": ["shader-f16"], "subgroupMinSize": 32, "subgroupMaxSize": 64 }
             }),
         );
         let incompat_nv = mock_library_entry(
