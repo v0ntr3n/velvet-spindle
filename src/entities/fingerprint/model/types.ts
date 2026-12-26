@@ -39,5 +39,7 @@ export type GpuCompat = {
   subgroup_mismatch?: boolean;
   /// Advisory: true when the host's hardware WebGPU vendor differs from the template's GPU vendor.
   vendor_mismatch?: boolean;
+  /// True when the template matches the host's exact WebGPU architecture or exact subgroup size.
+  arch_exact?: boolean;
   profile_renderer: string;
 };
