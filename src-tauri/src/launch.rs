@@ -1801,6 +1801,12 @@ fn primary_language(tag: &str) -> String {
 /// ShardX's `chrome.dll` ignores JSON `is_default` and unconditionally sets
 /// `default = (index == 0)`, so the matched voice is moved to index `0` while
 /// also normalizing `is_default: true` on index `0` and `false` on all others.
+/// When `voices[0]` is `local_service: true` and `voices` also contains
+/// `local_service: false` entries (e.g. macOS/Windows templates), the
+/// locale-matching `local_service: false` voice (`is_default: false`) is also
+/// promoted to the first `local_service: false` slot so hosts that drop
+/// cross-OS `local_service: true` voices still default to the resolved locale
+/// instead of `Google Deutsch [de-DE]`.
 /// Matching precedence: exact case-insensitive BCP-47 locale -> primary language
 /// prefix -> fallback to `en-US` -> fallback to `en-*`.
 /// On Android profiles where `speech.voices` is absent or empty, seeds a
@@ -1873,41 +1879,77 @@ fn align_speech_default_voice(cfg: &mut serde_json::Map<String, serde_json::Valu
         v.get("lang").and_then(|l| l.as_str()).unwrap_or("")
     }
 
-    let target_idx = voices
-        .iter()
-        .position(|v| norm_bcp47(voice_lang(v)) == target_norm)
-        .or_else(|| {
-            voices
-                .iter()
-                .position(|v| primary_language(voice_lang(v)) == target_primary)
-        })
-        .or_else(|| voices.iter().position(|v| norm_bcp47(voice_lang(v)) == "en-us"))
-        .or_else(|| voices.iter().position(|v| primary_language(voice_lang(v)) == "en"));
+    fn is_local_voice(v: &serde_json::Value) -> bool {
+        v.get("local_service").and_then(|b| b.as_bool()) == Some(true)
+    }
 
-    let Some(target_idx) = target_idx else {
+    fn is_remote_voice(v: &serde_json::Value) -> bool {
+        v.get("local_service").and_then(|b| b.as_bool()) == Some(false)
+    }
+
+    fn find_matching_voice(
+        voices: &[serde_json::Value],
+        target_norm: &str,
+        target_primary: &str,
+        predicate: impl Fn(&serde_json::Value) -> bool,
+    ) -> Option<usize> {
+        voices
+            .iter()
+            .position(|v| predicate(v) && norm_bcp47(voice_lang(v)) == target_norm)
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| predicate(v) && primary_language(voice_lang(v)) == target_primary)
+            })
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| predicate(v) && norm_bcp47(voice_lang(v)) == "en-us")
+            })
+            .or_else(|| {
+                voices
+                    .iter()
+                    .position(|v| predicate(v) && primary_language(voice_lang(v)) == "en")
+            })
+    }
+
+    let Some(target_idx) = find_matching_voice(voices, &target_norm, &target_primary, |_| true)
+    else {
         return populated;
     };
 
-    let already_aligned = target_idx == 0
-        && voices
-            .iter()
-            .enumerate()
-            .all(|(i, v)| v.get("is_default").and_then(|d| d.as_bool()) == Some(i == 0));
-    if already_aligned {
-        return populated;
-    }
+    let mut changed = populated;
 
     if target_idx > 0 {
         let matched = voices.remove(target_idx);
         voices.insert(0, matched);
+        changed = true;
+    }
+
+    if is_local_voice(&voices[0]) {
+        if let Some(first_remote) = voices.iter().position(is_remote_voice) {
+            if let Some(remote_idx) =
+                find_matching_voice(voices, &target_norm, &target_primary, is_remote_voice)
+            {
+                if remote_idx > first_remote {
+                    let matched_remote = voices.remove(remote_idx);
+                    voices.insert(first_remote, matched_remote);
+                    changed = true;
+                }
+            }
+        }
     }
 
     for (i, v) in voices.iter_mut().enumerate() {
+        let want = i == 0;
         if let Some(obj) = v.as_object_mut() {
-            obj.insert("is_default".into(), serde_json::Value::Bool(i == 0));
+            if obj.get("is_default").and_then(|d| d.as_bool()) != Some(want) {
+                obj.insert("is_default".into(), serde_json::Value::Bool(want));
+                changed = true;
+            }
         }
     }
-    true
+    changed
 }
 
 /// Version string as numbers, so "4.10.2891.0" sorts above "4.9.9999.0".
@@ -3606,14 +3648,17 @@ mod tests {
         assert_eq!(first_name(&en_au), "Google US English");
         assert_eq!(default_names(&en_au), vec!["Google US English"]);
 
-        // 4. Already aligned exact match at index 0 stays untouched.
+        // 4. Exact local match at index 0 stays at index 0 while remote block promotes en-US fallback ahead of de-DE.
         let mut ru = obj(json!({
             "navigator": { "language": "ru-RU" },
             "speech": { "voices": voices_fixture() }
         }));
-        assert!(!super::align_speech_default_voice(&mut ru));
+        assert!(super::align_speech_default_voice(&mut ru));
         assert_eq!(first_name(&ru), "Microsoft Irina - Russian (Russia)");
         assert_eq!(default_names(&ru), vec!["Microsoft Irina - Russian (Russia)"]);
+        assert_eq!(ru["speech"]["voices"][2]["name"], json!("Google US English"));
+        assert_eq!(ru["speech"]["voices"][2]["is_default"], json!(false));
+        assert!(!super::align_speech_default_voice(&mut ru), "idempotent once both index 0 and remote block aligned");
 
         // 5. Unlisted locale (vi-VN / pl-PL) falls back to en-US at index 0 — never leaves ru-RU/de-DE.
         for unlisted in ["vi-VN", "pl-PL"] {
@@ -3709,6 +3754,54 @@ mod tests {
         }));
         assert!(!super::align_speech_default_voice(&mut desktop_no_speech));
         assert!(desktop_no_speech.get("speech").is_none());
+    }
+
+    #[test]
+    fn macos_local_and_remote_speech_voices_both_align_to_locale_with_idempotency() {
+        let mac_voices = || {
+            json!([
+                { "name": "Samantha", "lang": "en-US", "local_service": true, "is_default": true },
+                { "name": "Karen", "lang": "en-AU", "local_service": true, "is_default": false },
+                { "name": "Thomas", "lang": "fr-FR", "local_service": true, "is_default": false },
+                { "name": "Alva", "lang": "sv-SE", "local_service": true, "is_default": false },
+                { "name": "Google Deutsch", "lang": "de-DE", "local_service": false, "is_default": false },
+                { "name": "Google US English", "lang": "en-US", "local_service": false, "is_default": false },
+                { "name": "Google UK English Female", "lang": "en-GB", "local_service": false, "is_default": false },
+                { "name": "Google français", "lang": "fr-FR", "local_service": false, "is_default": false },
+            ])
+        };
+
+        for (locale, want_local, want_remote) in [
+            ("en-US", "Samantha", "Google US English"),
+            ("fr-FR", "Thomas", "Google français"),
+            ("en-AU", "Karen", "Google US English"),
+            ("sv-SE", "Alva", "Google US English"),
+        ] {
+            let mut mac = obj(json!({
+                "navigator": { "platform": "macOS", "user_agent": MAC_UA, "language": locale },
+                "speech": { "voices": mac_voices() }
+            }));
+            assert!(super::align_speech_default_voice(&mut mac), "{locale}");
+            let voices = mac["speech"]["voices"].as_array().unwrap();
+            assert_eq!(voices[0]["name"], json!(want_local), "{locale} index 0");
+            assert_eq!(voices[0]["local_service"], json!(true), "{locale} index 0 local");
+            assert_eq!(voices[0]["is_default"], json!(true), "{locale} index 0 default");
+
+            let first_remote = voices
+                .iter()
+                .position(|v| v["local_service"] == json!(false))
+                .expect("remote voices present");
+            assert_eq!(first_remote, 4, "{locale} remote block boundary preserved");
+            assert_eq!(voices[first_remote]["name"], json!(want_remote), "{locale} first remote");
+            assert_eq!(voices[first_remote]["is_default"], json!(false), "{locale} remote not default");
+            assert!(
+                voices[1..].iter().all(|v| v["is_default"] == json!(false)),
+                "{locale} only index 0 has is_default: true"
+            );
+
+            // Second call must be a strict no-op (idempotent).
+            assert!(!super::align_speech_default_voice(&mut mac), "{locale} idempotent");
+        }
     }
 
     #[tokio::test]
