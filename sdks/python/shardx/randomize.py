@@ -160,12 +160,33 @@ def _current_version(config: dict) -> str:
                  if isinstance(v, str) and v), "")
 
 
+def normalize_platform(platform: str) -> str:
+    """Normalize `navigator.platform` aliases (e.g. 'Win32', 'MacIntel',
+    'Linux x86_64', 'Linux armv81') to canonical OS names ('Windows', 'macOS',
+    'Linux', 'Android', or ''). Mirrors `os_of` in the launcher."""
+    p = (platform or "").strip().lower()
+    if p.startswith("android") or p.startswith("linux arm"):
+        return "Android"
+    if p.startswith("linux") or p.startswith("x11"):
+        return "Linux"
+    if p.startswith("win"):
+        return "Windows"
+    if p.startswith("mac") or p in ("darwin", "osx"):
+        return "macOS"
+    return ""
+
+
+def _platform_of(config: dict) -> str:
+    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
+    raw = nav.get("platform")
+    return normalize_platform(raw) if isinstance(raw, str) else ""
+
+
 def claims_windows10(config: dict) -> bool:
     """A Windows profile whose version reads as 10; an unreadable one counts as
     11, as in the engine."""
-    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
     major = _major(_current_version(config))
-    return nav.get("platform") == "Windows" and major is not None and major < 13
+    return _platform_of(config) == "Windows" and major is not None and major < 13
 
 
 def drop_windows11_webgpu_features(config: dict) -> bool:
@@ -188,7 +209,7 @@ def randomize_platform_version_for_host(config: dict, host_windows_build: Option
     `host_windows_build` (None for non-Windows hosts). On a Windows 10 host
     (0 < build < 22000), Windows profiles are always clamped to '10.0.0' and
     stripped of `WINDOWS11_WEBGPU_FEATURES`."""
-    platform = ((config.get("navigator") or {}).get("platform") or "")
+    platform = _platform_of(config)
     if platform == "Windows" and is_windows_10_host_build(host_windows_build):
         v = "10.0.0"
     else:
@@ -246,9 +267,8 @@ def settle_platform_version_for_host(config: dict, host_windows_build: Optional[
     `host_windows_build` (None for non-Windows hosts). On a Windows 10 host
     (0 < build < 22000), Windows profiles claiming Windows 11 (major >= 13) are
     clamped to '10.0.0' and stripped of `WINDOWS11_WEBGPU_FEATURES`."""
-    nav = config.get("navigator") if isinstance(config.get("navigator"), dict) else {}
     current = _current_version(config)
-    platform = nav.get("platform")
+    platform = _platform_of(config)
     win10_host = platform == "Windows" and is_windows_10_host_build(host_windows_build)
     if platform == "Windows":
         want = _settled_windows(current)
@@ -265,7 +285,9 @@ def settle_platform_version_for_host(config: dict, host_windows_build: Optional[
         if isinstance(obj, dict) and obj.get("platform_version") != want:
             obj["platform_version"] = want
             changed = True
-    if win10_host and drop_windows11_webgpu_features(config):
+    # Always strip Windows 11-only WebGPU features on any Windows 10 profile
+    # (guards on claims_windows10), regardless of the host OS.
+    if drop_windows11_webgpu_features(config):
         changed = True
     return changed
 
@@ -310,7 +332,7 @@ def randomize_hardware(config: dict, profile_id: Optional[str] = None) -> None:
     from X86_CORES; floor device_memory by core count (>=12 → 16, else 8) and
     cap by `host_ram_bucket_gb()`.
     """
-    platform = ((config.get("navigator") or {}).get("platform") or "")
+    platform = _platform_of(config)
 
     if platform == "macOS":
         key = _mac_hw_key(config, profile_id)
@@ -352,7 +374,7 @@ def randomize_device_claims(config: dict) -> None:
     (#217). A phone keeps its template's values."""
     if _claims_mobile(config):
         return
-    platform = (config.get("navigator") or {}).get("platform") or ""
+    platform = _platform_of(config)
     webgl = config.get("webgl") or {}
     renderer = str(webgl.get("unmasked_renderer") or webgl.get("renderer") or "")
     # Rate of the default output device; uvpa = Windows Hello / Touch ID or

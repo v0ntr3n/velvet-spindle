@@ -1,6 +1,8 @@
-// Mock-WS tests for Node SDK StealthCdp: verifies ONLY Page.enable + DOM.enable
-// are sent (zero Runtime.enable, zero Network.enable), browser vs page endpoints,
-// Target.createTarget fallback, event skipping, and CDP error propagation.
+// Mock-WS tests for Node SDK StealthCdp: verifies ONLY Page.enable is sent on
+// connect (zero persistent DOM.enable, zero Runtime.enable, zero Network.enable),
+// scoped DOM.enable -> query -> DOM.disable (including on error), browser vs
+// page endpoints, Target.createTarget fallback, event skipping, and CDP error
+// propagation.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -120,7 +122,7 @@ async function startMockCdp({ path, existingPage = true, failMethod = null }) {
   };
 }
 
-test("StealthCdp on browser endpoint enables only Page and DOM (never Runtime or Network)", async () => {
+test("StealthCdp on browser endpoint enables only Page persistently and scopes DOM.enable/disable around DOM calls", async () => {
   const mock = await startMockCdp({ path: "/devtools/browser/test" });
   try {
     const cdp = await StealthCdp.connect(mock.url);
@@ -136,9 +138,10 @@ test("StealthCdp on browser endpoint enables only Page and DOM (never Runtime or
       "Target.getTargets",
       "Target.attachToTarget",
       "Page.enable",
-      "DOM.enable",
       "Page.navigate",
+      "DOM.enable",
       "DOM.getDocument",
+      "DOM.disable",
       "Browser.close",
     ]);
     assert.ok(!methods.includes("Runtime.enable"));
@@ -148,7 +151,9 @@ test("StealthCdp on browser endpoint enables only Page and DOM (never Runtime or
     assert.equal(mock.seen[2].sessionId, "S1");
     assert.equal(mock.seen[3].sessionId, "S1");
     assert.equal(mock.seen[4].sessionId, "S1");
-    assert.equal(mock.seen[6].sessionId, null, "Browser.close omits sessionId");
+    assert.equal(mock.seen[5].sessionId, "S1");
+    assert.equal(mock.seen[6].sessionId, "S1");
+    assert.equal(mock.seen[7].sessionId, null, "Browser.close omits sessionId");
   } finally {
     await mock.stop();
   }
@@ -168,7 +173,6 @@ test("StealthCdp creates a target when none exists and surfaces CDP errors", asy
       "Target.createTarget",
       "Target.attachToTarget",
       "Page.enable",
-      "DOM.enable",
       "Motion.createPointer",
       "Browser.close",
     ]);
@@ -177,7 +181,7 @@ test("StealthCdp creates a target when none exists and surfaces CDP errors", asy
   }
 });
 
-test("StealthCdp on page endpoint skips Target.* and enables only Page and DOM", async () => {
+test("StealthCdp on page endpoint skips Target.* and enables only Page on connect", async () => {
   const mock = await startMockCdp({ path: "/devtools/page/test" });
   try {
     const cdp = await StealthCdp.connect(mock.url);
@@ -187,11 +191,43 @@ test("StealthCdp on page endpoint skips Target.* and enables only Page and DOM",
 
     assert.deepEqual(mock.seen.map((s) => s.method), [
       "Page.enable",
-      "DOM.enable",
       "Page.navigate",
       "Browser.close",
     ]);
     assert.ok(mock.seen.every((s) => s.sessionId === null));
+  } finally {
+    await mock.stop();
+  }
+});
+
+test("StealthCdp always calls DOM.disable on DOM error and batches withDom()", async () => {
+  const mock = await startMockCdp({ path: "/devtools/page/dom-err", failMethod: "DOM.querySelector" });
+  try {
+    const cdp = await StealthCdp.connect(mock.url);
+    await assert.rejects(() => cdp.send("DOM.querySelector", { nodeId: 1, selector: "#x" }), /DOM\.querySelector error/);
+
+    // Multi-step withDom shares one DOM.enable/DOM.disable even when second step throws.
+    await assert.rejects(
+      () => cdp.withDom(async (c) => {
+        const doc = await c.send("DOM.getDocument", {});
+        assert.equal(doc.root.nodeId, 1);
+        await c.send("DOM.querySelector", { nodeId: 1, selector: "#x" });
+      }),
+      /DOM\.querySelector error/,
+    );
+    await cdp.close();
+
+    assert.deepEqual(mock.seen.map((s) => s.method), [
+      "Page.enable",
+      "DOM.enable",
+      "DOM.querySelector",
+      "DOM.disable",
+      "DOM.enable",
+      "DOM.getDocument",
+      "DOM.querySelector",
+      "DOM.disable",
+      "Browser.close",
+    ]);
   } finally {
     await mock.stop();
   }

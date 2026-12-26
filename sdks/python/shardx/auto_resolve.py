@@ -7,9 +7,10 @@ icu_locale / geolocation values."""
 from __future__ import annotations
 
 import os
+import re
 import sys
-import time
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Mapping, Optional, Tuple
 
 from .geo import GeoInfo, geo_check_via
 from .languages import accept_language_header, chrome_languages
@@ -108,11 +109,240 @@ def has_auto_fields(cfg: dict) -> bool:
     return False
 
 
+_IANA_TZ_RE = re.compile(r"^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)$", re.ASCII)
+
+
+def _is_valid_iana_tz(tz: str) -> bool:
+    t = (tz or "").strip()
+    return bool(t and len(t) <= 64 and t.lower() != "auto" and ".." not in t and _IANA_TZ_RE.match(t))
+
+
+# Unicode CLDR windowsZones.xml mapping: Windows TimeZoneKeyName -> default ("001") IANA TZ.
+_WINDOWS_TZ_TO_IANA: dict[str, str] = {
+    "AUS Central Standard Time": "Australia/Darwin",
+    "AUS Eastern Standard Time": "Australia/Sydney",
+    "Afghanistan Standard Time": "Asia/Kabul",
+    "Alaskan Standard Time": "America/Anchorage",
+    "Aleutian Standard Time": "America/Adak",
+    "Altai Standard Time": "Asia/Barnaul",
+    "Arab Standard Time": "Asia/Riyadh",
+    "Arabian Standard Time": "Asia/Dubai",
+    "Arabic Standard Time": "Asia/Baghdad",
+    "Argentina Standard Time": "America/Argentina/Buenos_Aires",
+    "Astrakhan Standard Time": "Europe/Astrakhan",
+    "Atlantic Standard Time": "America/Halifax",
+    "Aus Central W. Standard Time": "Australia/Eucla",
+    "Azerbaijan Standard Time": "Asia/Baku",
+    "Azores Standard Time": "Atlantic/Azores",
+    "Bahia Standard Time": "America/Bahia",
+    "Bangladesh Standard Time": "Asia/Dhaka",
+    "Belarus Standard Time": "Europe/Minsk",
+    "Bougainville Standard Time": "Pacific/Bougainville",
+    "Canada Central Standard Time": "America/Regina",
+    "Cape Verde Standard Time": "Atlantic/Cape_Verde",
+    "Caucasus Standard Time": "Asia/Yerevan",
+    "Cen. Australia Standard Time": "Australia/Adelaide",
+    "Central America Standard Time": "America/Guatemala",
+    "Central Asia Standard Time": "Asia/Bishkek",
+    "Central Brazilian Standard Time": "America/Cuiaba",
+    "Central Europe Standard Time": "Europe/Budapest",
+    "Central European Standard Time": "Europe/Warsaw",
+    "Central Pacific Standard Time": "Pacific/Guadalcanal",
+    "Central Standard Time": "America/Chicago",
+    "Central Standard Time (Mexico)": "America/Mexico_City",
+    "Chatham Islands Standard Time": "Pacific/Chatham",
+    "China Standard Time": "Asia/Shanghai",
+    "Cuba Standard Time": "America/Havana",
+    "Dateline Standard Time": "Etc/GMT+12",
+    "E. Africa Standard Time": "Africa/Nairobi",
+    "E. Australia Standard Time": "Australia/Brisbane",
+    "E. Europe Standard Time": "Europe/Chisinau",
+    "E. South America Standard Time": "America/Sao_Paulo",
+    "Easter Island Standard Time": "Pacific/Easter",
+    "Eastern Standard Time": "America/New_York",
+    "Eastern Standard Time (Mexico)": "America/Cancun",
+    "Egypt Standard Time": "Africa/Cairo",
+    "Ekaterinburg Standard Time": "Asia/Yekaterinburg",
+    "FLE Standard Time": "Europe/Kyiv",
+    "Fiji Standard Time": "Pacific/Fiji",
+    "GMT Standard Time": "Europe/London",
+    "GTB Standard Time": "Europe/Bucharest",
+    "Georgian Standard Time": "Asia/Tbilisi",
+    "Greenland Standard Time": "America/Nuuk",
+    "Greenwich Standard Time": "Atlantic/Reykjavik",
+    "Haiti Standard Time": "America/Port-au-Prince",
+    "Hawaiian Standard Time": "Pacific/Honolulu",
+    "India Standard Time": "Asia/Kolkata",
+    "Iran Standard Time": "Asia/Tehran",
+    "Israel Standard Time": "Asia/Jerusalem",
+    "Jordan Standard Time": "Asia/Amman",
+    "Kaliningrad Standard Time": "Europe/Kaliningrad",
+    "Korea Standard Time": "Asia/Seoul",
+    "Libya Standard Time": "Africa/Tripoli",
+    "Line Islands Standard Time": "Pacific/Kiritimati",
+    "Lord Howe Standard Time": "Australia/Lord_Howe",
+    "Magadan Standard Time": "Asia/Magadan",
+    "Magallanes Standard Time": "America/Punta_Arenas",
+    "Marquesas Standard Time": "Pacific/Marquesas",
+    "Mauritius Standard Time": "Indian/Mauritius",
+    "Middle East Standard Time": "Asia/Beirut",
+    "Montevideo Standard Time": "America/Montevideo",
+    "Morocco Standard Time": "Africa/Casablanca",
+    "Mountain Standard Time": "America/Denver",
+    "Mountain Standard Time (Mexico)": "America/Mazatlan",
+    "Myanmar Standard Time": "Asia/Yangon",
+    "N. Central Asia Standard Time": "Asia/Novosibirsk",
+    "Namibia Standard Time": "Africa/Windhoek",
+    "Nepal Standard Time": "Asia/Kathmandu",
+    "New Zealand Standard Time": "Pacific/Auckland",
+    "Newfoundland Standard Time": "America/St_Johns",
+    "Norfolk Standard Time": "Pacific/Norfolk",
+    "North Asia East Standard Time": "Asia/Irkutsk",
+    "North Asia Standard Time": "Asia/Krasnoyarsk",
+    "North Korea Standard Time": "Asia/Pyongyang",
+    "Omsk Standard Time": "Asia/Omsk",
+    "Pacific SA Standard Time": "America/Santiago",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "Pacific Standard Time (Mexico)": "America/Tijuana",
+    "Pakistan Standard Time": "Asia/Karachi",
+    "Paraguay Standard Time": "America/Asuncion",
+    "Qyzylorda Standard Time": "Asia/Qyzylorda",
+    "Romance Standard Time": "Europe/Paris",
+    "Russia Time Zone 10": "Asia/Srednekolymsk",
+    "Russia Time Zone 11": "Asia/Kamchatka",
+    "Russia Time Zone 3": "Europe/Samara",
+    "Russian Standard Time": "Europe/Moscow",
+    "SA Eastern Standard Time": "America/Cayenne",
+    "SA Pacific Standard Time": "America/Bogota",
+    "SA Western Standard Time": "America/La_Paz",
+    "SE Asia Standard Time": "Asia/Bangkok",
+    "Saint Pierre Standard Time": "America/Miquelon",
+    "Sakhalin Standard Time": "Asia/Sakhalin",
+    "Samoa Standard Time": "Pacific/Apia",
+    "Sao Tome Standard Time": "Africa/Sao_Tome",
+    "Saratov Standard Time": "Europe/Saratov",
+    "Singapore Standard Time": "Asia/Singapore",
+    "South Africa Standard Time": "Africa/Johannesburg",
+    "South Sudan Standard Time": "Africa/Juba",
+    "Sri Lanka Standard Time": "Asia/Colombo",
+    "Sudan Standard Time": "Africa/Khartoum",
+    "Syria Standard Time": "Asia/Damascus",
+    "Taipei Standard Time": "Asia/Taipei",
+    "Tasmania Standard Time": "Australia/Hobart",
+    "Tocantins Standard Time": "America/Araguaina",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "Tomsk Standard Time": "Asia/Tomsk",
+    "Tonga Standard Time": "Pacific/Tongatapu",
+    "Transbaikal Standard Time": "Asia/Chita",
+    "Turkey Standard Time": "Europe/Istanbul",
+    "Turks And Caicos Standard Time": "America/Grand_Turk",
+    "US Eastern Standard Time": "America/Indiana/Indianapolis",
+    "US Mountain Standard Time": "America/Phoenix",
+    "UTC": "UTC",
+    "UTC+12": "Etc/GMT-12",
+    "UTC+13": "Etc/GMT-13",
+    "UTC-02": "Etc/GMT+2",
+    "UTC-08": "Etc/GMT+8",
+    "UTC-09": "Etc/GMT+9",
+    "UTC-11": "Etc/GMT+11",
+    "Ulaanbaatar Standard Time": "Asia/Ulaanbaatar",
+    "Venezuela Standard Time": "America/Caracas",
+    "Vladivostok Standard Time": "Asia/Vladivostok",
+    "Volgograd Standard Time": "Europe/Volgograd",
+    "W. Australia Standard Time": "Australia/Perth",
+    "W. Central Africa Standard Time": "Africa/Lagos",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "W. Mongolia Standard Time": "Asia/Hovd",
+    "West Asia Standard Time": "Asia/Tashkent",
+    "West Bank Standard Time": "Asia/Hebron",
+    "West Pacific Standard Time": "Pacific/Port_Moresby",
+    "Yakutsk Standard Time": "Asia/Yakutsk",
+    "Yukon Standard Time": "America/Whitehorse",
+}
+
+_WINDOWS_TZ_TERRITORY_OVERRIDES: dict[tuple[str, str], str] = {
+    ("SE Asia Standard Time", "VN"): "Asia/Ho_Chi_Minh",
+    ("SE Asia Standard Time", "ID"): "Asia/Jakarta",
+    ("SE Asia Standard Time", "KH"): "Asia/Phnom_Penh",
+    ("SE Asia Standard Time", "LA"): "Asia/Vientiane",
+    ("China Standard Time", "HK"): "Asia/Hong_Kong",
+    ("China Standard Time", "MO"): "Asia/Macau",
+    ("Singapore Standard Time", "MY"): "Asia/Kuala_Lumpur",
+    ("Singapore Standard Time", "PH"): "Asia/Manila",
+    ("Eastern Standard Time", "CA"): "America/Toronto",
+    ("Pacific Standard Time", "CA"): "America/Vancouver",
+    ("Central Standard Time", "CA"): "America/Winnipeg",
+    ("Mountain Standard Time", "CA"): "America/Edmonton",
+    ("W. Europe Standard Time", "NL"): "Europe/Amsterdam",
+    ("W. Europe Standard Time", "AT"): "Europe/Vienna",
+    ("W. Europe Standard Time", "CH"): "Europe/Zurich",
+    ("W. Europe Standard Time", "IT"): "Europe/Rome",
+    ("W. Europe Standard Time", "SE"): "Europe/Stockholm",
+    ("W. Europe Standard Time", "NO"): "Europe/Oslo",
+    ("Romance Standard Time", "ES"): "Europe/Madrid",
+    ("Romance Standard Time", "BE"): "Europe/Brussels",
+    ("Romance Standard Time", "DK"): "Europe/Copenhagen",
+    ("Central Europe Standard Time", "CZ"): "Europe/Prague",
+    ("Central Europe Standard Time", "SK"): "Europe/Bratislava",
+    ("Central Europe Standard Time", "RS"): "Europe/Belgrade",
+    ("Central Europe Standard Time", "SI"): "Europe/Ljubljana",
+    ("Central European Standard Time", "HR"): "Europe/Zagreb",
+    ("FLE Standard Time", "FI"): "Europe/Helsinki",
+    ("FLE Standard Time", "BG"): "Europe/Sofia",
+    ("FLE Standard Time", "EE"): "Europe/Tallinn",
+    ("FLE Standard Time", "LV"): "Europe/Riga",
+    ("FLE Standard Time", "LT"): "Europe/Vilnius",
+    ("GTB Standard Time", "GR"): "Europe/Athens",
+    ("GMT Standard Time", "PT"): "Europe/Lisbon",
+    ("GMT Standard Time", "IE"): "Europe/Dublin",
+}
+
+
+def windows_tz_to_iana(win_tz: str, country: Optional[str] = None) -> Optional[str]:
+    """Map a Windows `TimeZoneKeyName` (e.g. 'SE Asia Standard Time') to a valid IANA zone."""
+    key = (win_tz or "").strip()
+    if not key:
+        return None
+    if _is_valid_iana_tz(key):
+        return key
+    if country:
+        hit = _WINDOWS_TZ_TERRITORY_OVERRIDES.get((key, country.strip().upper()))
+        if hit:
+            return hit
+    return _WINDOWS_TZ_TO_IANA.get(key)
+
+
+def _windows_host_timezone() -> Optional[str]:
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+        ) as k:
+            tz_key, _ = winreg.QueryValueEx(k, "TimeZoneKeyName")
+        country: Optional[str] = None
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Control Panel\International\Geo",
+            ) as gk:
+                geo_name, _ = winreg.QueryValueEx(gk, "Name")
+                if isinstance(geo_name, str) and geo_name.strip():
+                    country = geo_name.strip()
+        except OSError:
+            pass
+        if isinstance(tz_key, str):
+            return windows_tz_to_iana(tz_key, country)
+    except Exception:
+        pass
+    return None
+
+
 def _host_timezone() -> Optional[str]:
-    # `time.tzname` is a tuple like ("EST", "EDT"). The launcher prefers an
-    # IANA name; we use $TZ if it looks like one.
     tz = os.environ.get("TZ", "").strip()
-    if tz and "/" in tz:
+    if tz and _is_valid_iana_tz(tz):
         return tz
     # /etc/localtime symlink on Unix.
     try:
@@ -120,29 +350,192 @@ def _host_timezone() -> Optional[str]:
         for prefix in ("/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"):
             i = target.find(prefix)
             if i >= 0:
-                return target[i + len(prefix):]
+                candidate = target[i + len(prefix):].strip()
+                if _is_valid_iana_tz(candidate):
+                    return candidate
     except OSError:
         pass
-    # Fallback to short name from time.tzname (not IANA, but the launcher
-    # also surfaces non-IANA values here).
+    # /etc/timezone on Debian/Ubuntu.
     try:
-        names = time.tzname
-        if names and names[0]:
-            return names[0]
-    except Exception:
+        etc_tz = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        if _is_valid_iana_tz(etc_tz):
+            return etc_tz
+    except OSError:
         pass
+    # Windows: map registry TimeZoneKeyName via CLDR table (never raw time.tzname).
+    win_iana = _windows_host_timezone()
+    if win_iana and _is_valid_iana_tz(win_iana):
+        return win_iana
+    return None
+
+
+def host_locale_from(env: Mapping[str, str]) -> Optional[str]:
+    """Extract BCP-47 locale using POSIX precedence ($LC_ALL > $LC_MESSAGES > $LANG),
+    stripping `.charset` and `@modifier` (e.g. 'sr_RS@latin' -> 'sr-RS')."""
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = env.get(var, "")
+        if not v:
+            continue
+        stripped = v.split(".", 1)[0].split("@", 1)[0].strip().replace("_", "-")
+        if "-" in stripped:
+            return stripped
     return None
 
 
 def _host_locale() -> str:
-    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
-        v = os.environ.get(var, "")
-        if not v:
+    return host_locale_from(os.environ) or "en-US"
+
+
+def _norm_bcp47(tag: str) -> str:
+    return tag.strip().replace("_", "-").lower()
+
+
+def _primary_language(tag: str) -> str:
+    return _norm_bcp47(tag).split("-", 1)[0]
+
+
+def _claims_mobile(cfg: dict) -> bool:
+    ch = cfg.get("client_hints") if isinstance(cfg.get("client_hints"), dict) else {}
+    if ch.get("mobile") is True:
+        return True
+    if str(ch.get("platform") or "").lower().startswith("android"):
+        return True
+    nav = cfg.get("navigator") if isinstance(cfg.get("navigator"), dict) else {}
+    return "android" in str(nav.get("user_agent") or "").lower()
+
+
+_ANDROID_VOICE_DISPLAY: dict[str, str] = {
+    "en-us": "English United States",
+    "en-gb": "English United Kingdom",
+    "en-au": "English Australia",
+    "en-ca": "English Canada",
+    "en-in": "English India",
+    "de-de": "German Germany",
+    "de-at": "German Austria",
+    "de-ch": "German Switzerland",
+    "fr-fr": "French France",
+    "fr-ca": "French Canada",
+    "es-es": "Spanish Spain",
+    "es-419": "Spanish United States",
+    "it-it": "Italian Italy",
+    "nl-nl": "Dutch Netherlands",
+    "pl-pl": "Polish Poland",
+    "pt-br": "Portuguese Brazil",
+    "pt-pt": "Portuguese Portugal",
+    "ru-ru": "Russian Russia",
+    "uk-ua": "Ukrainian Ukraine",
+    "tr-tr": "Turkish Turkey",
+    "vi-vn": "Vietnamese Vietnam",
+    "th-th": "Thai Thailand",
+    "id-id": "Indonesian Indonesia",
+    "ms-my": "Malay Malaysia",
+    "fil-ph": "Filipino Philippines",
+    "ja-jp": "Japanese Japan",
+    "ko-kr": "Korean South Korea",
+    "zh-cn": "Chinese China",
+    "zh-tw": "Chinese Taiwan",
+    "zh-hk": "Chinese Hong Kong",
+    "ar": "Arabic",
+    "hi-in": "Hindi India",
+    "sv-se": "Swedish Sweden",
+    "nb-no": "Norwegian Norway",
+    "da-dk": "Danish Denmark",
+    "fi-fi": "Finnish Finland",
+    "cs-cz": "Czech Czechia",
+    "ro-ro": "Romanian Romania",
+    "hu-hu": "Hungarian Hungary",
+    "el-gr": "Greek Greece",
+    "he-il": "Hebrew Israel",
+}
+
+_ANDROID_SECONDARY_VOICES: tuple[tuple[str, str], ...] = (
+    ("en-US", "English United States"),
+    ("en-GB", "English United Kingdom"),
+    ("de-DE", "German Germany"),
+    ("fr-FR", "French France"),
+    ("es-ES", "Spanish Spain"),
+)
+
+
+def _build_android_voices(locale: str) -> list[dict]:
+    norm = _norm_bcp47(locale)
+    name = _ANDROID_VOICE_DISPLAY.get(norm, f"Android Speech ({locale})")
+    voices: list[dict] = [
+        {"name": name, "lang": locale, "local_service": True, "is_default": True},
+    ]
+    for lang, label in _ANDROID_SECONDARY_VOICES:
+        if _norm_bcp47(lang) == norm:
             continue
-        stripped = v.split(".", 1)[0].replace("_", "-")
-        if "-" in stripped:
-            return stripped
-    return "en-US"
+        voices.append({"name": label, "lang": lang, "local_service": True, "is_default": False})
+    return voices
+
+
+def align_speech_default_voice(cfg: dict) -> bool:
+    """Align `speech.voices` with `navigator.language`:
+    - Reorders the matched voice to **index 0** (ShardX `chrome.dll` ignores
+      JSON `is_default` and unconditionally sets `default = (index == 0)`) and
+      updates `is_default` (`True` at index 0, `False` on others).
+    - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
+      `en-US` -> any `en-*`.
+    - On Android / mobile profiles where `speech.voices` is absent or empty,
+      populates a locale-matched `speech.voices` list so the engine never falls
+      back to its alphabetical `as_IN` default."""
+    nav = cfg.get("navigator") if isinstance(cfg.get("navigator"), dict) else {}
+    raw_lang = nav.get("language")
+    if not isinstance(raw_lang, str):
+        return False
+    locale = raw_lang.strip()
+    if not locale or locale.lower() == "auto":
+        return False
+    target_norm = _norm_bcp47(locale)
+    target_primary = _primary_language(locale)
+    if not target_primary:
+        return False
+
+    speech = cfg.get("speech")
+    voices = speech.get("voices") if isinstance(speech, dict) and isinstance(speech.get("voices"), list) else None
+
+    if not voices:
+        if not _claims_mobile(cfg):
+            return False
+        if not isinstance(speech, dict):
+            speech = {}
+            cfg["speech"] = speech
+        speech["voices"] = _build_android_voices(locale)
+        return True
+
+    def voice_lang(v: object) -> str:
+        if not isinstance(v, dict):
+            return ""
+        val = v.get("lang")
+        return val if isinstance(val, str) else ""
+
+    target_idx = next((i for i, v in enumerate(voices) if _norm_bcp47(voice_lang(v)) == target_norm), None)
+    if target_idx is None:
+        target_idx = next((i for i, v in enumerate(voices) if _primary_language(voice_lang(v)) == target_primary), None)
+    if target_idx is None:
+        target_idx = next((i for i, v in enumerate(voices) if _norm_bcp47(voice_lang(v)) == "en-us"), None)
+    if target_idx is None:
+        target_idx = next((i for i, v in enumerate(voices) if _primary_language(voice_lang(v)) == "en"), None)
+    if target_idx is None:
+        return False
+
+    already_aligned = (
+        target_idx == 0
+        and isinstance(voices[0], dict)
+        and voices[0].get("is_default") is True
+        and all(not (isinstance(v, dict) and v.get("is_default") is True) for v in voices[1:])
+    )
+    if already_aligned:
+        return False
+
+    if target_idx != 0:
+        picked = voices.pop(target_idx)
+        voices.insert(0, picked)
+    for i, v in enumerate(voices):
+        if isinstance(v, dict):
+            v["is_default"] = (i == 0)
+    return True
 
 
 def resolve_auto_fields(
@@ -159,6 +552,7 @@ def resolve_auto_fields(
     geo_dict  = cfg.get("geolocation") or {}
     want_geo  = isinstance(geo_dict, dict) and geo_dict.get("mode") == "auto"
     if not (want_tz or want_lang or want_geo):
+        align_speech_default_voice(cfg)
         return None
 
     lookup = geo_lookup or geo_check_via
@@ -206,6 +600,8 @@ def resolve_auto_fields(
         nav["languages"] = languages
         # Always overwrite — matches launch.rs (even hardcoded values are replaced).
         cfg["icu_locale"] = resolved_locale
+
+    align_speech_default_voice(cfg)
 
     if want_geo:
         if lat is not None and lng is not None:

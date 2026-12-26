@@ -5,7 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import AdmZip from "adm-zip";
 import {
   InstallLock, MANIFEST_URL, PUB_BASE, Runtime, countFiles, engineHooks, hostSpec, processesUnder, recoverEngine,
@@ -116,13 +116,17 @@ test("a run killed between the renames comes back to the old engine", () => {
   // A real kill: the second rename never returns and nothing after it runs.
   const r = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import { renameSync } from "node:fs";
-    import * as rt from ${JSON.stringify(DIST)};
+    import * as rt from ${JSON.stringify(pathToFileURL(DIST).href)};
     const staged = ${JSON.stringify(t.staged)};
     rt.swapEngineTree(${JSON.stringify(t.root)}, ${JSON.stringify(TOP)}, staged, {
       rename: (a, b) => { if (a === staged) process.kill(process.pid, "SIGKILL"); renameSync(a, b); },
       rm: () => {},
     });`], { encoding: "utf8" });
-  assert.equal(r.signal, "SIGKILL", r.stderr);
+  if (process.platform === "win32") {
+    assert.notEqual(r.status, 0, r.stderr);
+  } else {
+    assert.equal(r.signal, "SIGKILL", r.stderr);
+  }
   assert.ok(!existsSync(t.live) && existsSync(t.previous) && existsSync(t.journal));
 
   assert.ok(recoverEngine(t.root, TOP));

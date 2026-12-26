@@ -1,7 +1,8 @@
-"""Mock-WS tests for Python SDK StealthCdp: verifies ONLY Page.enable + DOM.enable
-are sent (zero Runtime.enable, zero Network.enable), browser vs page endpoints,
-Target.createTarget fallback, fragmented + >126-byte frames, Ping/Pong, event
-skipping, CDP error propagation, and context manager cleanup.
+"""Mock-WS tests for Python SDK StealthCdp: verifies ONLY Page.enable is sent on
+connect (zero persistent DOM.enable, zero Runtime.enable, zero Network.enable),
+scoped DOM.enable -> query -> DOM.disable (including on error), browser vs page
+endpoints, Target.createTarget fallback, fragmented + >126-byte frames,
+Ping/Pong, event skipping, CDP error propagation, and context manager cleanup.
 
 Run: python3 -m unittest discover -s sdks/python/tests -p 'test_stealth_cdp.py' -v."""
 import base64
@@ -166,7 +167,7 @@ class _MockCdpServer:
 
 
 class StealthCdpTest(unittest.TestCase):
-    def test_browser_endpoint_enables_only_page_and_dom_never_runtime_or_network(self):
+    def test_browser_endpoint_enables_only_page_persistently_and_scopes_dom(self):
         srv = _MockCdpServer("/devtools/browser/test", send_ping=True)
         try:
             with StealthCdp.connect(srv.url) as cdp:
@@ -184,9 +185,10 @@ class StealthCdpTest(unittest.TestCase):
             "Target.getTargets",
             "Target.attachToTarget",
             "Page.enable",
-            "DOM.enable",
             "Page.navigate",
+            "DOM.enable",
             "DOM.getDocument",
+            "DOM.disable",
             "Browser.close",
         ])
         self.assertNotIn("Runtime.enable", methods)
@@ -196,7 +198,9 @@ class StealthCdpTest(unittest.TestCase):
         self.assertEqual(srv.seen[2][1], "S1")
         self.assertEqual(srv.seen[3][1], "S1")
         self.assertEqual(srv.seen[4][1], "S1")
-        self.assertIsNone(srv.seen[6][1], "Browser.close omits sessionId")
+        self.assertEqual(srv.seen[5][1], "S1")
+        self.assertEqual(srv.seen[6][1], "S1")
+        self.assertIsNone(srv.seen[7][1], "Browser.close omits sessionId")
         self.assertEqual(srv.pongs, [b"hi"])
 
     def test_creates_target_when_missing_and_raises_on_cdp_error(self):
@@ -215,12 +219,11 @@ class StealthCdpTest(unittest.TestCase):
             "Target.createTarget",
             "Target.attachToTarget",
             "Page.enable",
-            "DOM.enable",
             "Motion.createPointer",
             "Browser.close",
         ])
 
-    def test_page_endpoint_skips_target_and_enables_only_page_and_dom(self):
+    def test_page_endpoint_skips_target_and_enables_only_page_on_connect(self):
         srv = _MockCdpServer("/devtools/page/test")
         try:
             with StealthCdp.connect(srv.url) as cdp:
@@ -231,11 +234,36 @@ class StealthCdpTest(unittest.TestCase):
 
         self.assertEqual([m for m, _ in srv.seen], [
             "Page.enable",
-            "DOM.enable",
             "Page.navigate",
             "Browser.close",
         ])
         self.assertTrue(all(sid is None for _, sid in srv.seen))
+
+    def test_dom_disable_always_runs_on_error_and_batches_dom_context(self):
+        srv = _MockCdpServer("/devtools/page/dom-err", fail_method="DOM.querySelector")
+        try:
+            with StealthCdp.connect(srv.url) as cdp:
+                with self.assertRaisesRegex(RuntimeError, r"DOM\.querySelector error"):
+                    cdp.send("DOM.querySelector", {"nodeId": 1, "selector": "#x"})
+                with self.assertRaisesRegex(RuntimeError, r"DOM\.querySelector error"):
+                    with cdp.dom():
+                        doc = cdp.send("DOM.getDocument", {})
+                        self.assertEqual(doc["root"]["nodeId"], 1)
+                        cdp.send("DOM.querySelector", {"nodeId": 1, "selector": "#x"})
+        finally:
+            srv.join()
+
+        self.assertEqual([m for m, _ in srv.seen], [
+            "Page.enable",
+            "DOM.enable",
+            "DOM.querySelector",
+            "DOM.disable",
+            "DOM.enable",
+            "DOM.getDocument",
+            "DOM.querySelector",
+            "DOM.disable",
+            "Browser.close",
+        ])
 
 
 if __name__ == "__main__":

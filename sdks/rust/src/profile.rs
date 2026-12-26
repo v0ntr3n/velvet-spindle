@@ -225,16 +225,22 @@ impl FingerprintLibrary {
         ids
     }
 
-    /// Ids whose `navigator.platform` contains `platform` (case-insensitive).
+    /// Ids whose normalized OS matches `platform` or `navigator.platform` contains `platform` (case-insensitive).
     pub fn filter(&self, platform: Option<&str>) -> Vec<String> {
         let needle = platform.map(|p| p.to_lowercase());
+        let want_norm = platform.map(crate::randomize::normalize_platform).unwrap_or("");
         self.ids()
             .into_iter()
             .filter(|id| match &needle {
                 None => true,
                 Some(n) => self
                     .load(id)
-                    .map(|p| p.platform().to_lowercase().contains(n))
+                    .map(|p| {
+                        let plat = p.platform();
+                        let got_norm = crate::randomize::normalize_platform(&plat);
+                        (!want_norm.is_empty() && want_norm == got_norm)
+                            || plat.to_lowercase().contains(n)
+                    })
                     .unwrap_or(false),
             })
             .collect()

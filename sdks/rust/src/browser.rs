@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::auto_resolve::{has_auto_fields, resolve_auto_fields};
+use crate::auto_resolve::{align_speech_default_voice, has_auto_fields, resolve_auto_fields};
 use crate::geo::{geo_check_via, GeoInfo};
 use crate::profile::{apply_real_gpu, user_data_dir, Profile};
 use crate::proxy::{parse_proxy, probe_proxy, proxy_tls_args, proxy_to_arg_tls, ParsedProxy, UdpReach};
-use crate::runtime::Runtime;
+use crate::runtime::{default_launcher_config_dir, Runtime};
 use crate::screen::{apply_screen_strategy, default_screen_mode_for, real_screen_window_size, ScreenStrategy};
 
 /// Whether `tz` is a valid concrete IANA timezone safe for child process `TZ` env.
@@ -122,6 +122,129 @@ fn apply_noise_seeds(config: &mut serde_json::Value, id: &str) {
     }
 }
 
+/// The profile config as the engine reads it, mirroring `engine_config()` in
+/// `src-tauri/src/launch.rs`: strips `_meta`, and strips `ui_language` unless
+/// explicitly `"profile"`. Returns a cloned `Value` without mutating `config`.
+pub fn engine_config(config: &serde_json::Value) -> serde_json::Value {
+    let mut raw = config.clone();
+    if let Some(obj) = raw.as_object_mut() {
+        obj.remove("_meta");
+        if obj.get("ui_language").and_then(|v| v.as_str()) != Some("profile") {
+            obj.remove("ui_language");
+        }
+    }
+    raw
+}
+
+/// Chromium/Dawn GPU shader cache directories relative to `<udd>`, matching `gpu_caps.rs`.
+pub const SHADER_CACHE_SUBDIRS: &[&str] = &[
+    "GPUPersistentCache",
+    "Default/DawnWebGPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/GPUCache",
+];
+
+pub const SHADER_CACHE_META_FILE: &str = "meta.json";
+
+fn is_os_litter(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy();
+    n.starts_with("._") || matches!(n.as_ref(), ".DS_Store" | "Thumbs.db" | "desktop.ini")
+}
+
+fn copy_shader_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        if is_os_litter(&entry.file_name()) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            copy_shader_tree(&from, &to)?;
+        } else if ty.is_symlink() {
+            let target = std::fs::read_link(&from)?;
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                from.parent().unwrap_or(src).join(target)
+            };
+            if resolved.is_dir() {
+                copy_shader_tree(&resolved, &to)?;
+            } else if resolved.is_file() {
+                std::fs::copy(&resolved, &to)?;
+            }
+        } else if ty.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Seed missing GPU/Dawn shader cache subdirs from `cache_dir` into `<udd>`
+/// when `meta.json` matches `(engine_version, engine_build)`. Never overwrites
+/// existing subdirs in `<udd>`. Returns the count of subdirs seeded (fail-soft).
+pub fn prewarm_gpu_shader_cache_from(
+    cache_dir: &Path,
+    udd: &Path,
+    engine_version: &str,
+    engine_build: &str,
+) -> usize {
+    if !cache_dir.is_dir() {
+        return 0;
+    }
+    let Ok(meta_text) = std::fs::read_to_string(cache_dir.join(SHADER_CACHE_META_FILE)) else {
+        return 0;
+    };
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_text) else {
+        return 0;
+    };
+    let meta_ver = meta.get("engine_version").and_then(|v| v.as_str()).unwrap_or("");
+    let meta_build = meta.get("engine_build").and_then(|v| v.as_str()).unwrap_or("");
+    if meta_ver != engine_version || meta_build != engine_build {
+        return 0;
+    }
+    let mut seeded = 0usize;
+    for rel in SHADER_CACHE_SUBDIRS {
+        let src = rel.split('/').fold(cache_dir.to_path_buf(), |p, seg| p.join(seg));
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = rel.split('/').fold(udd.to_path_buf(), |p, seg| p.join(seg));
+        if dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        if copy_shader_tree(&src, &dst).is_ok() {
+            seeded += 1;
+        } else {
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+    seeded
+}
+
+/// Fail-soft pre-warm from the first matching GPU shader cache dir.
+pub fn prewarm_gpu_shader_cache(
+    udd: &Path,
+    engine_version: &str,
+    engine_build: &str,
+    cache_dirs: &[PathBuf],
+) -> usize {
+    for dir in cache_dirs {
+        let n = prewarm_gpu_shader_cache_from(dir, udd, engine_version, engine_build);
+        if n > 0 {
+            return n;
+        }
+    }
+    0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum WebRtcMode {
     #[default]
@@ -130,7 +253,6 @@ pub enum WebRtcMode {
     TcpOnly,
 }
 
-#[derive(Default)]
 pub struct LaunchOptions {
     pub proxy: Option<String>,
     pub cdp: bool,
@@ -163,8 +285,45 @@ pub struct LaunchOptions {
     pub android_media: bool,
     /// No profile name in the address bar and the window title.
     pub hide_profile_name: bool,
+    /// Virtual camera switch (`--shardx-camera`). Enabled by default matching the launcher; set `false` (or `.camera(false)`) to opt out.
+    pub camera: bool,
     /// Pass through the host's real GPU (strip spoofed webgl/webgpu and keep WebGPU enabled).
     pub real_gpu: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            cdp: false,
+            headless: false,
+            light: false,
+            lean: false,
+            extra_args: Vec::new(),
+            env: Vec::new(),
+            webrtc: None,
+            webrtc_public_ip: None,
+            quic: None,
+            proxy_tls: None,
+            screen_mode: None,
+            probe_timeout_ms: None,
+            user_data_dir: None,
+            platform: None,
+            randomize: false,
+            android_media: false,
+            hide_profile_name: false,
+            camera: true,
+            real_gpu: false,
+        }
+    }
+}
+
+impl LaunchOptions {
+    /// Enable or disable the virtual camera switch (`--shardx-camera`, enabled by default).
+    pub fn camera(mut self, enabled: bool) -> Self {
+        self.camera = enabled;
+        self
+    }
 }
 
 /// Inputs to the pure [`build_launch_args`] command-line builder.
@@ -183,6 +342,26 @@ pub struct BuildLaunchArgsInput<'a> {
     pub x11: bool,
 }
 
+/// Merge a feature into the final `--disable-features=...` switch so operator
+/// `extra_args` cannot clobber `--disable-features=WebGPUService` (Chromium
+/// honors only the last `--disable-features` flag).
+fn merge_disable_feature(argv: &mut Vec<String>, feature: &str) {
+    const PREFIX: &str = "--disable-features=";
+    if let Some(arg) = argv.iter_mut().rev().find(|a| a.starts_with(PREFIX)) {
+        let mut features: Vec<&str> = arg[PREFIX.len()..]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !features.contains(&feature) {
+            features.push(feature);
+        }
+        *arg = format!("{PREFIX}{}", features.join(","));
+    } else {
+        argv.push(format!("{PREFIX}{feature}"));
+    }
+}
+
 /// Pure launch-flag builder mirroring `command_line` in `src-tauri/src/launch.rs`.
 pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
     let profile = input.profile;
@@ -192,11 +371,9 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
         format!("--user-data-dir={}", input.udd.display()),
         "--no-first-run".into(),
     ];
-    // A profile claiming desktop Linux keeps navigator.gpu and answers the
-    // adapter request with nothing, which is what Chrome on Linux does;
-    // real_gpu keeps real host WebGPU enabled.
-    if !input.use_real_gpu && !profile.has_webgpu() && !profile.claims_linux_desktop() {
-        argv.push("--disable-features=WebGPU".into());
+    let disable_webgpu = !input.use_real_gpu && !profile.has_webgpu() && !profile.claims_linux_desktop();
+    if opts.camera {
+        argv.push("--shardx-camera".into());
     }
     if opts.android_media && profile.claims_mobile() {
         argv.push("--shardx-android-media".into());
@@ -239,13 +416,10 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
     }
     if opts.cdp {
         argv.push("--remote-debugging-port=0".into());
-        argv.push("--remote-allow-origins=*".into());
         // Gates the Motion domain, which every synthesised click and
-        // keystroke goes through. Without it `Motion.createPointer` comes
-        // back as "wasn't found": the domain is absent from
-        // Schema.getDomains and /json/protocol rather than merely
-        // disabled, which is what keeps it free when nobody uses it. The
-        // launcher passes the same flag.
+        // keystroke goes through. `--remote-allow-origins=*` is intentionally
+        // omitted so web pages cannot connect cross-origin to the ephemeral
+        // CDP port while local CDP clients (no Origin header) connect cleanly.
         argv.push("--shardx-automation".into());
     }
     if opts.headless {
@@ -261,6 +435,15 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
         argv.push("--ozone-platform=x11".into());
     }
     argv.extend(opts.extra_args.iter().cloned());
+    // A profile claiming desktop Linux keeps navigator.gpu and answers the
+    // adapter request with nothing, which is what Chrome on Linux does;
+    // real_gpu keeps real host WebGPU enabled.
+    // Chromium 159 honors `--disable-features=WebGPUService` (makes
+    // requestAdapter() return null while preserving WebGL). Merged after
+    // `extra_args` so an operator `--disable-features=...` flag never overrides it.
+    if disable_webgpu {
+        merge_disable_feature(&mut argv, "WebGPUService");
+    }
     argv
 }
 
@@ -459,21 +642,45 @@ impl Browser {
         if use_real_gpu {
             apply_real_gpu(&mut profile.config);
         }
+        align_speech_default_voice(&mut profile.config);
         apply_noise_seeds(&mut profile.config, &profile.id);
         let fp_file = udd.join("fingerprint.json");
-        std::fs::write(&fp_file, serde_json::to_string(&profile.config)?)?;
+        std::fs::write(&fp_file, serde_json::to_string(&engine_config(&profile.config))?)?;
 
         // Widevine from Google before the first start, through this profile's proxy:
-        // Chrome ships with its CDM and this engine does not.
+        // Chrome ships with its CDM and this engine does not. Fail-soft seed from
+        // the launcher's shared cache first if present.
         let cdm = self.runtime.widevine_cache_dir();
+        let launcher_cdm = default_launcher_config_dir().map(|d| d.join("widevine-cdm"));
+        crate::widevine::seed_widevine_from_launcher(&cdm, launcher_cdm.as_deref());
         crate::widevine::ensure_widevine(&cdm, &self.runtime.chromium_version(), route.as_ref()).await;
         // Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
         if let Err(e) = crate::widevine::harvest_widevine(&cdm, &udd) {
             eprintln!("[shardx] Widevine harvest skipped: {e:#}");
         }
-        if let Err(e) = crate::widevine::install_widevine(&cdm, &udd) {
-            eprintln!("[shardx] Widevine not put in place: {e:#}");
+        let widevine_installed = match crate::widevine::install_widevine(&cdm, &udd) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[shardx] Widevine not put in place: {e:#}");
+                None
+            }
+        };
+        if widevine_installed.is_none() {
+            if let Some(ref l_cdm) = launcher_cdm {
+                let _ = crate::widevine::install_widevine(l_cdm, &udd);
+            }
         }
+        // Fail-soft GPU/Dawn shader cache pre-warm if harvested by SDK or launcher.
+        let mut shader_dirs = vec![self.runtime.gpu_shader_cache_dir()];
+        if let Some(l_dir) = default_launcher_config_dir() {
+            shader_dirs.push(l_dir.join("gpu-shader-cache"));
+        }
+        prewarm_gpu_shader_cache(
+            &udd,
+            &self.runtime.chromium_version(),
+            &self.runtime.engine_build(),
+            &shader_dirs,
+        );
 
         let proxy_arg = route.as_ref().map(|p| proxy_to_arg_tls(p, use_tls));
         let proxy_tls_flags = if route.is_some() && use_tls {
@@ -723,7 +930,9 @@ mod antibot_launch_tests {
         assert!(args.iter().any(|a| a == "--ozone-platform=x11"));
         assert!(args.iter().any(|a| a == "--hide-crash-restore-bubble"));
         assert!(!args.iter().any(|a| a == "--restore-last-session"));
+        assert!(!args.iter().any(|a| a == "--disable-features=WebGPUService"));
         assert!(!args.iter().any(|a| a == "--disable-features=WebGPU"));
+        assert!(args.iter().any(|a| a == "--shardx-camera"));
 
         // Caller extra_args override avoids duplicate --window-size / --ozone-platform.
         let custom_opts = LaunchOptions {
@@ -766,7 +975,7 @@ mod antibot_launch_tests {
         assert!(!no_host.iter().any(|a| a.starts_with("--window-size")));
         assert!(!no_host.iter().any(|a| a == "--ozone-platform=x11"));
 
-        // use_real_gpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPU.
+        // use_real_gpu strips webgl/webgpu, sets _meta.real_gpu, and skips --disable-features=WebGPUService.
         win.use_real_gpu();
         assert!(win.uses_real_gpu());
         assert!(win.config.get("webgl").is_none());
@@ -786,9 +995,10 @@ mod antibot_launch_tests {
             webrtc_public_ip: None,
             x11: false,
         });
+        assert!(!rg.iter().any(|a| a == "--disable-features=WebGPUService"));
         assert!(!rg.iter().any(|a| a == "--disable-features=WebGPU"));
 
-        // Without real_gpu, a Windows profile lacking webgpu still disables WebGPU.
+        // Without real_gpu, a Windows profile lacking webgpu disables WebGPU via WebGPUService.
         let no_gpu = Profile::new(json!({ "navigator": { "platform": "Windows" } }), Some("p2".into()));
         let disabled = build_launch_args(&BuildLaunchArgsInput {
             profile: &no_gpu,
@@ -804,11 +1014,12 @@ mod antibot_launch_tests {
             webrtc_public_ip: None,
             x11: false,
         });
-        assert!(disabled.iter().any(|a| a == "--disable-features=WebGPU"));
+        assert!(disabled.iter().any(|a| a == "--disable-features=WebGPUService"));
+        assert!(!disabled.iter().any(|a| a == "--disable-features=WebGPU"));
         assert!(!disabled.iter().any(|a| a == "--remote-debugging-port=0"));
         assert!(!disabled.iter().any(|a| a == "--shardx-automation"));
 
-        let cdp_opts = LaunchOptions { cdp: true, ..Default::default() };
+        let cdp_opts = LaunchOptions { cdp: true, ..Default::default() }.camera(false);
         let cdp_args = build_launch_args(&BuildLaunchArgsInput {
             profile: &no_gpu,
             fp_file: Path::new("/tmp/fp.json"),
@@ -824,7 +1035,9 @@ mod antibot_launch_tests {
             x11: false,
         });
         assert!(cdp_args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(!cdp_args.iter().any(|a| a == "--remote-allow-origins=*"));
         assert!(cdp_args.iter().any(|a| a == "--shardx-automation"));
+        assert!(!cdp_args.iter().any(|a| a == "--shardx-camera"));
         assert!(!cdp_args.iter().any(|a| a == "--hide-crash-restore-bubble"));
     }
 }

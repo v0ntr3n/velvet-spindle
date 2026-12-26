@@ -57,10 +57,14 @@ use anyhow::{anyhow, Result};
 use rand::seq::SliceRandom;
 use serde_json::Value;
 
-pub use auto_resolve::{has_auto_fields, resolve_auto_fields};
+pub use auto_resolve::{
+    align_speech_default_voice, has_auto_fields, host_locale_from, resolve_auto_fields,
+    windows_tz_to_iana,
+};
 pub use browser::{
-    build_browser_env, build_launch_args, valid_iana_timezone, Browser, BrowserSession,
-    BuildLaunchArgsInput, LaunchOptions, WebRtcMode,
+    build_browser_env, build_launch_args, engine_config, prewarm_gpu_shader_cache,
+    prewarm_gpu_shader_cache_from, valid_iana_timezone, Browser, BrowserSession,
+    BuildLaunchArgsInput, LaunchOptions, WebRtcMode, SHADER_CACHE_META_FILE, SHADER_CACHE_SUBDIRS,
 };
 #[cfg(feature = "control")]
 pub use chromiumoxide;
@@ -68,28 +72,31 @@ pub use chromiumoxide;
 pub use control::{Session, StealthCdp};
 #[cfg(feature = "control")]
 pub use motion::Motion;
-pub use geo::{geo_check_via, GeoInfo};
+pub use geo::{geo_check_via, provider_chain, GeoInfo};
 pub use host::{host_logical_cores, host_ram_bucket_gb, host_ram_gb, host_screen_scale, host_screen_size, Size};
 pub use profile::{
     apply_engine_version, apply_real_gpu, config_uses_real_gpu, user_data_dir, FingerprintLibrary,
     Profile,
 };
 pub use proxy::{
-    parse_proxy, probe_proxy, probe_tls, probe_udp, probe_udp_reach, proxy_tls_args, proxy_to_arg, proxy_to_arg_tls,
-    ParsedProxy, ProxyProbe, ProxyScheme, TlsReach, UdpReach,
+    is_reachable_relay_ip, parse_proxy, probe_proxy, probe_tls, probe_udp, probe_udp_reach,
+    proxy_tls_args, proxy_to_arg, proxy_to_arg_tls, ParsedProxy, ProxyProbe, ProxyScheme, TlsReach,
+    UdpReach,
 };
 pub use proxy_tls::TlsTrust;
 pub use randomize::{
     claims_windows10, drop_windows11_webgpu_features, host_windows_build, is_windows_10_host_build,
-    mac_hw_configs, randomize_device_claims, randomize_hardware, randomize_platform_version,
-    randomize_platform_version_for_host, settle_platform_version, settle_platform_version_for_host,
-    x86_cores_for, LINUX_PLATFORM_VERSIONS, MACOS_PLATFORM_VERSIONS, WINDOWS11_WEBGPU_FEATURES,
-    WINDOWS_11_FIRST_BUILD, WINDOWS_PLATFORM_VERSIONS, X86_CORES,
+    mac_hw_configs, normalize_platform, randomize_device_claims, randomize_hardware,
+    randomize_platform_version, randomize_platform_version_for_host, settle_platform_version,
+    settle_platform_version_for_host, x86_cores_for, LINUX_PLATFORM_VERSIONS,
+    MACOS_PLATFORM_VERSIONS, WINDOWS11_WEBGPU_FEATURES, WINDOWS_11_FIRST_BUILD,
+    WINDOWS_PLATFORM_VERSIONS, X86_CORES,
 };
 pub use runtime::{
-    default_cache_dir, host_spec, Archive, HostSpec, ProgressCb, Runtime, CHROMIUM_VERSION,
-    PUB_BASE,
+    default_cache_dir, default_launcher_config_dir, host_spec, Archive, HostSpec, ProgressCb,
+    Runtime, CHROMIUM_VERSION, PUB_BASE,
 };
+pub use widevine::seed_widevine_from_launcher;
 pub use screen::{
     apply_screen_strategy, apply_screen_strategy_with_host, default_screen_mode_for,
     fill_window_from_screen, fit_window_to_screen, real_screen_window_size, ScreenStrategy,
@@ -320,6 +327,7 @@ impl ShardX {
             let id = profile.id.clone();
             randomize_hardware(&mut profile.config, Some(&id));
             randomize_platform_version(&mut profile.config);
+            randomize_device_claims(&mut profile.config);
         }
         self.browser.launch(profile, opts).await
     }

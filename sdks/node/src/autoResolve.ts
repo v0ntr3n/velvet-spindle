@@ -8,6 +8,7 @@ import { readlinkSync } from "node:fs";
 
 import { geoCheckVia, type GeoInfo } from "./geo.js";
 import { acceptLanguageHeader, chromeLanguages } from "./languages.js";
+import { configClaimsMobile } from "./profile.js";
 import type { ParsedProxy } from "./proxy.js";
 
 
@@ -98,30 +99,190 @@ export function hasAutoFields(cfg: Record<string, unknown>): boolean {
   return false;
 }
 
+const IANA_TZ_RE = /^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)+)$/;
+
+function isValidIanaTz(tz: string): boolean {
+  const t = tz.trim();
+  return Boolean(t && t.length <= 64 && t.toLowerCase() !== "auto" && !t.includes("..") && IANA_TZ_RE.test(t));
+}
+
 function hostTimezone(): string | null {
   const tz = (process.env.TZ ?? "").trim();
-  if (tz && tz.includes("/")) return tz;
+  if (tz && isValidIanaTz(tz)) return tz;
   try {
     const target = readlinkSync("/etc/localtime");
     for (const prefix of ["/usr/share/zoneinfo/", "/var/db/timezone/zoneinfo/"]) {
       const i = target.indexOf(prefix);
-      if (i >= 0) return target.slice(i + prefix.length);
+      if (i >= 0) {
+        const extracted = target.slice(i + prefix.length).trim();
+        if (isValidIanaTz(extracted)) return extracted;
+      }
     }
   } catch { /* not a symlink / not unix */ }
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
-  } catch {
-    return null;
+    const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    if (isValidIanaTz(resolved)) return resolved;
+  } catch { /* ignore */ }
+  return null;
+}
+
+/** Extract BCP-47 locale using POSIX precedence ($LC_ALL > $LC_MESSAGES > $LANG),
+ *  stripping `.charset` and `@modifier` (e.g. `"sr_RS@latin"` -> `"sr-RS"`). */
+export function hostLocaleFrom(env: Record<string, string | undefined>): string | null {
+  for (const key of ["LC_ALL", "LC_MESSAGES", "LANG"]) {
+    const v = env[key];
+    if (!v) continue;
+    const stripped = v.split(".", 1)[0].split("@", 1)[0].trim().replace(/_/g, "-");
+    if (stripped.includes("-")) return stripped;
   }
+  return null;
 }
 
 function hostLocale(): string {
-  for (const v of [process.env.LC_ALL, process.env.LC_MESSAGES, process.env.LANG]) {
-    if (!v) continue;
-    const stripped = v.split(".", 1)[0].replace(/_/g, "-");
-    if (stripped.includes("-")) return stripped;
+  return hostLocaleFrom(process.env) ?? "en-US";
+}
+
+function normBcp47(tag: string): string {
+  return tag.trim().replace(/_/g, "-").toLowerCase();
+}
+
+function primaryLanguage(tag: string): string {
+  return normBcp47(tag).split("-")[0] ?? "";
+}
+
+const ANDROID_VOICE_DISPLAY: Readonly<Record<string, string>> = {
+  "en-us": "English United States",
+  "en-gb": "English United Kingdom",
+  "en-au": "English Australia",
+  "en-ca": "English Canada",
+  "en-in": "English India",
+  "de-de": "German Germany",
+  "de-at": "German Austria",
+  "de-ch": "German Switzerland",
+  "fr-fr": "French France",
+  "fr-ca": "French Canada",
+  "es-es": "Spanish Spain",
+  "es-419": "Spanish United States",
+  "it-it": "Italian Italy",
+  "nl-nl": "Dutch Netherlands",
+  "pl-pl": "Polish Poland",
+  "pt-br": "Portuguese Brazil",
+  "pt-pt": "Portuguese Portugal",
+  "ru-ru": "Russian Russia",
+  "uk-ua": "Ukrainian Ukraine",
+  "tr-tr": "Turkish Turkey",
+  "vi-vn": "Vietnamese Vietnam",
+  "th-th": "Thai Thailand",
+  "id-id": "Indonesian Indonesia",
+  "ms-my": "Malay Malaysia",
+  "fil-ph": "Filipino Philippines",
+  "ja-jp": "Japanese Japan",
+  "ko-kr": "Korean South Korea",
+  "zh-cn": "Chinese China",
+  "zh-tw": "Chinese Taiwan",
+  "zh-hk": "Chinese Hong Kong",
+  "ar": "Arabic",
+  "hi-in": "Hindi India",
+  "sv-se": "Swedish Sweden",
+  "nb-no": "Norwegian Norway",
+  "da-dk": "Danish Denmark",
+  "fi-fi": "Finnish Finland",
+  "cs-cz": "Czech Czechia",
+  "ro-ro": "Romanian Romania",
+  "hu-hu": "Hungarian Hungary",
+  "el-gr": "Greek Greece",
+  "he-il": "Hebrew Israel",
+};
+
+const ANDROID_SECONDARY_VOICES: ReadonlyArray<readonly [string, string]> = [
+  ["en-US", "English United States"],
+  ["en-GB", "English United Kingdom"],
+  ["de-DE", "German Germany"],
+  ["fr-FR", "French France"],
+  ["es-ES", "Spanish Spain"],
+];
+
+function buildAndroidVoices(locale: string): Array<Record<string, unknown>> {
+  const norm = normBcp47(locale);
+  const name = ANDROID_VOICE_DISPLAY[norm] ?? `Android Speech (${locale})`;
+  const voices: Array<Record<string, unknown>> = [
+    { name, lang: locale, local_service: true, is_default: true },
+  ];
+  for (const [lang, label] of ANDROID_SECONDARY_VOICES) {
+    if (normBcp47(lang) === norm) continue;
+    voices.push({ name: label, lang, local_service: true, is_default: false });
   }
-  return "en-US";
+  return voices;
+}
+
+/**
+ * Align `speech.voices` with `navigator.language`:
+ * - Reorders the matched voice to **index 0** (ShardX `chrome.dll` ignores
+ *   JSON `is_default` and unconditionally sets `default = (index == 0)`) and
+ *   updates `is_default` (`true` at index 0, `false` on others).
+ * - Precedence: exact case-insensitive BCP-47 -> primary language prefix ->
+ *   `en-US` -> any `en-*`. Never leaves a foreign default (`ru-RU` / `de-DE`)
+ *   for unsupported locales.
+ * - On Android / mobile profiles where `speech.voices` is absent or empty,
+ *   populates a locale-matched `speech.voices` list so the engine never falls
+ *   back to its alphabetical `as_IN` default.
+ */
+export function alignSpeechDefaultVoice(cfg: Record<string, unknown>): boolean {
+  const nav = cfg["navigator"] as Record<string, unknown> | undefined;
+  const rawLang = typeof nav?.["language"] === "string" ? nav["language"].trim() : "";
+  if (!rawLang || rawLang.toLowerCase() === "auto") return false;
+  const targetNorm = normBcp47(rawLang);
+  const targetPrimary = primaryLanguage(rawLang);
+  if (!targetPrimary) return false;
+
+  const speech = cfg["speech"] as Record<string, unknown> | undefined;
+  const voices = speech && typeof speech === "object" && Array.isArray(speech["voices"])
+    ? (speech["voices"] as unknown[])
+    : null;
+
+  if (!voices || voices.length === 0) {
+    if (!configClaimsMobile(cfg)) return false;
+    const speechObj = (speech && typeof speech === "object" && !Array.isArray(speech))
+      ? speech
+      : ((cfg["speech"] = {}) as Record<string, unknown>);
+    speechObj["voices"] = buildAndroidVoices(rawLang);
+    return true;
+  }
+
+  const voiceLang = (v: unknown): string => {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return "";
+    const l = (v as Record<string, unknown>)["lang"];
+    return typeof l === "string" ? l : "";
+  };
+
+  let targetIdx = voices.findIndex((v) => normBcp47(voiceLang(v)) === targetNorm);
+  if (targetIdx < 0) {
+    targetIdx = voices.findIndex((v) => primaryLanguage(voiceLang(v)) === targetPrimary);
+  }
+  if (targetIdx < 0) {
+    targetIdx = voices.findIndex((v) => normBcp47(voiceLang(v)) === "en-us");
+  }
+  if (targetIdx < 0) {
+    targetIdx = voices.findIndex((v) => primaryLanguage(voiceLang(v)) === "en");
+  }
+  if (targetIdx < 0) return false;
+
+  const alreadyAligned = targetIdx === 0
+    && Boolean((voices[0] as Record<string, unknown> | undefined)?.["is_default"] === true)
+    && voices.slice(1).every((v) => (v as Record<string, unknown> | undefined)?.["is_default"] !== true);
+  if (alreadyAligned) return false;
+
+  if (targetIdx !== 0) {
+    const [picked] = voices.splice(targetIdx, 1);
+    voices.unshift(picked);
+  }
+  for (let i = 0; i < voices.length; i++) {
+    const item = voices[i];
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      (item as Record<string, unknown>)["is_default"] = i === 0;
+    }
+  }
+  return true;
 }
 
 export type GeoLookup = (proxy: ParsedProxy | null) => Promise<GeoInfo>;
@@ -142,7 +303,10 @@ export async function resolveAutoFields(
   const wantLang = !!(nav && nav["language"] === "auto");
   const geoCfg = cfg["geolocation"] as Record<string, unknown> | undefined;
   const wantGeo = !!(geoCfg && typeof geoCfg === "object" && geoCfg["mode"] === "auto");
-  if (!wantTz && !wantLang && !wantGeo) return null;
+  if (!wantTz && !wantLang && !wantGeo) {
+    alignSpeechDefaultVoice(cfg);
+    return null;
+  }
 
   let geo: GeoInfo | null = null;
   if (proxy) {
@@ -190,6 +354,8 @@ export async function resolveAutoFields(
     // Always overwrite — matches launch.rs (even hardcoded values are replaced).
     cfg["icu_locale"] = resolvedLocale;
   }
+
+  alignSpeechDefaultVoice(cfg);
 
   if (wantGeo) {
     if (lat !== null && lng !== null) {

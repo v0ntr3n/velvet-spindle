@@ -21,6 +21,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -32,16 +33,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional, Sequence, Union
 
-from .auto_resolve import has_auto_fields, resolve_auto_fields
+from .auto_resolve import align_speech_default_voice, has_auto_fields, resolve_auto_fields
 from .geo import GeoInfo, geo_check_via
 from .profile import Profile, apply_real_gpu, user_data_dir as _user_data_dir
 from .engine_caps import checks_proxy_roots
 from .proxy import ParsedProxy, UdpReach, parse_proxy, probe_proxy, proxy_tls_args
 from .randomize import settle_platform_version
 from .runtime import (Runtime, adopt_library_fields, apply_apple_webgpu_features, apply_chrome_brand,
-                      apply_engine_version, wait_profile_released)
+                      apply_engine_version, default_launcher_config_dir, wait_profile_released)
 from .screen import apply_screen_strategy, default_mode_for, real_screen_window_size
-from .widevine import ensure_widevine, harvest_widevine, install_widevine
+from .widevine import ensure_widevine, harvest_widevine, install_widevine, seed_widevine_from_launcher
 
 _IANA_TZ_RE = re.compile(r"^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+)+)$", re.ASCII)
 
@@ -107,6 +108,91 @@ def apply_noise_seeds(config: dict, profile_id: str) -> None:
             block["seed"] = _noise_seed(profile_id, slot)
 
 
+def engine_config(config: dict) -> dict:
+    """The profile config as the engine reads it, mirroring `engine_config()` in
+    `src-tauri/src/launch.rs`: strips `_meta`, and strips `ui_language` unless
+    explicitly `"profile"`. Returns a shallow copy without mutating `config`."""
+    raw = dict(config)
+    raw.pop("_meta", None)
+    if raw.get("ui_language") != "profile":
+        raw.pop("ui_language", None)
+    return raw
+
+
+SHADER_CACHE_SUBDIRS: tuple[str, ...] = (
+    "GPUPersistentCache",
+    "Default/DawnWebGPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/GPUCache",
+)
+
+SHADER_CACHE_META_FILE = "meta.json"
+
+
+def _is_os_litter(name: str) -> bool:
+    return name.startswith("._") or name in (".DS_Store", "Thumbs.db", "desktop.ini")
+
+
+def _ignore_os_litter(_dir: str, names: list[str]) -> set[str]:
+    return {n for n in names if _is_os_litter(n)}
+
+
+def prewarm_gpu_shader_cache_from(
+    cache_dir: Union[str, Path],
+    udd: Union[str, Path],
+    engine_version: str,
+    engine_build: str,
+) -> int:
+    """Seed missing GPU/Dawn shader cache subdirs from `cache_dir` into `<udd>`
+    when `meta.json` matches `(engine_version, engine_build)`. Never overwrites
+    existing subdirs in `<udd>`. Returns the count of subdirs seeded (fail-soft)."""
+    try:
+        src_root = Path(cache_dir)
+        udd_root = Path(udd)
+        if not src_root.is_dir():
+            return 0
+        meta_path = src_root / SHADER_CACHE_META_FILE
+        if not meta_path.is_file():
+            return 0
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return 0
+        if meta.get("engine_version") != engine_version or meta.get("engine_build") != engine_build:
+            return 0
+        seeded = 0
+        for rel in SHADER_CACHE_SUBDIRS:
+            parts = rel.split("/")
+            src = src_root.joinpath(*parts)
+            if not src.is_dir():
+                continue
+            dst = udd_root.joinpath(*parts)
+            if dst.exists():
+                continue
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src, dst, symlinks=False, ignore=_ignore_os_litter)
+                seeded += 1
+            except Exception:
+                shutil.rmtree(dst, ignore_errors=True)
+        return seeded
+    except Exception:
+        return 0
+
+
+def prewarm_gpu_shader_cache(
+    udd: Union[str, Path],
+    engine_version: str,
+    engine_build: str,
+    cache_dirs: Sequence[Union[str, Path]],
+) -> int:
+    """Fail-soft pre-warm from the first matching GPU shader cache dir."""
+    for d in cache_dirs:
+        n = prewarm_gpu_shader_cache_from(d, udd, engine_version, engine_build)
+        if n > 0:
+            return n
+    return 0
+
+
 def build_launch_args(
     *,
     binary_path: Union[str, Path],
@@ -120,6 +206,7 @@ def build_launch_args(
     lean: bool = False,
     android_media: bool = False,
     hide_profile_name: bool = False,
+    camera: bool = True,
     proxy_arg: Optional[str] = None,
     proxy_tls_flags: Optional[Sequence[str]] = None,
     quic_enabled: bool = False,
@@ -138,8 +225,11 @@ def build_launch_args(
     ]
     # A Linux profile keeps navigator.gpu and answers the adapter request
     # with nothing, as Chrome on Linux does; real_gpu keeps host WebGPU enabled.
-    if not use_real_gpu and not profile.has_webgpu and not profile.claims_linux_desktop:
-        argv.append("--disable-features=WebGPU")
+    # Chromium 159 honors `--disable-features=WebGPUService` (makes requestAdapter()
+    # return null while preserving WebGL).
+    disable_webgpu = not use_real_gpu and not profile.has_webgpu and not profile.claims_linux_desktop
+    if camera:
+        argv.append("--shardx-camera")
     if android_media and profile.claims_mobile:
         argv.append("--shardx-android-media")
     if hide_profile_name:
@@ -170,14 +260,11 @@ def build_launch_args(
             argv.append(f"--shardx-webrtc-public-ip={webrtc_public_ip}")
     if cdp:
         # Gates the Motion domain, which every synthesised click and
-        # keystroke goes through. Without it `Motion.createPointer` comes
-        # back as "wasn't found": the domain is not merely disabled, it is
-        # absent from Schema.getDomains and /json/protocol, which is what
-        # keeps it free when nobody uses it. The launcher passes the same
-        # flag whenever it opens a profile for automation.
+        # keystroke goes through. `--remote-allow-origins=*` is intentionally
+        # omitted so web pages cannot connect cross-origin to the ephemeral CDP
+        # port while local CDP clients (no Origin header) still connect cleanly.
         argv += [
             "--remote-debugging-port=0",
-            "--remote-allow-origins=*",
             "--shardx-automation",
         ]
     # "light": headless in one process (about
@@ -194,7 +281,23 @@ def build_launch_args(
         argv.append("--ozone-platform=x11")
     if extra:
         argv += extra
+    # Merge WebGPUService into the final --disable-features=... switch so
+    # operator extra_args cannot override it (Chromium honors only the last one).
+    if disable_webgpu:
+        _merge_disable_feature(argv, "WebGPUService")
     return argv
+
+
+def _merge_disable_feature(argv: list[str], feature: str) -> None:
+    prefix = "--disable-features="
+    for i in range(len(argv) - 1, -1, -1):
+        if argv[i].startswith(prefix):
+            existing = [s.strip() for s in argv[i][len(prefix):].split(",") if s.strip()]
+            if feature not in existing:
+                existing.append(feature)
+            argv[i] = prefix + ",".join(existing)
+            return
+    argv.append(prefix + feature)
 
 
 def _close_over_cdp(ws_url: str, timeout: float = 2.0) -> bool:
@@ -292,6 +395,7 @@ class Browser:
         extra_args: Optional[list[str]] = None,
         android_media: bool = False,
         hide_profile_name: bool = False,       # no name in the address bar / window title
+        camera: bool = True,                   # virtual camera (--shardx-camera); False opts out
         real_gpu: bool = False,                # pass through real host GPU (strip webgl/webgpu)
         env: Optional[dict[str, str]] = None,
         webrtc: str = "auto",                  # "auto" | "block" | "tcp_only"
@@ -365,23 +469,40 @@ class Browser:
         use_real_gpu = bool(real_gpu) or profile.uses_real_gpu
         if use_real_gpu:
             apply_real_gpu(profile.config)
+        align_speech_default_voice(profile.config)
         apply_noise_seeds(profile.config, profile.id)
         fp_file = udd / "fingerprint.json"
-        fp_file.write_text(json.dumps(profile.config), encoding="utf-8")
+        fp_file.write_text(json.dumps(engine_config(profile.config)), encoding="utf-8")
 
         # Widevine from Google before the first start, through this profile's proxy:
-        # Chrome ships with its CDM and this engine does not.
+        # Chrome ships with its CDM and this engine does not. Fail-soft seed from
+        # the launcher's shared cache first if present.
         cdm = self.runtime.widevine_cache_dir
+        launcher_cdm = default_launcher_config_dir() / "widevine-cdm"
+        seed_widevine_from_launcher(cdm, launcher_cdm)
         ensure_widevine(cdm, self.runtime.chromium_version, route)
         # Keep a newer CDM the engine fetched for itself, then hand the cached one to this profile.
         try:
             harvest_widevine(cdm, udd)
         except Exception as e:
             print(f"[shardx] Widevine harvest skipped: {e}", file=sys.stderr, flush=True)
+        widevine_installed = None
         try:
-            install_widevine(cdm, udd)
+            widevine_installed = install_widevine(cdm, udd)
         except Exception as e:
             print(f"[shardx] Widevine not put in place: {e}", file=sys.stderr, flush=True)
+        if widevine_installed is None:
+            try:
+                install_widevine(launcher_cdm, udd)
+            except Exception:
+                pass
+        # Fail-soft GPU/Dawn shader cache pre-warm if harvested by SDK or launcher.
+        prewarm_gpu_shader_cache(
+            udd,
+            self.runtime.chromium_version,
+            self.runtime.engine_build,
+            (self.runtime.gpu_shader_cache_dir, default_launcher_config_dir() / "gpu-shader-cache"),
+        )
 
         resolved_webrtc_ip: Optional[str] = None
         if webrtc_mode == "tcp_only":
@@ -414,6 +535,7 @@ class Browser:
             lean=lean,
             android_media=android_media,
             hide_profile_name=hide_profile_name,
+            camera=camera,
             proxy_arg=route.to_arg() if parsed is not None and route is not None else None,
             proxy_tls_flags=proxy_tls_args(self.runtime.proxy_tls_sticky_path) if (parsed is not None and use_tls) else None,
             quic_enabled=quic_enabled,

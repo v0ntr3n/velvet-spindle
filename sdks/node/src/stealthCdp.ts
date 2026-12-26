@@ -1,12 +1,13 @@
 // Minimal stealth CDP client using Node 22+ built-in global WebSocket (zero
-// extra dependencies). Enables ONLY `Page` and `DOM` — never `Runtime.enable`,
+// extra dependencies). Enables ONLY `Page` persistently — never `Runtime.enable`,
 // `Network.enable`, `Performance.enable`, `Log.enable`, or
 // `Target.setAutoAttach(waitForDebuggerOnStart: true)`.
 //
-// Unlike Patchright (which enables `Network.enable`, causing a ~4.7x WebSocket
-// timing spike on anti-bot probes) or stock CDP clients that enable
-// `Runtime.enable`, this stays indistinguishable from zero-CDP while still
-// driving navigation, DOM inspection, and `Motion.*` commands.
+// `DOM.enable` (InspectorDOMAgent) is NEVER held open persistently across idle
+// browsing because leaving it active slows DOM mutations 2.5x–5x (flagged by
+// anti.bot `st-aut = 90`). Instead, `DOM.*` commands and `withDom(...)` scopes
+// enable `DOM` only for the duration of the lookup and immediately call
+// `DOM.disable` in `finally`, restoring the ~0.5 ms baseline.
 
 interface WsMessageEvent {
   data: unknown;
@@ -60,6 +61,8 @@ export class StealthCdp {
   private nextId = 0;
   private _sessionId: string | null = null;
   private _closed = false;
+  private domDepth = 0;
+  private manualDomEnabled = false;
 
   private constructor(ws: WsLike, timeoutMs: number) {
     this.ws = ws;
@@ -77,7 +80,8 @@ export class StealthCdp {
 
   /**
    * Connect to a browser-level (`/devtools/browser/...`) or page-level
-   * (`/devtools/page/...`) CDP WebSocket URL and enable only `Page` and `DOM`.
+   * (`/devtools/page/...`) CDP WebSocket URL and enable only `Page`
+   * persistently (`DOM` is enabled strictly on demand and disabled right after).
    */
   static async connect(cdpUrl: string, opts: { timeoutMs?: number } = {}): Promise<StealthCdp> {
     const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -127,9 +131,9 @@ export class StealthCdp {
         client._sessionId = attached["sessionId"];
       }
 
-      // Enable ONLY Page and DOM — never Runtime.enable or Network.enable.
+      // Enable ONLY Page persistently — never Runtime.enable, Network.enable,
+      // or persistent DOM.enable (which adds 2.5x–5x DOM mutation overhead).
       await client.rawSend("Page.enable", {}, client._sessionId, timeoutMs);
-      await client.rawSend("DOM.enable", {}, client._sessionId, timeoutMs);
       return client;
     } catch (err) {
       try { ws.close(); } catch { /* ignore */ }
@@ -148,11 +152,53 @@ export class StealthCdp {
   }
 
   /**
+   * Run `fn` inside a scoped `DOM.enable` -> `fn` -> `DOM.disable` block so
+   * multi-step DOM queries (`DOM.getDocument` -> `DOM.querySelector` ->
+   * `DOM.getBoxModel`) share valid `nodeId`s while always disabling `DOM` in
+   * `finally` (even if `fn` throws) to avoid InspectorDOMAgent timing leaks.
+   */
+  async withDom<T>(fn: (cdp: StealthCdp) => Promise<T>): Promise<T> {
+    const shouldToggle = this.domDepth === 0 && !this.manualDomEnabled;
+    if (shouldToggle) {
+      await this.rawSend("DOM.enable", {}, this._sessionId, this.timeoutMs);
+    }
+    this.domDepth += 1;
+    try {
+      return await fn(this);
+    } finally {
+      this.domDepth -= 1;
+      if (this.domDepth === 0 && !this.manualDomEnabled) {
+        try {
+          await this.rawSend("DOM.disable", {}, this._sessionId, this.timeoutMs);
+        } catch {
+          /* best-effort cleanup: socket may already be closed */
+        }
+      }
+    }
+  }
+
+  /**
    * Send an arbitrary CDP command and await its `result` payload.
    * Browser-level `Browser.*` and `Target.*` commands omit `sessionId`;
    * page-level commands (including `Page.*`, `DOM.*`, `Motion.*`) include it.
+   *
+   * Single `DOM.*` commands outside a `withDom` scope are automatically
+   * wrapped in `DOM.enable` -> command -> `DOM.disable` (in `finally`) so
+   * `InspectorDOMAgent` is never left active.
    */
   async send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    if (method === "DOM.enable") {
+      const res = await this.rawSend(method, params, this._sessionId, this.timeoutMs);
+      this.manualDomEnabled = true;
+      return res;
+    }
+    if (method === "DOM.disable") {
+      this.manualDomEnabled = false;
+      return this.rawSend(method, params, this._sessionId, this.timeoutMs);
+    }
+    if (method.startsWith("DOM.") && this.domDepth === 0 && !this.manualDomEnabled) {
+      return this.withDom(() => this.rawSend(method, params, this._sessionId, this.timeoutMs));
+    }
     const sid = method.startsWith("Browser.") || method.startsWith("Target.")
       ? null
       : this._sessionId;

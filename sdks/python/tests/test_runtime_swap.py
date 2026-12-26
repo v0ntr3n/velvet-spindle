@@ -304,7 +304,9 @@ class InstallTest(unittest.TestCase):
 
     @staticmethod
     def zip_bytes(entries: dict) -> bytes:
-        tmp = Path(tempfile.mkstemp(suffix=".zip")[1])
+        fd, raw = tempfile.mkstemp(suffix=".zip")
+        os.close(fd)
+        tmp = Path(raw)
         try:
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as z:
                 for name, body in entries.items():

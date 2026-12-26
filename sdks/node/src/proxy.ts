@@ -2,7 +2,8 @@
 // an HTTP proxy on the same port. Mirrors the launcher's pre-launch checks that
 // gate whether to enable QUIC, which WebRTC policy to apply and whether the
 // engine gets `https://` to the proxy.
-import { createConnection, isIPv6, type Socket } from "node:net";
+import { createConnection, isIP, isIPv4, isIPv6, type Socket } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { createSocket } from "node:dgram";
 import { randomBytes } from "node:crypto";
 import { bindAsks, bindProbeOn, ipv6Bytes, probeBind } from "./connectUdp.js";
@@ -214,6 +215,96 @@ export async function probeProxy(
   return check.ok ? { udp: check.udp, tls: true, check } : { udp: plain, tls: false, check };
 }
 
+/** Strip IPv4-mapped IPv6 prefix (`::ffff:1.2.3.4` -> `1.2.3.4`). */
+function unwrapMappedIpv4(ip: string): string {
+  const lower = ip.trim().toLowerCase();
+  if (lower.startsWith("::ffff:")) {
+    const tail = lower.slice(7);
+    if (isIPv4(tail)) return tail;
+    // Also handle hex form `::ffff:0a00:0001`.
+    const m = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+    if (m) {
+      const hi = parseInt(m[1], 16);
+      const lo = parseInt(m[2], 16);
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return ip.trim();
+}
+
+/**
+ * True when `ip` is a publicly routable relay address (not unspecified,
+ * loopback, RFC1918 private, IPv4 link-local, or IPv6 unique-local/link-local).
+ * Mirrors `reachable` in `src-tauri/src/space/local/proxy.rs`.
+ */
+export function isReachableRelayIp(ip: string): boolean {
+  const norm = unwrapMappedIpv4(ip);
+  const fam = isIP(norm);
+  if (fam === 4) {
+    const [a, b] = norm.split(".").map(Number);
+    if (a === 0) return false;                              // 0.0.0.0/8 (unspecified)
+    if (a === 127) return false;                            // 127.0.0.0/8 (loopback)
+    if (a === 10) return false;                             // 10.0.0.0/8 (RFC1918)
+    if (a === 172 && b >= 16 && b <= 31) return false;      // 172.16.0.0/12 (RFC1918)
+    if (a === 192 && b === 168) return false;               // 192.168.0.0/16 (RFC1918)
+    if (a === 169 && b === 254) return false;               // 169.254.0.0/16 (link-local)
+    return true;
+  }
+  if (fam === 6) {
+    const bytes = ipv6Bytes(norm);
+    const allZero = bytes.every((x) => x === 0);
+    if (allZero) return false;                              // ::
+    if (bytes.subarray(0, 15).every((x) => x === 0) && bytes[15] === 1) return false; // ::1
+    if ((bytes[0] & 0xfe) === 0xfc) return false;           // fc00::/7 (unique-local)
+    if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return false; // fe80::/10 (link-local)
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve a SOCKS5 `UDP_ASSOCIATE` reply's `(atyp, addr, port)` into the
+ * reachable UDP relay host. Replaces unspecified / loopback / RFC1918 /
+ * link-local `BND.ADDR` with `peerIp`, and resolves `ATYP=0x03` domains
+ * (falling back to `peerIp` when unresolvable or non-public).
+ */
+export async function resolveSocks5BindHost(
+  atyp: number,
+  rawAddr: Buffer,
+  peerIp: string,
+  lookup: (hostname: string) => Promise<string[]> = async (h) => {
+    const addrs = await dnsLookup(h, { all: true });
+    return addrs.map((a) => a.address);
+  },
+): Promise<string | null> {
+  const peer = unwrapMappedIpv4(peerIp);
+  if (atyp === 0x01 && rawAddr.length === 4) {
+    const ip = Array.from(rawAddr).join(".");
+    return isReachableRelayIp(ip) ? ip : peer;
+  }
+  if (atyp === 0x04 && rawAddr.length === 16) {
+    const ip = Array.from({ length: 8 }, (_, i) => rawAddr.readUInt16BE(i * 2).toString(16)).join(":");
+    const norm = unwrapMappedIpv4(ip);
+    return isReachableRelayIp(norm) ? norm : peer;
+  }
+  if (atyp === 0x03) {
+    const name = rawAddr.toString("utf8").trim();
+    if (!name) return peer;
+    if (isIP(name)) {
+      const norm = unwrapMappedIpv4(name);
+      return isReachableRelayIp(norm) ? norm : peer;
+    }
+    try {
+      const ips = await lookup(name);
+      const hit = ips.map(unwrapMappedIpv4).find(isReachableRelayIp);
+      return hit ?? peer;
+    } catch {
+      return peer;
+    }
+  }
+  return null;
+}
+
 /** SOCKS5 greeting, login and UDP_ASSOCIATE; the relay's address, with the
  *  control connection left open. */
 function associate(p: ParsedProxy, timeoutMs: number): Promise<{ tcp: Socket; host: string; port: number } | null> {
@@ -235,7 +326,7 @@ function associate(p: ParsedProxy, timeoutMs: number): Promise<{ tcp: Socket; ho
     tcp.on("error", () => finish(null));
     tcp.on("close", () => finish(null));
 
-    let state: "greet" | "auth" | "assoc" = "greet";
+    let state: "greet" | "auth" | "assoc" | "resolving" = "greet";
     let buf = Buffer.alloc(0);
     const associateCmd = Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
     tcp.on("data", (chunk) => {
@@ -244,9 +335,10 @@ function associate(p: ParsedProxy, timeoutMs: number): Promise<{ tcp: Socket; ho
         const method = buf[1];
         buf = buf.subarray(2);
         if (method === 0x02) {
-          if (!p.username || !p.password) return finish(null);
-          const u = Buffer.from(p.username);
-          const pw = Buffer.from(p.password);
+          if (!p.username && !p.password) return finish(null);
+          const u = Buffer.from(p.username ?? "");
+          const pw = Buffer.from(p.password ?? "");
+          if (u.length > 255 || pw.length > 255) return finish(null);
           tcp.write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([pw.length]), pw]));
           state = "auth";
         } else if (method === 0x00) {
@@ -262,20 +354,30 @@ function associate(p: ParsedProxy, timeoutMs: number): Promise<{ tcp: Socket; ho
         tcp.write(associateCmd);
         state = "assoc";
       }
-      if (state === "assoc" && buf.length >= 10) {
+      if (state === "assoc" && buf.length >= 4) {
         if (buf[1] !== 0x00) return finish(null);
         const atyp = buf[3];
-        const len = atyp === 0x01 ? 4 : atyp === 0x04 ? 16 : 0;
-        if (!len) return finish(null);
-        if (buf.length < 4 + len + 2) return;
-        const addr = buf.subarray(4, 4 + len);
-        const port = buf.readUInt16BE(4 + len);
-        let host = len === 4
-          ? Array.from(addr).join(".")
-          : Array.from({ length: 8 }, (_, i) => addr.readUInt16BE(i * 2).toString(16)).join(":");
-        // An unspecified BND.ADDR means "where you reached me".
-        if (addr.every((b) => b === 0)) host = tcp.remoteAddress ?? p.host;
-        finish({ tcp, host, port });
+        let addrStart = 4;
+        let addrLen = 0;
+        if (atyp === 0x01) {
+          addrLen = 4;
+        } else if (atyp === 0x04) {
+          addrLen = 16;
+        } else if (atyp === 0x03) {
+          if (buf.length < 5) return;
+          addrStart = 5;
+          addrLen = buf[4];
+        } else {
+          return finish(null);
+        }
+        if (buf.length < addrStart + addrLen + 2) return;
+        const rawAddr = Buffer.from(buf.subarray(addrStart, addrStart + addrLen));
+        const port = buf.readUInt16BE(addrStart + addrLen);
+        const peerIp = tcp.remoteAddress ?? p.host;
+        state = "resolving";
+        void resolveSocks5BindHost(atyp, rawAddr, peerIp)
+          .then((host) => finish(host ? { tcp, host, port } : null))
+          .catch(() => finish(null));
       }
     });
   });

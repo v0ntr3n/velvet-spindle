@@ -764,6 +764,48 @@ def harvest_widevine(cache: Path, udd: Path) -> Optional[str]:
     return newest[0]
 
 
+def _default_launcher_config_dir() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "shardx-launcher"
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / "shardx-launcher"
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "shardx-launcher"
+
+
+def seed_widevine_from_launcher(
+    sdk_cache: Path,
+    launcher_cache: Optional[Path] = None,
+) -> Optional[str]:
+    """Fail-soft auto-staging of the Widevine CDM from ShardBrowser Launcher's
+    shared `shardx-launcher/widevine-cdm` cache dir into `sdk_cache` when
+    present and newer. Never raises on missing or unreadable launcher caches."""
+    try:
+        src = Path(launcher_cache) if launcher_cache is not None else (_default_launcher_config_dir() / "widevine-cdm")
+        dst = Path(sdk_cache)
+        if not src.exists():
+            return None
+        launcher_ver = cdm_version_of(src)
+        if launcher_ver is None or not _VERSION_RE.fullmatch(launcher_ver):
+            return None
+        have = cdm_version_of(dst)
+        if have is not None and compare_cdm_versions(have, launcher_ver) >= 0:
+            return None
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        staging = dst.with_name(f"{dst.name}.launcher-{os.getpid()}")
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            shutil.copytree(src, staging, symlinks=False)
+            shutil.rmtree(dst, ignore_errors=True)
+            os.replace(staging, dst)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return launcher_ver
+    except Exception:
+        return None
+
+
 def install_widevine(cache: Path, udd: Path) -> Optional[Path]:
     """Copies the cached CDM into `<udd>/WidevineCdm/<version>/`, the layout
     Chromium's component installer reads, and writes the Linux hint. Returns the

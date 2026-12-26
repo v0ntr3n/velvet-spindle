@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
-from .runtime import RETIRED_TEMPLATES, Runtime
+from .runtime import RETIRED_TEMPLATES, Runtime, _normalize_platform
 
 _NOISE_VECTORS = ("canvas", "webgl", "audio", "client_rects", "sensors", "fonts")
 # vector -> (soft knob, value applied when the vector is enabled)
@@ -148,14 +148,18 @@ class FingerprintLibrary:
         return sorted(p.stem for p in self._runtime.fingerprints_dir.glob("*.json"))
 
     def filter(self, *, platform: str | None = None) -> Iterable[str]:
-        """Filter ids by `navigator.platform` substring match (case-insensitive)."""
+        """Filter ids by normalized OS or `navigator.platform` substring match (case-insensitive)."""
+        want_norm = _normalize_platform(platform) if platform else ""
         for fid in self.ids():
             try:
                 p = self.load(fid)
             except Exception:
                 continue
-            if platform and platform.lower() not in p.platform.lower():
-                continue
+            if platform:
+                got_norm = _normalize_platform(p.platform)
+                same_os = bool(want_norm and got_norm and want_norm == got_norm)
+                if not same_os and platform.lower() not in p.platform.lower():
+                    continue
             yield fid
 
     def load(self, fingerprint_id: str) -> Profile:
