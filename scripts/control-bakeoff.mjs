@@ -22,15 +22,19 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-  Motion,
-  Profile,
-  StealthCdp,
-  alignSpeechDefaultVoice,
-  applyRealGpu,
-  engineConfig,
-  sanitizeFingerprintConfig,
-} from "../sdks/node/dist/index.js";
+
+let _nodeSdkPromise = null;
+async function loadNodeSdk() {
+  if (!_nodeSdkPromise) {
+    _nodeSdkPromise = import("../sdks/node/dist/index.js").catch((err) => {
+      _nodeSdkPromise = null;
+      throw new Error(
+        `Unable to load ../sdks/node/dist/index.js (${err?.message || err}). Run: npm --prefix sdks/node run build`,
+      );
+    });
+  }
+  return _nodeSdkPromise;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1544,7 +1548,14 @@ class Win32Worker {
 // Browser Launch & Cleanup Helpers
 // ---------------------------------------------------------------------------
 
-function createLocalShardxProfileFile(udd) {
+async function createLocalShardxProfileFile(udd) {
+  const {
+    Profile,
+    alignSpeechDefaultVoice,
+    applyRealGpu,
+    engineConfig,
+    sanitizeFingerprintConfig,
+  } = await loadNodeSdk();
   const fpPath = join(REPO_ROOT, "fingerprints", "win-amd-00001638.json");
   const raw = JSON.parse(readFileSync(fpPath, "utf8"));
   const profile = new Profile(raw, "bakeoff-win");
@@ -1686,7 +1697,7 @@ async function runCdpArm({ arm, label, binPath, isShardX, urlBase, serverCtx, ac
     "--window-position=80,50",
   ];
   if (isShardX) {
-    const fpFile = createLocalShardxProfileFile(udd);
+    const fpFile = await createLocalShardxProfileFile(udd);
     args.unshift(`--fingerprint-profile=${fpFile}`);
     args.push("--force-device-scale-factor=1");
     if (arm === "runner_bug" || arm === "stealth_motion") {
@@ -1699,6 +1710,7 @@ async function runCdpArm({ arm, label, binPath, isShardX, urlBase, serverCtx, ac
   activeChildren.add(child);
   let cdp = null;
   try {
+    const { StealthCdp } = await loadNodeSdk();
     const wsUrl = await waitDevToolsUrl(udd, 15000);
     cdp = await StealthCdp.connect(wsUrl, { timeoutMs: 15000 });
     await cdp.navigate(`${urlBase}/?run=${encodeURIComponent(runId)}`);
@@ -1743,7 +1755,7 @@ async function runWin32Arm({ arm, label, binPath, isShardX, urlBase, serverCtx, 
     "--window-position=80,50",
   ];
   if (isShardX) {
-    const fpFile = createLocalShardxProfileFile(udd);
+    const fpFile = await createLocalShardxProfileFile(udd);
     args.unshift(`--fingerprint-profile=${fpFile}`);
     args.push("--force-device-scale-factor=1");
   }
@@ -1838,6 +1850,7 @@ async function runWin32Arm({ arm, label, binPath, isShardX, urlBase, serverCtx, 
 }
 
 async function driveArmA1(cdp, coords) {
+  const { Motion } = await loadNodeSdk();
   const motion = Motion.fromCdp(cdp);
   // Pre-fix runner.rs bug: Motion.createPointer(x, y) BEFORE every Motion.glideTo(x, y)
   await motion.createPointer(coords.targets.btn.cx, coords.targets.btn.cy);
@@ -1855,6 +1868,7 @@ async function driveArmA1(cdp, coords) {
 }
 
 async function driveArmA2(cdp, coords) {
+  const { Motion } = await loadNodeSdk();
   const motion = Motion.fromCdp(cdp);
   const { ox, oy } = offTargetOrigin(coords);
   await motion.createPointer(ox, oy);
