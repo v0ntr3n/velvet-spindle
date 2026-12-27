@@ -34,6 +34,7 @@ const MODE_ALIASES: Record<string, ControlMode> = {
   osinput: "os_input",
   os: "os_input",
   win32: "os_input",
+  linux: "os_input",
   motion_cdp: "motion_cdp",
   "motion-cdp": "motion_cdp",
   motioncdp: "motion_cdp",

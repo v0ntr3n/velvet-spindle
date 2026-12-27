@@ -2142,29 +2142,6 @@ pub(crate) fn bus_now() -> Option<std::sync::Arc<sync_bus::Bus>> {
 
 // ---- Zero-CDP Control Plane capabilities & IPC ----
 
-/// Active native OS-input backend identifier (`"win32"` / `"linux"` / `"unsupported"`).
-/// Integration note for `mc-integrator`: swap body to `crate::os_input::backend_name()`.
-pub(crate) fn os_input_backend_name() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "win32"
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "linux"
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        "unsupported"
-    }
-}
-
-/// Whether native OS-level input (`os_input::OsInputDriver`) is available on this host.
-/// Integration note for `mc-integrator`: swap body to `crate::os_input::is_available()`.
-pub(crate) fn os_input_is_available() -> bool {
-    cfg!(target_os = "windows")
-}
-
 #[derive(Debug, Clone, Copy)]
 struct ProfileLaunchMeta {
     headless: bool,
@@ -2247,18 +2224,18 @@ pub(crate) fn compute_recommended_mode(
     }
 }
 
-pub(crate) fn control_capabilities_for(profile_id: &str) -> ControlCapabilities {
-    let running_entry = process::Tracker::shared()
-        .running()
-        .into_iter()
+pub(crate) fn control_capabilities_for(
+    profile_id: &str,
+    running_profiles: &[process::RunningProfile],
+) -> ControlCapabilities {
+    let running_entry = running_profiles
+        .iter()
         .find(|r| r.profile_id == profile_id);
     let running = running_entry.is_some();
     let pid = running_entry
-        .as_ref()
         .map(|r| r.pid)
         .filter(|&p| p != 0);
     let cdp_ws_url = running_entry
-        .as_ref()
         .and_then(|r| r.cdp.as_ref())
         .map(|c| c.web_socket_debugger_url.clone());
     let cdp_enabled = cdp_ws_url.is_some();
@@ -2266,8 +2243,8 @@ pub(crate) fn control_capabilities_for(profile_id: &str) -> ControlCapabilities 
     let bus_info = bus_now()
         .map(|b| b.member_info(profile_id))
         .unwrap_or_default();
-    let os_input_available = os_input_is_available();
-    let os_input_backend = os_input_backend_name().to_string();
+    let os_input_available = crate::os_input::is_available();
+    let os_input_backend = crate::os_input::backend_name().to_string();
     let is_mobile = space::profile::load_raw(profile_id)
         .ok()
         .is_some_and(|st| space::profile::claims_mobile(&st.config));
@@ -2307,7 +2284,8 @@ pub(crate) fn clamp_bus_rpc_timeout_ms(timeout_ms: Option<u64>) -> u64 {
 
 #[tauri::command]
 fn get_control_capabilities(profile_id: String) -> Result<ControlCapabilities, String> {
-    Ok(control_capabilities_for(profile_id.trim()))
+    let running = space::running();
+    Ok(control_capabilities_for(profile_id.trim(), &running))
 }
 
 #[tauri::command]
@@ -4263,8 +4241,8 @@ mod command_future_tests {
         assert_eq!(caps.cdp_ws_url, None);
         assert!(!caps.bus_connected);
         assert!(!caps.bus_rpc_v2);
-        assert_eq!(caps.os_input_backend, os_input_backend_name());
-        assert_eq!(caps.os_input_available, os_input_is_available());
+        assert_eq!(caps.os_input_backend, crate::os_input::backend_name());
+        assert_eq!(caps.os_input_available, crate::os_input::is_available());
         assert_eq!(caps.recommended_mode, "motion_cdp");
     }
 }

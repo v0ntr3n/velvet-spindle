@@ -111,9 +111,11 @@ function addOptionalFinite(target: Record<string, unknown>, key: string, value: 
 function extractErrorDetails(data: unknown, status: number): { message: string; code?: string } {
   if (data && typeof data === "object" && !Array.isArray(data)) {
     const rec = data as Record<string, unknown>;
+    const topCode =
+      typeof rec["code"] === "string" && rec["code"].trim() ? rec["code"] : undefined;
     const err = rec["error"];
     if (typeof err === "string" && err.trim()) {
-      return { message: err };
+      return topCode ? { message: err, code: topCode } : { message: err };
     }
     if (err && typeof err === "object" && !Array.isArray(err)) {
       const eo = err as Record<string, unknown>;

@@ -1362,7 +1362,7 @@ fn resolve_os_input_pid(id: &str, os_available: bool) -> Result<u32, ApiError> {
             "OS_INPUT_UNSUPPORTED",
             format!(
                 "native os_input is not supported on backend '{}'",
-                crate::os_input_backend_name()
+                crate::os_input::backend_name()
             ),
         ));
     }
@@ -1477,44 +1477,16 @@ fn map_os_input_error(e: anyhow::Error) -> ApiError {
     }
 }
 
-/// Integration note for `mc-integrator`: once `mc-os-input` lands `drag_to`,
-/// swap this call to `driver.drag_to(target, from_x, from_y, to_x, to_y, button).await`.
-async fn dispatch_os_drag(
-    driver: &crate::os_input::OsInputDriver,
-    target: crate::os_input::WindowTarget,
-    from_x: f64,
-    from_y: f64,
-    to_x: f64,
-    to_y: f64,
-    button: crate::os_input::MouseButton,
-) -> anyhow::Result<()> {
-    use crate::os_input::InputDriver as _;
-    driver
-        .drag(target, from_x, from_y, to_x, to_y, button, None)
-        .await
-}
-
-/// Integration note for `mc-integrator`: once `mc-os-input` lands `press_key_chord`,
-/// swap this call to `driver.press_key_chord(target, key, modifiers).await`.
-async fn dispatch_os_key(
-    driver: &crate::os_input::OsInputDriver,
-    target: crate::os_input::WindowTarget,
-    key: &str,
-    modifiers: &[String],
-) -> anyhow::Result<()> {
-    use crate::os_input::InputDriver as _;
-    driver.press_key(target, key, modifiers).await
-}
-
 async fn get_profile_control(Path(id): Path<String>) -> ApiResult {
     let id = validate_profile_id(&id)?;
+    let running = space::running_everywhere();
     let known = space::profile::in_active_space(id)
-        || crate::process::Tracker::shared().is_running(id)
+        || running.iter().any(|r| r.profile_id == id)
         || crate::bus_now().is_some_and(|b| b.is_connected(id));
     if !known {
         return Err(refusal(&CmdError::Missing(format!("no profile {id} here"))));
     }
-    let caps = crate::control_capabilities_for(id);
+    let caps = crate::control_capabilities_for(id, &running);
     Ok(Json(serde_json::to_value(caps).unwrap_or(Value::Null)))
 }
 
@@ -1542,7 +1514,7 @@ async fn input_move(Path(id): Path<String>, ApiJson(body): ApiJson<InputMoveReq>
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
-    let pid = resolve_os_input_pid(id, crate::os_input_is_available())?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
     driver
@@ -1555,7 +1527,7 @@ async fn input_move(Path(id): Path<String>, ApiJson(body): ApiJson<InputMoveReq>
         "action": "move",
         "x": x,
         "y": y,
-        "backend": crate::os_input_backend_name(),
+        "backend": crate::os_input::backend_name(),
     })))
 }
 
@@ -1595,7 +1567,7 @@ async fn input_click(Path(id): Path<String>, ApiJson(body): ApiJson<InputClickRe
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
-    let pid = resolve_os_input_pid(id, crate::os_input_is_available())?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
     driver
@@ -1610,7 +1582,7 @@ async fn input_click(Path(id): Path<String>, ApiJson(body): ApiJson<InputClickRe
         "y": y,
         "button": button_name,
         "click_count": click_count,
-        "backend": crate::os_input_backend_name(),
+        "backend": crate::os_input::backend_name(),
     })))
 }
 
@@ -1631,6 +1603,7 @@ struct InputDragReq {
 }
 
 async fn input_drag(Path(id): Path<String>, ApiJson(body): ApiJson<InputDragReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
     let id = validate_profile_id(&id)?;
     let from_x = validate_finite("from_x", body.from_x)?;
     let from_y = validate_finite("from_y", body.from_y)?;
@@ -1641,10 +1614,11 @@ async fn input_drag(Path(id): Path<String>, ApiJson(body): ApiJson<InputDragReq>
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
-    let pid = resolve_os_input_pid(id, crate::os_input_is_available())?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
-    dispatch_os_drag(&driver, target, from_x, from_y, to_x, to_y, button)
+    driver
+        .drag_to(target, from_x, from_y, to_x, to_y, button)
         .await
         .map_err(map_os_input_error)?;
     Ok(Json(json!({
@@ -1656,7 +1630,7 @@ async fn input_drag(Path(id): Path<String>, ApiJson(body): ApiJson<InputDragReq>
         "to_x": to_x,
         "to_y": to_y,
         "button": button_name,
-        "backend": crate::os_input_backend_name(),
+        "backend": crate::os_input::backend_name(),
     })))
 }
 
@@ -1678,7 +1652,7 @@ async fn input_type(Path(id): Path<String>, ApiJson(body): ApiJson<InputTypeReq>
         ));
     }
 
-    let pid = resolve_os_input_pid(id, crate::os_input_is_available())?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = crate::os_input::WindowTarget::new(pid, 0.0, 0.0, 1.0);
     let driver = crate::os_input::OsInputDriver::new();
     driver
@@ -1690,7 +1664,7 @@ async fn input_type(Path(id): Path<String>, ApiJson(body): ApiJson<InputTypeReq>
         "profile_id": id,
         "action": "type",
         "length": body.text.chars().count(),
-        "backend": crate::os_input_backend_name(),
+        "backend": crate::os_input::backend_name(),
     })))
 }
 
@@ -1702,6 +1676,7 @@ struct InputKeyReq {
 }
 
 async fn input_key(Path(id): Path<String>, ApiJson(body): ApiJson<InputKeyReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
     let id = validate_profile_id(&id)?;
     let key = body.key.trim();
     if key.is_empty() {
@@ -1725,10 +1700,11 @@ async fn input_key(Path(id): Path<String>, ApiJson(body): ApiJson<InputKeyReq>) 
         modifiers.push(trimmed.to_string());
     }
 
-    let pid = resolve_os_input_pid(id, crate::os_input_is_available())?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = crate::os_input::WindowTarget::new(pid, 0.0, 0.0, 1.0);
     let driver = crate::os_input::OsInputDriver::new();
-    dispatch_os_key(&driver, target, key, &modifiers)
+    driver
+        .press_key_chord(target, key, &modifiers)
         .await
         .map_err(map_os_input_error)?;
     Ok(Json(json!({
@@ -1737,7 +1713,7 @@ async fn input_key(Path(id): Path<String>, ApiJson(body): ApiJson<InputKeyReq>) 
         "action": "key",
         "key": key,
         "modifiers": modifiers,
-        "backend": crate::os_input_backend_name(),
+        "backend": crate::os_input::backend_name(),
     })))
 }
 
@@ -1766,7 +1742,7 @@ async fn input_scroll(Path(id): Path<String>, ApiJson(body): ApiJson<InputScroll
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
-    let pid = resolve_os_input_pid(id, crate::os_input_is_available())?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
     driver
@@ -1781,7 +1757,7 @@ async fn input_scroll(Path(id): Path<String>, ApiJson(body): ApiJson<InputScroll
         "y": y,
         "dx": dx,
         "dy": dy,
-        "backend": crate::os_input_backend_name(),
+        "backend": crate::os_input::backend_name(),
     })))
 }
 
@@ -3456,6 +3432,13 @@ mod tests {
                 "POST /profiles/temporary" | "POST /profiles/:id/start" | "POST /automation/import" => Some(json!({})),
                 "PATCH /profiles/:id" => Some(json!({ "name": "y" })),
                 "POST /profiles/:id/cookies" => Some(json!({ "cookies": [] })),
+                "POST /profiles/:id/input/move" => Some(json!({ "x": 10.0, "y": 10.0 })),
+                "POST /profiles/:id/input/click" => Some(json!({ "x": 10.0, "y": 10.0 })),
+                "POST /profiles/:id/input/drag" => Some(json!({ "from_x": 1.0, "from_y": 2.0, "to_x": 3.0, "to_y": 4.0 })),
+                "POST /profiles/:id/input/type" => Some(json!({ "text": "x" })),
+                "POST /profiles/:id/input/key" => Some(json!({ "key": "Enter" })),
+                "POST /profiles/:id/input/scroll" => Some(json!({ "x": 1.0, "y": 2.0, "dx": 0.0, "dy": 120.0 })),
+                "POST /profiles/:id/bus/rpc" => Some(json!({ "method": "page.info" })),
                 "PATCH /folders/:folder" => Some(json!({ "name": "Renamed" })),
                 "POST /proxies" => Some(json!({ "proxy": "203.0.113.9:1080" })),
                 "POST /extensions" => Some(json!({ "path": "/nonexistent/ext.zip" })),
@@ -4749,8 +4732,8 @@ mod tests {
         assert_eq!(ctrl_v1["cdp_enabled"], json!(false));
         assert_eq!(ctrl_v1["bus_connected"], json!(true));
         assert_eq!(ctrl_v1["bus_rpc_v2"], json!(false));
-        assert_eq!(ctrl_v1["os_input_backend"], json!(crate::os_input_backend_name()));
-        assert_eq!(ctrl_v1["os_input_available"], json!(crate::os_input_is_available()));
+        assert_eq!(ctrl_v1["os_input_backend"], json!(crate::os_input::backend_name()));
+        assert_eq!(ctrl_v1["os_input_available"], json!(crate::os_input::is_available()));
         assert_eq!(ctrl_v1["recommended_mode"], json!("motion_cdp"));
 
         let (status, _, ctrl_v2) = authed("GET", &format!("/profiles/{p_v2}/control"), None).await;
@@ -4899,7 +4882,7 @@ mod tests {
         }
 
         // Valid payloads on unknown profile -> 404 (on supported OS) or 501 (on unsupported OS).
-        let expected_unknown = if crate::os_input_is_available() {
+        let expected_unknown = if crate::os_input::is_available() {
             StatusCode::NOT_FOUND
         } else {
             StatusCode::NOT_IMPLEMENTED
@@ -4923,7 +4906,7 @@ mod tests {
         }
 
         // Valid payloads on existing stopped profile -> 409 PROFILE_NOT_RUNNING (on supported OS).
-        if crate::os_input_is_available() {
+        if crate::os_input::is_available() {
             for (action, payload) in &valid_payloads {
                 let (status, _, body) = authed(
                     "POST",

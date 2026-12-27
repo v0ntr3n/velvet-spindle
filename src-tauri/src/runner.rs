@@ -604,7 +604,7 @@ fn resolve_effective_control_mode(
     let has_pid = running_pid_for_profile(profile).is_some();
     let is_headless = crate::is_profile_headless(profile);
     requested.resolve_for_session(
-        crate::os_input_is_available(),
+        crate::os_input::is_available(),
         is_headless,
         is_mobile,
         has_pid,
@@ -3021,7 +3021,7 @@ async fn run_block(
             let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
             driver
                 .as_driver()
-                .drag(target, x0, y0, x1, y1, button, None)
+                .drag_to(target, x0, y0, x1, y1, button)
                 .await?;
         }
         "scroll" => {
@@ -3136,7 +3136,7 @@ async fn run_block(
                 cdp::page_call(profile, "Motion.pressKey", args).await?;
             } else {
                 let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
-                driver.as_driver().press_key(target, &key, &mods).await?;
+                driver.as_driver().press_key_chord(target, &key, &mods).await?;
             }
         }
         "clear" => {
@@ -3171,7 +3171,7 @@ async fn run_block(
                 }
             } else if let Some((driver, target)) = desktop_driver.as_ref() {
                 let accel = vec!["Accel".to_string()];
-                driver.as_driver().press_key(*target, "a", &accel).await?;
+                driver.as_driver().press_key_chord(*target, "a", &accel).await?;
                 driver.as_driver().press_key(*target, "Backspace", &[]).await?;
             }
         }

@@ -98,9 +98,11 @@ def _add_optional_finite(target: dict[str, Any], key: str, value: Optional[float
 
 def _extract_error(data: Any, status: int) -> tuple[str, Optional[str]]:
     if isinstance(data, Mapping):
+        raw_top_code = data.get("code")
+        top_code = str(raw_top_code) if isinstance(raw_top_code, str) and raw_top_code.strip() else None
         err = data.get("error")
         if isinstance(err, str) and err.strip():
-            return err, None
+            return err, top_code
         if isinstance(err, Mapping):
             raw_code = err.get("code")
             code = str(raw_code) if raw_code is not None and str(raw_code) else None
