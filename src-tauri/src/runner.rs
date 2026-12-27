@@ -293,8 +293,19 @@ fn param_f64(params: &Value, name: &str, vars: &HashMap<String, String>) -> Opti
     })
 }
 
-/// Viewport centre of the element a selector matches.
-async fn center_of(profile: &str, selector: &str) -> Result<(f64, f64)> {
+const BUS_RPC_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const BUS_RPC_NAV_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn use_bus_for_profile(
+    profile: &str,
+    bus: Option<&crate::sync_bus::Bus>,
+    prefer_bus: bool,
+) -> bool {
+    bus.is_some_and(|b| b.supports_rpc(profile) && (prefer_bus || !cdp::is_attached(profile)))
+}
+
+/// Viewport centre of the element a selector matches via Stealth CDP (`DOM.enable` scoped).
+async fn center_of_cdp(profile: &str, selector: &str) -> Result<(f64, f64)> {
     cdp::validate_selector(selector)?;
     // Scoped DOM session so nodeId remains valid through DOM.getBoxModel and
     // DOM.disable runs immediately afterwards.
@@ -325,9 +336,89 @@ async fn center_of(profile: &str, selector: &str) -> Result<(f64, f64)> {
     .await
 }
 
-/// The visible page's size, from the browser. A finger's stroke is bounded by
-/// the glass, so a long scroll has to know how much glass there is.
-async fn viewport_size(profile: &str) -> (f64, f64) {
+/// Resolves an element's CSS viewport centre using Control Bus v2 (`dom.rect` /
+/// `dom.bounds` / `dom.query`) when available in Zero-CDP mode (or requested via
+/// `prefer_bus`), falling back cleanly to Stealth CDP when needed.
+async fn resolve_center_with_bus(
+    profile: &str,
+    selector: &str,
+    bus: Option<&crate::sync_bus::Bus>,
+    prefer_bus: bool,
+) -> Result<(f64, f64)> {
+    cdp::validate_selector(selector)?;
+    if use_bus_for_profile(profile, bus, prefer_bus) {
+        if let Some(bus) = bus {
+            match bus
+                .rpc_dom_rect(profile, selector, None, BUS_RPC_PAGE_TIMEOUT)
+                .await
+            {
+                Ok(rect) => return Ok(rect.center()),
+                Err(e) => {
+                    let can_fallback_cdp = cdp::is_attached(profile)
+                        && match e.downcast_ref::<crate::sync_bus::BusRpcError>() {
+                            Some(crate::sync_bus::BusRpcError::Remote { code, .. }) => {
+                                code == "UNKNOWN_METHOD"
+                            }
+                            Some(crate::sync_bus::BusRpcError::Disconnected { .. }) => true,
+                            _ => false,
+                        };
+                    if !can_fallback_cdp {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    center_of_cdp(profile, selector).await
+}
+
+/// Viewport centre of the element a selector matches.
+async fn center_of(profile: &str, selector: &str) -> Result<(f64, f64)> {
+    let bus = crate::bus_now();
+    resolve_center_with_bus(profile, selector, bus.as_deref(), false).await
+}
+
+/// Navigates `profile` to `url` via Control Bus v2 `nav.goto` when available in
+/// Zero-CDP mode (or `prefer_bus`), else via Stealth CDP `Page.navigate`.
+async fn navigate_with_bus(
+    profile: &str,
+    url: &str,
+    bus: Option<&crate::sync_bus::Bus>,
+    prefer_bus: bool,
+) -> Result<()> {
+    if use_bus_for_profile(profile, bus, prefer_bus) {
+        if let Some(bus) = bus {
+            bus.rpc_nav_goto(profile, url, Some("load"), None, BUS_RPC_NAV_TIMEOUT)
+                .await?;
+            return Ok(());
+        }
+    }
+    let before = current_url_with_bus(profile, bus, false).await;
+    let wait = cdp::watch(profile);
+    cdp::page_call(profile, "Page.navigate", json!({ "url": url })).await?;
+    await_load(profile, wait, &before, Duration::from_secs(30)).await;
+    Ok(())
+}
+
+async fn viewport_size_with_bus(
+    profile: &str,
+    bus: Option<&crate::sync_bus::Bus>,
+    prefer_bus: bool,
+) -> (f64, f64) {
+    if use_bus_for_profile(profile, bus, prefer_bus) {
+        if let Some(bus) = bus {
+            if let Ok(m) = bus
+                .rpc(profile, None, "page.metrics", json!({}), Duration::from_secs(5))
+                .await
+            {
+                let w = m.get("inner_w").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                let h = m.get("inner_h").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                if w > 0.0 && h > 0.0 {
+                    return (w, h);
+                }
+            }
+        }
+    }
     if let Ok(m) = cdp::page_call(profile, "Page.getLayoutMetrics", json!({})).await {
         let v = m.get("cssVisualViewport").or_else(|| m.get("visualViewport"));
         if let Some(v) = v {
@@ -341,19 +432,17 @@ async fn viewport_size(profile: &str) -> (f64, f64) {
     (800.0, 800.0)
 }
 
+/// The visible page's size, from the browser. A finger's stroke is bounded by
+/// the glass, so a long scroll has to know how much glass there is.
+async fn viewport_size(profile: &str) -> (f64, f64) {
+    let bus = crate::bus_now();
+    viewport_size_with_bus(profile, bus.as_deref(), false).await
+}
+
 /// Middle of the visible page, from the browser rather than a guess.
 async fn viewport_center(profile: &str) -> (f64, f64) {
-    if let Ok(m) = cdp::page_call(profile, "Page.getLayoutMetrics", json!({})).await {
-        let v = m.get("cssVisualViewport").or_else(|| m.get("visualViewport"));
-        if let Some(v) = v {
-            let w = v.get("clientWidth").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let h = v.get("clientHeight").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            if w > 0.0 && h > 0.0 {
-                return (w / 2.0, h / 2.0);
-            }
-        }
-    }
-    (400.0, 400.0)
+    let (w, h) = viewport_size(profile).await;
+    (w / 2.0, h / 2.0)
 }
 
 /// How long an element is given to turn up before the step gives in.
@@ -368,17 +457,17 @@ fn next_wait_backoff_ms(cur: u64) -> u64 {
     }
 }
 
-/// The element's centre, waiting for it to appear.
-///
-/// Every step that names an element goes through here. Asking once and failing
-/// is wrong on any page worth automating: the click that follows a navigation
-/// arrives while the page is still building itself, and the element it wants
-/// is a few hundred milliseconds away.
-async fn center_waiting(profile: &str, selector: &str, timeout_s: f64) -> Result<(f64, f64)> {
+async fn center_waiting_prefer(
+    profile: &str,
+    selector: &str,
+    timeout_s: f64,
+    prefer_bus: bool,
+) -> Result<(f64, f64)> {
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.clamp(0.0, 600.0));
     let mut backoff_ms = 200u64;
     loop {
-        match center_of(profile, selector).await {
+        let bus = crate::bus_now();
+        match resolve_center_with_bus(profile, selector, bus.as_deref(), prefer_bus).await {
             Ok(p) => return Ok(p),
             Err(e) => {
                 // Reported at the moment of giving up, so the message says what
@@ -395,6 +484,27 @@ async fn center_waiting(profile: &str, selector: &str, timeout_s: f64) -> Result
             }
         }
     }
+}
+
+/// The element's centre, waiting for it to appear.
+///
+/// Every step that names an element goes through here. Asking once and failing
+/// is wrong on any page worth automating: the click that follows a navigation
+/// arrives while the page is still building itself, and the element it wants
+/// is a few hundred milliseconds away.
+async fn center_waiting(profile: &str, selector: &str, timeout_s: f64) -> Result<(f64, f64)> {
+    center_waiting_prefer(profile, selector, timeout_s, false).await
+}
+
+async fn center_waiting_for_step(
+    profile: &str,
+    selector: &str,
+    timeout_s: f64,
+    p: &Value,
+    vars: &HashMap<String, String>,
+) -> Result<(f64, f64)> {
+    let prefer_bus = resolve_control_mode(p, vars) == crate::os_input::ControlMode::OsInput;
+    center_waiting_prefer(profile, selector, timeout_s, prefer_bus).await
 }
 
 /// Waits for `selector` to appear on `profile` within `timeout_s`, using
@@ -438,9 +548,26 @@ async fn click_at(profile: &str, x: f64, y: f64, button: &str) -> Result<()> {
     Ok(())
 }
 
+/// Pure precedence resolver: step param (`controlMode` / `control_mode`) >
+/// `SHARDX_CONTROL_MODE` env var > `settings.default_control_mode` > `MotionCdp`.
+fn resolve_control_mode_with_fallbacks(
+    p: &Value,
+    vars: &HashMap<String, String>,
+    env_mode: Option<crate::os_input::ControlMode>,
+    settings_mode: Option<crate::os_input::ControlMode>,
+) -> crate::os_input::ControlMode {
+    if let Some(raw) = param(p, "controlMode").or_else(|| param(p, "control_mode")) {
+        let expanded = expand(raw, vars);
+        if let Ok(mode) = expanded.parse::<crate::os_input::ControlMode>() {
+            return mode;
+        }
+    }
+    env_mode.or(settings_mode).unwrap_or_default()
+}
+
 /// Resolves the requested [`crate::os_input::ControlMode`] from step parameters
-/// (`controlMode` / `control_mode`) or `SHARDX_CONTROL_MODE`, defaulting to
-/// `ControlMode::MotionCdp` for full compatibility with existing flows.
+/// (`controlMode` / `control_mode`), `SHARDX_CONTROL_MODE`, or persisted
+/// `settings.default_control_mode`, defaulting to `ControlMode::MotionCdp`.
 fn resolve_control_mode(
     p: &Value,
     vars: &HashMap<String, String>,
@@ -451,7 +578,13 @@ fn resolve_control_mode(
             return mode;
         }
     }
-    crate::os_input::ControlMode::from_env().unwrap_or_default()
+    if let Some(env_mode) = crate::os_input::ControlMode::from_env() {
+        return env_mode;
+    }
+    let settings_mode = crate::settings::load()
+        .ok()
+        .and_then(|s| s.parsed_default_control_mode());
+    resolve_control_mode_with_fallbacks(p, vars, None, settings_mode)
 }
 
 fn running_pid_for_profile(profile: &str) -> Option<u32> {
@@ -469,22 +602,41 @@ fn resolve_effective_control_mode(
     is_mobile: bool,
 ) -> crate::os_input::ControlMode {
     let has_pid = running_pid_for_profile(profile).is_some();
-    requested.resolve_for_session(cfg!(windows), false, is_mobile, has_pid)
+    let is_headless = crate::is_profile_headless(profile);
+    requested.resolve_for_session(
+        crate::os_input_is_available(),
+        is_headless,
+        is_mobile,
+        has_pid,
+    )
 }
 
 async fn window_target_for_profile(profile: &str) -> Result<crate::os_input::WindowTarget> {
     let pid = running_pid_for_profile(profile)
         .ok_or_else(|| anyhow!("profile {profile} has no running browser PID for os_input"))?;
-    let (css_w, css_h) = viewport_size(profile).await;
-    let dpr = crate::space::profile::load_raw(profile)
-        .ok()
-        .and_then(|st| {
-            st.config
-                .get("screen")
-                .and_then(|s| s.get("device_pixel_ratio"))
-                .and_then(|v| v.as_f64())
+    let bus = crate::bus_now();
+    let (css_w, css_h) = viewport_size_with_bus(profile, bus.as_deref(), true).await;
+    let bus_dpr = if let Some(b) = bus.as_deref().filter(|b| b.supports_rpc(profile)) {
+        b.rpc(profile, None, "page.metrics", json!({}), Duration::from_secs(2))
+            .await
+            .ok()
+            .and_then(|m| m.get("dpr").and_then(|v| v.as_f64()))
+            .filter(|&v| v.is_finite() && v > 0.0)
+    } else {
+        None
+    };
+    let dpr = bus_dpr
+        .or_else(|| {
+            crate::space::profile::load_raw(profile)
+                .ok()
+                .and_then(|st| {
+                    st.config
+                        .get("screen")
+                        .and_then(|s| s.get("device_pixel_ratio"))
+                        .and_then(|v| v.as_f64())
+                })
+                .filter(|&v| v.is_finite() && v > 0.0)
         })
-        .filter(|&v| v.is_finite() && v > 0.0)
         .unwrap_or(1.0);
 
     #[cfg(windows)]
@@ -671,6 +823,33 @@ impl DesktopDriver {
         match self {
             Self::MotionCdp(d) => d,
             Self::OsInput(d) => d,
+        }
+    }
+}
+
+async fn dispatch_desktop_pointer(
+    driver: &dyn crate::os_input::InputDriver,
+    target: crate::os_input::WindowTarget,
+    kind: &str,
+    x: f64,
+    y: f64,
+) -> Result<()> {
+    match kind {
+        "hover" | "move" => driver.move_to(target, x, y, None).await,
+        "doubleClick" => {
+            driver
+                .click(target, x, y, crate::os_input::MouseButton::Left, 2, None)
+                .await
+        }
+        "rightClick" => {
+            driver
+                .click(target, x, y, crate::os_input::MouseButton::Right, 1, None)
+                .await
+        }
+        _ => {
+            driver
+                .click(target, x, y, crate::os_input::MouseButton::Left, 1, None)
+                .await
         }
     }
 }
@@ -1117,6 +1296,11 @@ async fn ensure_browser(bound: &Bound, run: &Run) -> Result<()> {
         cdp::mark_run(&bound.id);
         return Ok(());
     }
+    // Zero-CDP mode: a running browser already connected over Control Bus v2
+    // does not need a CDP websocket session attached.
+    if crate::bus_now().is_some_and(|b| b.supports_rpc(&bound.id)) {
+        return Ok(());
+    }
     if process::Tracker::shared().cdp(&bound.id).is_none() {
         let (port, token) = bus_details().await?;
         launch::launch_for_run(&run.space, &bound.id, port, &token).await?;
@@ -1222,9 +1406,30 @@ fn gather_text(node: &Value, out: &mut String) {
     }
 }
 
-/// The text under the first element a selector matches.
-async fn element_text(profile: &str, selector: &str) -> Result<String> {
+async fn element_text_with_bus(
+    profile: &str,
+    selector: &str,
+    bus: Option<&crate::sync_bus::Bus>,
+    prefer_bus: bool,
+) -> Result<String> {
     cdp::validate_selector(selector)?;
+    if use_bus_for_profile(profile, bus, prefer_bus) {
+        if let Some(bus) = bus {
+            let res = bus
+                .rpc(
+                    profile,
+                    None,
+                    "dom.text",
+                    json!({ "selector": selector }),
+                    BUS_RPC_PAGE_TIMEOUT,
+                )
+                .await?;
+            if let Some(txt) = res.get("text").and_then(|v| v.as_str()) {
+                return Ok(txt.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+            return Err(anyhow!("dom.text returned no text for {selector}"));
+        }
+    }
     let sel = selector.to_string();
     cdp::with_dom(profile, move |dom| async move {
         let node = *dom
@@ -1247,8 +1452,29 @@ async fn element_text(profile: &str, selector: &str) -> Result<String> {
     .await
 }
 
-/// Where the page is now. Empty when the browser will not say.
-async fn current_url(profile: &str) -> String {
+/// The text under the first element a selector matches.
+async fn element_text(profile: &str, selector: &str) -> Result<String> {
+    let bus = crate::bus_now();
+    element_text_with_bus(profile, selector, bus.as_deref(), false).await
+}
+
+async fn current_url_with_bus(
+    profile: &str,
+    bus: Option<&crate::sync_bus::Bus>,
+    prefer_bus: bool,
+) -> String {
+    if use_bus_for_profile(profile, bus, prefer_bus) {
+        if let Some(bus) = bus {
+            if let Ok(info) = bus
+                .rpc(profile, None, "page.info", json!({}), Duration::from_secs(5))
+                .await
+            {
+                if let Some(url) = info.get("url").and_then(|v| v.as_str()) {
+                    return url.to_string();
+                }
+            }
+        }
+    }
     let Ok(hist) = cdp::page_call(profile, "Page.getNavigationHistory", json!({})).await else {
         return String::new();
     };
@@ -1260,6 +1486,12 @@ async fn current_url(profile: &str) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+/// Where the page is now. Empty when the browser will not say.
+async fn current_url(profile: &str) -> String {
+    let bus = crate::bus_now();
+    current_url_with_bus(profile, bus.as_deref(), false).await
 }
 
 struct TopFrameSnapshot {
@@ -2416,10 +2648,10 @@ async fn run_block(
     match block.kind.as_str() {
         "goto" => {
             let url = expand(param(p, "url").context("no address")?, vars);
-            let before = current_url(profile).await;
-            let wait = cdp::watch(profile);
-            cdp::page_call(profile, "Page.navigate", json!({ "url": url })).await?;
-            await_load(profile, wait, &before, Duration::from_secs(30)).await;
+            let prefer_bus =
+                resolve_control_mode(p, vars) == crate::os_input::ControlMode::OsInput;
+            let bus = crate::bus_now();
+            navigate_with_bus(profile, &url, bus.as_deref(), prefer_bus).await?;
         }
         "proxy.swap" => {
             // Hot-swap the profile's proxy through the core, no restart. Empty
@@ -2484,6 +2716,14 @@ async fn run_block(
             return Ok(Flow::Next);
         }
         "reload" => {
+            let bus = crate::bus_now();
+            if use_bus_for_profile(profile, bus.as_deref(), false) {
+                if let Some(bus) = bus.as_deref() {
+                    bus.rpc(profile, None, "nav.reload", json!({}), BUS_RPC_NAV_TIMEOUT)
+                        .await?;
+                    return Ok(Flow::Next);
+                }
+            }
             let wait = cdp::watch(profile);
             cdp::page_call(profile, "Page.reload", json!({})).await?;
             if let Some(w) = wait {
@@ -2491,6 +2731,19 @@ async fn run_block(
             }
         }
         "back" | "forward" => {
+            let bus = crate::bus_now();
+            if use_bus_for_profile(profile, bus.as_deref(), false) {
+                if let Some(bus) = bus.as_deref() {
+                    let method = if block.kind == "back" {
+                        "nav.back"
+                    } else {
+                        "nav.forward"
+                    };
+                    bus.rpc(profile, None, method, json!({}), BUS_RPC_NAV_TIMEOUT)
+                        .await?;
+                    return Ok(Flow::Next);
+                }
+            }
             let hist = cdp::page_call(profile, "Page.getNavigationHistory", json!({})).await?;
             let idx = hist.get("currentIndex").and_then(|v| v.as_i64()).unwrap_or(0);
             let entries = hist
@@ -2675,9 +2928,12 @@ async fn run_block(
                 vars.insert(check_var_name(into)?, t);
             }
         }
-        "click" | "doubleClick" | "rightClick" | "hover" => {
+        "click" | "doubleClick" | "rightClick" | "hover" | "move" => {
             let (x, y) = match param(p, "selector") {
-                Some(sel) => center_waiting(profile, &expand(sel, vars), wait_for(p, vars)).await?,
+                Some(sel) => {
+                    center_waiting_for_step(profile, &expand(sel, vars), wait_for(p, vars), p, vars)
+                        .await?
+                }
                 None => (
                     param_f64(p, "x", vars).context("no target")?,
                     param_f64(p, "y", vars).context("no target")?,
@@ -2693,9 +2949,10 @@ async fn run_block(
                     // A phone has no cursor and nothing to hover with. Refused
                     // loudly rather than skipped: a project whose menu opens on
                     // hover must stop, not pretend it worked.
-                    "hover" => {
+                    "hover" | "move" => {
                         return Err(anyhow!(
-                            "this profile is a phone and has no cursor — replace \"hover\"                              with a tap or a long press"
+                            "this profile is a phone and has no cursor — replace \"{}\" with a tap or a long press",
+                            block.kind
                         ))
                     }
                     // The phone's context menu IS a long press.
@@ -2713,27 +2970,7 @@ async fn run_block(
                 }
             } else {
                 let (driver, target) = DesktopDriver::select(profile, p, vars, bound.mobile).await?;
-                match block.kind.as_str() {
-                    "hover" => driver.as_driver().move_to(target, x, y, None).await?,
-                    "doubleClick" => {
-                        driver
-                            .as_driver()
-                            .click(target, x, y, crate::os_input::MouseButton::Left, 2, None)
-                            .await?
-                    }
-                    "rightClick" => {
-                        driver
-                            .as_driver()
-                            .click(target, x, y, crate::os_input::MouseButton::Right, 1, None)
-                            .await?
-                    }
-                    _ => {
-                        driver
-                            .as_driver()
-                            .click(target, x, y, crate::os_input::MouseButton::Left, 1, None)
-                            .await?
-                    }
-                }
+                dispatch_desktop_pointer(driver.as_driver(), target, &block.kind, x, y).await?;
             }
             if follows_new_tab(&block.kind, p) {
                 follow_new_tab(profile, tabs_before, run).await?;
@@ -2746,11 +2983,11 @@ async fn run_block(
             let (x0, y0) = if from.trim().is_empty() {
                 viewport_center(profile).await
             } else {
-                center_waiting(profile, &from, wait_for(p, vars)).await?
+                center_waiting_for_step(profile, &from, wait_for(p, vars), p, vars).await?
             };
             let (x1, y1) = if block.kind == "drag" {
                 let to = expand(param(p, "to").context("no element to drag onto")?, vars);
-                center_waiting(profile, &to, wait_for(p, vars)).await?
+                center_waiting_for_step(profile, &to, wait_for(p, vars), p, vars).await?
             } else {
                 let dx = param_f64(p, "dx", vars).unwrap_or(0.0);
                 let dy = param_f64(p, "dy", vars).unwrap_or(0.0);
@@ -2799,7 +3036,10 @@ async fn run_block(
             // 400,400 landed outside a small window and inside a sidebar in a
             // wide one.
             let (px, py) = match param(p, "selector") {
-                Some(sel) => center_waiting(profile, &expand(sel, vars), wait_for(p, vars)).await?,
+                Some(sel) => {
+                    center_waiting_for_step(profile, &expand(sel, vars), wait_for(p, vars), p, vars)
+                        .await?
+                }
                 None => viewport_center(profile).await,
             };
             if bound.mobile {
@@ -2847,7 +3087,9 @@ async fn run_block(
                 Some(DesktopDriver::select(profile, p, vars, bound.mobile).await?)
             };
             if let Some(sel) = param(p, "selector") {
-                let (x, y) = center_waiting(profile, &expand(sel, vars), wait_for(p, vars)).await?;
+                let (x, y) =
+                    center_waiting_for_step(profile, &expand(sel, vars), wait_for(p, vars), p, vars)
+                        .await?;
                 if bound.mobile {
                     touch_front(profile).await;
                     cdp::page_call(profile, "Motion.touchTap", json!({ "x": x, "y": y })).await?;
@@ -2867,7 +3109,7 @@ async fn run_block(
                 }
             }
         }
-        "press" => {
+        "press" | "pressKey" => {
             let key = expand(param(p, "key").context("no key")?, vars);
             let mods: Vec<String> = param(p, "modifiers")
                 .map(|m| {
@@ -2904,7 +3146,9 @@ async fn run_block(
                 Some(DesktopDriver::select(profile, p, vars, bound.mobile).await?)
             };
             if let Some(sel) = param(p, "selector") {
-                let (x, y) = center_waiting(profile, &expand(sel, vars), wait_for(p, vars)).await?;
+                let (x, y) =
+                    center_waiting_for_step(profile, &expand(sel, vars), wait_for(p, vars), p, vars)
+                        .await?;
                 if bound.mobile {
                     touch_front(profile).await;
                     cdp::page_call(profile, "Motion.touchTap", json!({ "x": x, "y": y })).await?;
@@ -4820,6 +5064,8 @@ mod tests {
 
     #[test]
     fn resolve_control_mode_respects_step_params_and_defaults_to_motion_cdp() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("runner-resolve-control-mode").with_config();
         let mut vars = HashMap::new();
         vars.insert("mode".into(), "os_input".into());
 
@@ -4897,5 +5143,245 @@ mod tests {
         assert!(sent.iter().any(|m| m.as_str() == "Motion.enterText"));
         assert!(sent.iter().any(|m| m.as_str() == "Motion.pressKey"));
         assert!(sent.iter().any(|m| m.as_str() == "Motion.destroyPointer"));
+    }
+
+    #[test]
+    fn resolve_control_mode_precedence_step_env_settings_default() {
+        use crate::os_input::ControlMode;
+
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("runner-control-mode-settings").with_config();
+
+        let vars = HashMap::new();
+        // Precedence: step param > env > settings > default (MotionCdp).
+        assert_eq!(
+            resolve_control_mode_with_fallbacks(
+                &json!({ "controlMode": "motion_cdp" }),
+                &vars,
+                Some(ControlMode::OsInput),
+                Some(ControlMode::Auto),
+            ),
+            ControlMode::MotionCdp
+        );
+        assert_eq!(
+            resolve_control_mode_with_fallbacks(
+                &json!({}),
+                &vars,
+                Some(ControlMode::OsInput),
+                Some(ControlMode::Auto),
+            ),
+            ControlMode::OsInput
+        );
+        assert_eq!(
+            resolve_control_mode_with_fallbacks(
+                &json!({}),
+                &vars,
+                None,
+                Some(ControlMode::Auto),
+            ),
+            ControlMode::Auto
+        );
+        assert_eq!(
+            resolve_control_mode_with_fallbacks(&json!({}), &vars, None, None),
+            ControlMode::MotionCdp
+        );
+
+        // Live settings persistence fallback when SHARDX_CONTROL_MODE env is unset.
+        if std::env::var_os("SHARDX_CONTROL_MODE").is_none() {
+            let mut s = crate::settings::load().unwrap();
+            s.default_control_mode = Some("auto".into());
+            crate::settings::save(&s).unwrap();
+            assert_eq!(resolve_control_mode(&json!({}), &vars), ControlMode::Auto);
+
+            s.default_control_mode = Some("os_input".into());
+            crate::settings::save(&s).unwrap();
+            assert_eq!(resolve_control_mode(&json!({}), &vars), ControlMode::OsInput);
+
+            // Step override still wins over persisted settings.
+            assert_eq!(
+                resolve_control_mode(&json!({ "controlMode": "motion_cdp" }), &vars),
+                ControlMode::MotionCdp
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_cdp_bus_v2_page_helpers_and_stealth_cdp_fallback() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let bus = crate::sync_bus::Bus::start("tok-runner-zero".into())
+            .await
+            .unwrap();
+        let pid_zero = format!("runner-zero-{}", uuid::Uuid::new_v4().simple());
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", bus.port))
+            .await
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut r = BufReader::new(r);
+        let hello = json!({
+            "hello": "default",
+            "token": "tok-runner-zero",
+            "profile": pid_zero,
+            "protocol_version": 2,
+            "capabilities": ["rpc-v2"],
+        });
+        w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        for _ in 0..50 {
+            if bus.supports_rpc(&pid_zero) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bus.supports_rpc(&pid_zero));
+        assert!(!cdp::is_attached(&pid_zero));
+
+        // Spawn mock v2 browser handler for nav.goto, dom.rect, page.metrics, page.info, dom.text.
+        let browser = tokio::spawn(async move {
+            let mut line = String::new();
+            let mut handled = Vec::new();
+            while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(line.trim()).unwrap();
+                let method = req["method"].as_str().unwrap().to_string();
+                let result = match method.as_str() {
+                    "nav.goto" => json!({ "url": req["params"]["url"], "status": 200 }),
+                    "dom.rect" => json!({ "x": 100.0, "y": 40.0, "width": 50.0, "height": 20.0 }),
+                    "page.metrics" => json!({ "inner_w": 1280.0, "inner_h": 720.0, "dpr": 1.25 }),
+                    "page.info" => json!({ "url": "http://127.0.0.1/app", "title": "App", "ready_state": "complete" }),
+                    "dom.text" => json!({ "text": "  Zero CDP  " }),
+                    other => panic!("unexpected rpc method: {other}"),
+                };
+                handled.push(method);
+                let reply = json!({ "id": req["id"], "ok": true, "result": result });
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                line.clear();
+                if handled.len() == 5 {
+                    break;
+                }
+            }
+            handled
+        });
+
+        // 1. Zero-CDP Bus v2 path (no CDP session attached).
+        navigate_with_bus(&pid_zero, "http://127.0.0.1/app", Some(bus.as_ref()), false)
+            .await
+            .expect("nav.goto over bus v2");
+        let center = resolve_center_with_bus(&pid_zero, "#cta", Some(bus.as_ref()), false)
+            .await
+            .expect("dom.rect over bus v2");
+        assert_eq!(center, (125.0, 50.0));
+        let vp = viewport_size_with_bus(&pid_zero, Some(bus.as_ref()), false).await;
+        assert_eq!(vp, (1280.0, 720.0));
+        let url = current_url_with_bus(&pid_zero, Some(bus.as_ref()), false).await;
+        assert_eq!(url, "http://127.0.0.1/app");
+        let txt = element_text_with_bus(&pid_zero, "#cta", Some(bus.as_ref()), false)
+            .await
+            .expect("dom.text over bus v2");
+        assert_eq!(txt, "Zero CDP");
+
+        let handled = browser.await.unwrap();
+        assert_eq!(
+            handled,
+            vec!["nav.goto", "dom.rect", "page.metrics", "page.info", "dom.text"]
+        );
+
+        // 2. Stealth CDP fallback when no Bus v2 member is available.
+        let pid_cdp = format!("runner-cdp-fb-{}", uuid::Uuid::new_v4().simple());
+        let calls = cdp::tests::install_mock_session(&pid_cdp, |method, _| match method {
+            "DOM.enable" | "DOM.disable" => Ok(json!({})),
+            "DOM.getDocument" => Ok(json!({ "root": { "nodeId": 1 } })),
+            "DOM.querySelectorAll" => Ok(json!({ "nodeIds": [9] })),
+            "DOM.getBoxModel" => Ok(json!({
+                "model": { "content": [20.0, 30.0, 60.0, 30.0, 60.0, 70.0, 20.0, 70.0] }
+            })),
+            "Page.getNavigationHistory" => Ok(json!({
+                "currentIndex": 0,
+                "entries": [{ "url": "http://127.0.0.1/cdp" }]
+            })),
+            "Page.navigate" => Ok(json!({})),
+            "Page.getFrameTree" => Ok(json!({
+                "frameTree": { "frame": { "loaderId": "l1", "url": "http://127.0.0.1/cdp" } }
+            })),
+            _ => Ok(json!({})),
+        });
+        let cdp_center = resolve_center_with_bus(&pid_cdp, "#btn", Some(bus.as_ref()), false)
+            .await
+            .expect("fallback to stealth CDP DOM query");
+        assert_eq!(cdp_center, (40.0, 50.0));
+        navigate_with_bus(&pid_cdp, "http://127.0.0.1/cdp", Some(bus.as_ref()), false)
+            .await
+            .expect("fallback to stealth CDP Page.navigate");
+        cdp::tests::remove_mock_session(&pid_cdp);
+
+        let sent = calls.lock().unwrap().clone();
+        assert!(sent.contains(&"DOM.enable".to_string()));
+        assert!(sent.contains(&"DOM.disable".to_string()));
+        assert!(sent.contains(&"Page.navigate".to_string()));
+    }
+
+    #[tokio::test]
+    async fn desktop_pointer_dispatch_covers_click_hover_move_double_and_right_click() {
+        use crate::os_input::{DriverFuture, InputDriver, MouseButton, WindowTarget};
+
+        struct RecordingDriver(Mutex<Vec<String>>);
+
+        impl InputDriver for RecordingDriver {
+            fn move_to<'a>(&'a self, _: WindowTarget, x: f64, y: f64, _: Option<f64>) -> DriverFuture<'a> {
+                self.0.lock().unwrap().push(format!("move:{x},{y}"));
+                Box::pin(async { Ok(()) })
+            }
+            fn click<'a>(&'a self, _: WindowTarget, x: f64, y: f64, b: MouseButton, c: u32, _: Option<f64>) -> DriverFuture<'a> {
+                self.0.lock().unwrap().push(format!("click:{b:?}:{c}:{x},{y}"));
+                Box::pin(async { Ok(()) })
+            }
+            fn drag<'a>(&'a self, _: WindowTarget, x0: f64, y0: f64, x1: f64, y1: f64, b: MouseButton, _: Option<f64>) -> DriverFuture<'a> {
+                self.0.lock().unwrap().push(format!("drag:{b:?}:{x0},{y0}->{x1},{y1}"));
+                Box::pin(async { Ok(()) })
+            }
+            fn wheel<'a>(&'a self, _: WindowTarget, x: f64, y: f64, dx: f64, dy: f64) -> DriverFuture<'a> {
+                self.0.lock().unwrap().push(format!("wheel:{x},{y}:{dx},{dy}"));
+                Box::pin(async { Ok(()) })
+            }
+            fn type_text<'a>(&'a self, _: WindowTarget, text: &'a str) -> DriverFuture<'a> {
+                self.0.lock().unwrap().push(format!("type:{text}"));
+                Box::pin(async { Ok(()) })
+            }
+            fn press_key<'a>(&'a self, _: WindowTarget, key: &'a str, mods: &'a [String]) -> DriverFuture<'a> {
+                self.0.lock().unwrap().push(format!("key:{key}:{mods:?}"));
+                Box::pin(async { Ok(()) })
+            }
+            fn reset<'a>(&'a self, _: WindowTarget) -> DriverFuture<'a> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let drv = RecordingDriver(Mutex::new(Vec::new()));
+        let target = WindowTarget::new(1234, 0.0, 87.0, 1.0);
+
+        dispatch_desktop_pointer(&drv, target, "hover", 10.0, 20.0).await.unwrap();
+        dispatch_desktop_pointer(&drv, target, "move", 30.0, 40.0).await.unwrap();
+        dispatch_desktop_pointer(&drv, target, "click", 50.0, 60.0).await.unwrap();
+        dispatch_desktop_pointer(&drv, target, "doubleClick", 70.0, 80.0).await.unwrap();
+        dispatch_desktop_pointer(&drv, target, "rightClick", 90.0, 100.0).await.unwrap();
+        drv.drag(target, 1.0, 2.0, 3.0, 4.0, MouseButton::Left, None).await.unwrap();
+        drv.wheel(target, 50.0, 60.0, 0.0, 240.0).await.unwrap();
+        drv.type_text(target, "abc").await.unwrap();
+        drv.press_key(target, "Enter", &["Control".into()]).await.unwrap();
+
+        let log = drv.0.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            vec![
+                "move:10,20",
+                "move:30,40",
+                "click:Left:1:50,60",
+                "click:Left:2:70,80",
+                "click:Right:1:90,100",
+                "drag:Left:1,2->3,4",
+                "wheel:50,60:0,240",
+                "type:abc",
+                "key:Enter:[\"Control\"]",
+            ]
+        );
     }
 }

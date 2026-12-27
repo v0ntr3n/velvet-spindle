@@ -2140,6 +2140,213 @@ pub(crate) fn bus_now() -> Option<std::sync::Arc<sync_bus::Bus>> {
     BUS.get().cloned()
 }
 
+// ---- Zero-CDP Control Plane capabilities & IPC ----
+
+/// Active native OS-input backend identifier (`"win32"` / `"linux"` / `"unsupported"`).
+/// Integration note for `mc-integrator`: swap body to `crate::os_input::backend_name()`.
+pub(crate) fn os_input_backend_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "win32"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "linux"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        "unsupported"
+    }
+}
+
+/// Whether native OS-level input (`os_input::OsInputDriver`) is available on this host.
+/// Integration note for `mc-integrator`: swap body to `crate::os_input::is_available()`.
+pub(crate) fn os_input_is_available() -> bool {
+    cfg!(target_os = "windows")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProfileLaunchMeta {
+    headless: bool,
+    #[allow(dead_code)]
+    zero_cdp: bool,
+    #[allow(dead_code)]
+    control_mode: crate::os_input::ControlMode,
+}
+
+fn launch_meta_map() -> &'static std::sync::RwLock<std::collections::HashMap<String, ProfileLaunchMeta>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, ProfileLaunchMeta>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn record_profile_launch_meta(
+    profile_id: &str,
+    headless: bool,
+    zero_cdp: bool,
+    control_mode: crate::os_input::ControlMode,
+) {
+    if let Ok(mut g) = launch_meta_map().write() {
+        g.insert(
+            profile_id.to_string(),
+            ProfileLaunchMeta {
+                headless,
+                zero_cdp,
+                control_mode,
+            },
+        );
+    }
+}
+
+pub(crate) fn clear_profile_launch_meta(profile_id: &str) {
+    if let Ok(mut g) = launch_meta_map().write() {
+        g.remove(profile_id);
+    }
+}
+
+pub(crate) fn is_profile_headless(profile_id: &str) -> bool {
+    if !process::Tracker::shared().is_running(profile_id) {
+        return false;
+    }
+    launch_meta_map()
+        .read()
+        .ok()
+        .and_then(|g| g.get(profile_id).map(|m| m.headless))
+        .unwrap_or(false)
+}
+
+/// Live Zero-CDP control & transport capability snapshot for a profile.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ControlCapabilities {
+    pub profile_id: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub cdp_enabled: bool,
+    pub cdp_ws_url: Option<String>,
+    pub bus_connected: bool,
+    pub bus_rpc_v2: bool,
+    pub os_input_available: bool,
+    pub os_input_backend: String,
+    pub recommended_mode: String,
+}
+
+/// Pure recommendation rule: `"os_input"` when running a visible desktop session
+/// with native OS input available, else `"motion_cdp"`.
+pub(crate) fn compute_recommended_mode(
+    running: bool,
+    has_pid: bool,
+    is_headless: bool,
+    is_mobile: bool,
+    os_input_available: bool,
+) -> &'static str {
+    if running && has_pid && !is_headless && !is_mobile && os_input_available {
+        "os_input"
+    } else {
+        "motion_cdp"
+    }
+}
+
+pub(crate) fn control_capabilities_for(profile_id: &str) -> ControlCapabilities {
+    let running_entry = process::Tracker::shared()
+        .running()
+        .into_iter()
+        .find(|r| r.profile_id == profile_id);
+    let running = running_entry.is_some();
+    let pid = running_entry
+        .as_ref()
+        .map(|r| r.pid)
+        .filter(|&p| p != 0);
+    let cdp_ws_url = running_entry
+        .as_ref()
+        .and_then(|r| r.cdp.as_ref())
+        .map(|c| c.web_socket_debugger_url.clone());
+    let cdp_enabled = cdp_ws_url.is_some();
+
+    let bus_info = bus_now()
+        .map(|b| b.member_info(profile_id))
+        .unwrap_or_default();
+    let os_input_available = os_input_is_available();
+    let os_input_backend = os_input_backend_name().to_string();
+    let is_mobile = space::profile::load_raw(profile_id)
+        .ok()
+        .is_some_and(|st| space::profile::claims_mobile(&st.config));
+    let is_headless = is_profile_headless(profile_id);
+    let recommended_mode = compute_recommended_mode(
+        running,
+        pid.is_some(),
+        is_headless,
+        is_mobile,
+        os_input_available,
+    )
+    .to_string();
+
+    ControlCapabilities {
+        profile_id: profile_id.to_string(),
+        running,
+        pid,
+        cdp_enabled,
+        cdp_ws_url,
+        bus_connected: bus_info.connected,
+        bus_rpc_v2: bus_info.supports_rpc,
+        os_input_available,
+        os_input_backend,
+        recommended_mode,
+    }
+}
+
+/// Default and ceiling timeouts (ms) for Control Bus v2 RPC calls.
+pub(crate) const DEFAULT_BUS_RPC_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const MAX_BUS_RPC_TIMEOUT_MS: u64 = 60_000;
+
+pub(crate) fn clamp_bus_rpc_timeout_ms(timeout_ms: Option<u64>) -> u64 {
+    timeout_ms
+        .unwrap_or(DEFAULT_BUS_RPC_TIMEOUT_MS)
+        .clamp(1, MAX_BUS_RPC_TIMEOUT_MS)
+}
+
+#[tauri::command]
+fn get_control_capabilities(profile_id: String) -> Result<ControlCapabilities, String> {
+    Ok(control_capabilities_for(profile_id.trim()))
+}
+
+#[tauri::command]
+async fn bus_rpc_call(
+    profile_id: String,
+    method: String,
+    params: Option<Value>,
+    tab_id: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<Value, String> {
+    let pid = profile_id.trim();
+    if pid.is_empty() {
+        return Err("profile_id must not be empty".into());
+    }
+    let meth = method.trim();
+    if meth.is_empty() {
+        return Err("method must not be empty".into());
+    }
+    let bus = bus_now().ok_or_else(|| {
+        format!("BUS_RPC_UNSUPPORTED: control bus is not active for profile '{pid}'")
+    })?;
+    if !bus.supports_rpc(pid) {
+        return Err(format!(
+            "BUS_RPC_UNSUPPORTED: profile '{pid}' is not connected with Control Bus v2"
+        ));
+    }
+    let clamped_ms = clamp_bus_rpc_timeout_ms(timeout_ms);
+    let tab = tab_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    bus.rpc(
+        pid,
+        tab,
+        meth,
+        params.unwrap_or_else(|| serde_json::json!({})),
+        std::time::Duration::from_millis(clamped_ms),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Opens (or re-focuses) the floating control panel for a group. Same bundle,
 /// addressed by hash — a 60px strip does not warrant its own vite entry point.
 fn open_sync_panel(app: &tauri::AppHandle, group: &str) {
@@ -3249,6 +3456,8 @@ pub fn run() {
             host_hardware,
             api_info,
             api_regenerate_token,
+            get_control_capabilities,
+            bus_rpc_call,
             ps_get_key,
             ps_set_key,
             ps_me,
@@ -4003,6 +4212,7 @@ mod command_future_tests {
             ("process_kill", std::mem::size_of_val(&process_kill(s()))),
             ("profile_focus_window", std::mem::size_of_val(&profile_focus_window(s()))),
             ("mcp_download", std::mem::size_of_val(&mcp_download(s()))),
+            ("bus_rpc_call", std::mem::size_of_val(&bus_rpc_call(s(), s(), None, None, None))),
         ];
         // The starts go through launch_using's box; everything else stays well under a tenth of a stack.
         assert!(sizes[0].1 < 4 * 1024, "launch future is {} bytes", sizes[0].1);
@@ -4031,5 +4241,30 @@ mod command_future_tests {
                 .await
                 .expect("bus socket must stay connectable after initializing runtime drops");
         });
+    }
+
+    #[test]
+    fn recommended_mode_matrix_matches_visible_desktop_rule() {
+        assert_eq!(compute_recommended_mode(true, true, false, false, true), "os_input");
+        assert_eq!(compute_recommended_mode(false, false, false, false, true), "motion_cdp");
+        assert_eq!(compute_recommended_mode(true, false, false, false, true), "motion_cdp");
+        assert_eq!(compute_recommended_mode(true, true, true, false, true), "motion_cdp");
+        assert_eq!(compute_recommended_mode(true, true, false, true, true), "motion_cdp");
+        assert_eq!(compute_recommended_mode(true, true, false, false, false), "motion_cdp");
+    }
+
+    #[test]
+    fn get_control_capabilities_reports_expected_fields() {
+        let caps = get_control_capabilities("nonexistent-control-cap-probe".into()).unwrap();
+        assert_eq!(caps.profile_id, "nonexistent-control-cap-probe");
+        assert!(!caps.running);
+        assert_eq!(caps.pid, None);
+        assert!(!caps.cdp_enabled);
+        assert_eq!(caps.cdp_ws_url, None);
+        assert!(!caps.bus_connected);
+        assert!(!caps.bus_rpc_v2);
+        assert_eq!(caps.os_input_backend, os_input_backend_name());
+        assert_eq!(caps.os_input_available, os_input_is_available());
+        assert_eq!(caps.recommended_mode, "motion_cdp");
     }
 }

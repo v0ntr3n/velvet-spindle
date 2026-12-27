@@ -88,6 +88,34 @@ pub struct Settings {
     /// (see `ensure_secret`); rotating it invalidates issued tokens.
     #[serde(default)]
     pub api_secret: String,
+    /// Default automation control transport mode: `"auto" | "os_input" | "motion_cdp"`.
+    /// `None` preserves backward-compatible fallback (`motion_cdp`).
+    #[serde(default)]
+    pub default_control_mode: Option<String>,
+}
+
+/// Validates and normalizes `default_control_mode` strictly against
+/// `"auto" | "os_input" | "motion_cdp"` (`None` means unset).
+pub fn normalize_default_control_mode(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let normalized = s.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "auto" | "os_input" | "motion_cdp" => Ok(Some(normalized)),
+        _ => Err(anyhow::anyhow!(
+            "invalid default_control_mode \"{s}\" (expected \"auto\", \"os_input\", or \"motion_cdp\")"
+        )),
+    }
+}
+
+impl Settings {
+    /// Parses `default_control_mode` when set to a canonical control mode string.
+    #[allow(dead_code)]
+    pub fn parsed_default_control_mode(&self) -> Option<crate::os_input::ControlMode> {
+        let normalized = normalize_default_control_mode(self.default_control_mode.as_deref()).ok()??;
+        normalized.parse().ok()
+    }
 }
 
 fn default_true() -> bool {
@@ -146,6 +174,7 @@ fn defaults() -> Settings {
         api_enabled: default_api_enabled(),
         api_port: default_api_port(),
         api_secret: String::new(),
+        default_control_mode: None,
     }
 }
 
@@ -268,6 +297,10 @@ pub fn parse_extra_args(raw: &str) -> Vec<String> {
 }
 
 pub fn save(s: &Settings) -> Result<()> {
+    let normalized_mode = normalize_default_control_mode(s.default_control_mode.as_deref())?;
+    let mut to_write = s.clone();
+    to_write.default_control_mode = normalized_mode;
+
     let path = store::settings_path()?;
     // Keep the unreadable file next to the new one — it is the only copy of
     // whatever the user had configured.
@@ -279,7 +312,7 @@ pub fn save(s: &Settings) -> Result<()> {
             eprintln!("[launcher] settings: kept the unreadable file as {}", backup.display());
         }
     }
-    let body = serde_json::to_string_pretty(s)?;
+    let body = serde_json::to_string_pretty(&to_write)?;
     fs::write(&path, body)?;
     if let Ok(mut g) = LOAD_ERROR.lock() {
         *g = None;
@@ -310,5 +343,39 @@ mod tests {
             serde_json::from_str(r#"{"api_enabled":true,"api_port":41234}"#).unwrap();
         assert!(enabled.api_enabled);
         assert_eq!(enabled.api_port, 41234);
+        assert_eq!(enabled.default_control_mode, None);
+    }
+
+    #[test]
+    fn default_control_mode_validation_and_persistence() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("settings-control-mode").with_config();
+
+        for valid in ["auto", "os_input", "motion_cdp", " AUTO "] {
+            let mut s = load().unwrap();
+            s.default_control_mode = Some(valid.to_string());
+            save(&s).unwrap_or_else(|e| panic!("expected {valid:?} to save: {e}"));
+            let reloaded = load().unwrap();
+            assert_eq!(
+                reloaded.default_control_mode.as_deref(),
+                Some(valid.trim().to_ascii_lowercase().as_str())
+            );
+            assert!(reloaded.parsed_default_control_mode().is_some());
+        }
+
+        // Invalid values are refused without overwriting the saved file.
+        for bogus in ["", "   ", "cdp", "win32", "invalid_mode"] {
+            let mut s = load().unwrap();
+            s.default_control_mode = Some(bogus.to_string());
+            assert!(save(&s).is_err(), "expected {bogus:?} to be rejected");
+        }
+        // Previous valid persisted value remains intact.
+        assert_eq!(load().unwrap().default_control_mode.as_deref(), Some("auto"));
+
+        // Clearing back to None works cleanly.
+        let mut s = load().unwrap();
+        s.default_control_mode = None;
+        save(&s).unwrap();
+        assert_eq!(load().unwrap().default_control_mode, None);
     }
 }
