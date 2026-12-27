@@ -13,7 +13,7 @@
     "user_agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
     "platform": "Android",
     "platform_value": "Linux armv81",
-    "platform_version": "16.0.0",
+    "platform_version": "15.0.0",
     "hardware_concurrency": 8,
     "device_memory": 4,
     "vendor": "Google Inc.",
@@ -23,7 +23,7 @@
     "brand": "Google Chrome",
     "brand_version": "159",
     "brand_full_version": "159.0.8154.58",
-    "platform_version": "16.0.0",
+    "platform_version": "15.0.0",
     "model": "U10",
     "architecture": "",
     "bitness": "",
@@ -506,10 +506,10 @@
     "outer_width": 686,
     "outer_height": 1097,
     "inner_width": 686,
-    "inner_height": 926
+    "inner_height": 938
   },
   "storage_estimate": {
-    "quota_gb": 67.507
+    "quota_gb": 69.007
   },
   "webgl": {
     "vendor_masked": "WebKit",

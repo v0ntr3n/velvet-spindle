@@ -71,6 +71,121 @@ export const DESKTOP_ADRENO_FORBIDDEN_WEBGL_EXTS = new Set([
   "EXT_texture_compression_rgtc",
 ]);
 
+/** Software / CPU rasterizers that must never appear in hardware fingerprint templates. */
+export const SOFTWARE_RENDERER_RE =
+  /\b(?:swiftshader|llvmpipe|lavapipe|softpipe|swrast|osmesa|software\s+rasterizer|microsoft\s+basic\s+render\s+driver|apple\s+software\s+renderer)\b/i;
+
+/** WebGL1-only extensions that must not appear in `webgl.extensions_v2`. */
+export const WEBGL1_ONLY_EXTENSIONS = new Set([
+  "ANGLE_instanced_arrays",
+  "EXT_blend_minmax",
+  "EXT_frag_depth",
+  "EXT_shader_texture_lod",
+  "EXT_sRGB",
+  "OES_element_index_uint",
+  "OES_fbo_render_mipmap",
+  "OES_standard_derivatives",
+  "OES_texture_float",
+  "OES_texture_half_float",
+  "OES_texture_half_float_linear",
+  "OES_vertex_array_object",
+  "WEBGL_depth_texture",
+  "WEBGL_draw_buffers",
+  "WEBGL_color_buffer_float",
+]);
+
+/** WebGL2-only extensions that must not appear in `webgl.extensions`. */
+export const WEBGL2_ONLY_EXTENSIONS = new Set([
+  "EXT_disjoint_timer_query_webgl2",
+  "OVR_multiview2",
+  "EXT_color_buffer_float",
+  "WEBGL_provoking_vertex",
+  "WEBGL_clip_cull_distance",
+  "EXT_conservative_depth",
+  "EXT_render_snorm",
+  "EXT_texture_norm16",
+  "OES_draw_buffers_indexed",
+  "OES_sample_variables",
+  "OES_shader_multisample_interpolation",
+]);
+
+/** OS-exclusive desktop font families that must never leak onto a different OS. */
+export const OS_EXCLUSIVE_FONT_PATTERNS = Object.freeze({
+  Windows: [
+    /^segoe\s+ui\b/i,
+    /^segoe\s+fluent\b/i,
+    /^segoe\s+mdl2\b/i,
+    /^calibri$/i,
+    /^cambria$/i,
+    /^candara$/i,
+    /^consolas$/i,
+    /^constantia$/i,
+    /^corbel$/i,
+    /^cascadia\b/i,
+    /^aptos\b/i,
+    /^meiryo\b/i,
+    /^yu\s+gothic\b/i,
+    /^ms\s+(?:gothic|mincho|pgothic|pmincho)$/i,
+    /^malgun\s+gothic$/i,
+    /^microsoft\s+(?:yahei|jhenghei|sans\s+serif|himalaya|new\s+tai\s+lue|phagspa|tai\s+le|yi\s+baiti)$/i,
+    /^nirmala\s+ui$/i,
+    /^sitka\b/i,
+    /^wingdings\b/i,
+    /^webdings$/i,
+  ],
+  macOS: [
+    /^sf\s+(?:pro|mono|compact)\b/i,
+    /^apple\s+(?:color\s+emoji|sd\s+gothic\s+neo|chancery|braille|symbols)$/i,
+    /^menlo$/i,
+    /^avenir\b/i,
+    /^pingfang\b/i,
+    /^hiragino\b/i,
+    /^lucida\s+grande$/i,
+    /^helvetica\s+neue$/i,
+    /^geneva$/i,
+    /^optima$/i,
+    /^chalkboard\b/i,
+    /^marker\s+felt$/i,
+    /^hoefler\s+text$/i,
+    /^thonburi$/i,
+  ],
+  Linux: [
+    /^ubuntu(?:\s|$|-)/i,
+    /^dejavu\s+(?:sans|serif|sans\s+mono)$/i,
+    /^liberation\s+(?:sans|serif|mono)$/i,
+    /^cantarell$/i,
+    /^bitstream\s+vera\b/i,
+  ],
+});
+
+/** macOS-exclusive system speech voice names that must never appear on non-macOS OSes. */
+export const MACOS_EXCLUSIVE_VOICE_NAMES = new Set([
+  "Samantha",
+  "Daniel",
+  "Karen",
+  "Moira",
+  "Rishi",
+  "Tessa",
+  "Fred",
+  "Alex",
+  "Kyoko",
+  "Thomas",
+  "Anna",
+  "Mónica",
+  "Alice",
+  "Xander",
+  "Zosia",
+  "Alva",
+  "Yuna",
+  "Fiona",
+]);
+
+/** Synthetic mediaDevices label/deviceId placeholder patterns that must never ship. */
+export const SYNTHETIC_MEDIA_DEVICE_RE = /\b(?:fake|placeholder|dummy|mock|test[-_\s]?device|synthetic)\b/i;
+
+/** Minimum DPR-safe margin (CSS px) below `screen.avail_height` for desktop `window.outer_height`. */
+export const DESKTOP_WINDOW_OUTER_HEIGHT_MIN_MARGIN_PX = 2;
+
 /** Exact 31 standard WebGPU limits parsed by ShardX `chrome.dll` (`profile_loader.cc`). */
 export const STANDARD_WEBGPU_LIMIT_KEYS = Object.freeze([
   "maxTextureDimension1D",
@@ -321,6 +436,9 @@ export function isValidMacPlatformVersion(pv, renderer = "") {
   if (!m) return { ok: false, reason: `must be 3-part major.minor.patch, got ${JSON.stringify(pv)}` };
   const major = Number(m[1]);
   if (major < 12) return { ok: false, reason: `macOS major ${major} is below Chrome minimum 12` };
+  if (major >= 16 && major <= 25) {
+    return { ok: false, reason: `macOS major ${major} never existed (Apple jumped from 15 Sequoia to 26 Tahoe)` };
+  }
   const chip = extractAppleChipGeneration(renderer);
   if (chip !== null) {
     if (chip >= 5 && major < 26) {
@@ -331,6 +449,107 @@ export function isValidMacPlatformVersion(pv, renderer = "") {
     }
   }
   return { ok: true };
+}
+
+/**
+ * Inspect `fonts` and `fonts_local` entries for cross-OS font leaks, Android OEM font
+ * cross-contamination, empty/non-string entries, and duplicate `fonts_local` names.
+ */
+export function findCrossOsFontIssues(config, platform, stem = null) {
+  const issues = [];
+  if (!platform) return issues;
+
+  for (const field of ["fonts", "fonts_local"]) {
+    if (!(field in config) || config[field] === undefined || config[field] === null) continue;
+    const raw = config[field];
+    if (!Array.isArray(raw)) {
+      issues.push({
+        rule: "fonts-invalid",
+        path: field,
+        message: `"${field}" must be an array of font names or alias groups`,
+      });
+      continue;
+    }
+
+    const seenLocal = new Set();
+    const flatNames = [];
+    for (let i = 0; i < raw.length; i++) {
+      const entry = raw[i];
+      const names = Array.isArray(entry) ? entry : [entry];
+      if (names.length === 0) {
+        issues.push({
+          rule: "fonts-invalid",
+          path: `${field}[${i}]`,
+          message: `"${field}[${i}]" must not be an empty alias group`,
+        });
+        continue;
+      }
+      for (const name of names) {
+        if (!isNonEmptyString(name)) {
+          issues.push({
+            rule: "fonts-invalid",
+            path: `${field}[${i}]`,
+            message: `"${field}[${i}]" contains an empty or non-string font name`,
+          });
+          continue;
+        }
+        const trimmed = name.trim();
+        flatNames.push(trimmed);
+        if (field === "fonts_local") {
+          const low = trimmed.toLowerCase();
+          if (seenLocal.has(low)) {
+            issues.push({
+              rule: "fonts-duplicate-local",
+              path: field,
+              message: `Duplicate font "${trimmed}" in "${field}"`,
+            });
+          } else {
+            seenLocal.add(low);
+          }
+        }
+        for (const [ownerOs, patterns] of Object.entries(OS_EXCLUSIVE_FONT_PATTERNS)) {
+          if (ownerOs === platform) continue;
+          if (patterns.some((re) => re.test(trimmed))) {
+            issues.push({
+              rule: "cross-os-font-leak",
+              path: field,
+              message: `${platform} template leaks ${ownerOs}-exclusive font "${trimmed}" in "${field}"`,
+            });
+          }
+        }
+      }
+    }
+
+    // Android OEM-exclusive system fonts must not leak onto a different OEM device.
+    if (platform === "Android" && field === "fonts" && stem) {
+      const lowerStem = stem.toLowerCase();
+      const isXiaomi = /(?:^|-)(?:xiaomi|redmi|poco)(?:-|$)/.test(lowerStem);
+      const isSamsung = /(?:^|-)samsung(?:-|$)/.test(lowerStem);
+      const isBbk = /(?:^|-)(?:oppo|oneplus|realme)(?:-|$)/.test(lowerStem);
+      if (!isXiaomi && flatNames.some((n) => /^miclock(?:-|$)/i.test(n))) {
+        issues.push({
+          rule: "cross-os-font-leak",
+          path: field,
+          message: `Non-Xiaomi Android template "${stem}" leaks Xiaomi MIUI "miclock" font family`,
+        });
+      }
+      if (!isSamsung && flatNames.some((n) => /^sec-(?:no-flip|num|num-fixed)$/i.test(n))) {
+        issues.push({
+          rule: "cross-os-font-leak",
+          path: field,
+          message: `Non-Samsung Android template "${stem}" leaks Samsung OneUI "sec-*" font family`,
+        });
+      }
+      if (!isBbk && flatNames.some((n) => /^(?:op-sans|osans-)/i.test(n))) {
+        issues.push({
+          rule: "cross-os-font-leak",
+          path: field,
+          message: `Non-OPPO/OnePlus/Realme Android template "${stem}" leaks ColorOS/OxygenOS font family`,
+        });
+      }
+    }
+  }
+  return issues;
 }
 
 export function isValidAndroidPlatformVersion(pv) {
@@ -489,6 +708,20 @@ export function validateTemplate(config, meta = {}) {
     if ("laptop" in battery && typeof battery.laptop !== "boolean") {
       err("invalid-battery-laptop", `"battery.laptop" must be a boolean`, "battery.laptop");
     }
+    if (battery.charging === true && battery.discharging_time !== null && battery.discharging_time !== undefined) {
+      err(
+        "battery-state-inconsistent",
+        `"battery.discharging_time" must be null when "battery.charging" is true, got ${JSON.stringify(battery.discharging_time)}`,
+        "battery.discharging_time",
+      );
+    }
+    if (battery.charging === false && battery.charging_time !== null && battery.charging_time !== undefined) {
+      err(
+        "battery-state-inconsistent",
+        `"battery.charging_time" must be null when "battery.charging" is false, got ${JSON.stringify(battery.charging_time)}`,
+        "battery.charging_time",
+      );
+    }
   }
 
   // Storage estimate, audio, memory, media_devices, tls basics
@@ -512,6 +745,63 @@ export function validateTemplate(config, meta = {}) {
     for (const k of ["audio_input_count", "audio_output_count", "video_input_count"]) {
       if (!isNonNegInt(mediaDevices[k])) {
         err("media-devices-invalid", `"media_devices.${k}" must be a non-negative integer`, `media_devices.${k}`);
+      }
+    }
+    if (isNonNegInt(mediaDevices.audio_output_count) && mediaDevices.audio_output_count < 1) {
+      err("media-devices-coherence", `"media_devices.audio_output_count" must be >= 1`, "media_devices.audio_output_count");
+    }
+    if (
+      isNonNegInt(mediaDevices.video_input_count) &&
+      mediaDevices.video_input_count > 0 &&
+      isNonNegInt(mediaDevices.audio_input_count) &&
+      mediaDevices.audio_input_count === 0
+    ) {
+      err(
+        "media-devices-coherence",
+        `Profile with camera (video_input_count=${mediaDevices.video_input_count}) must have audio_input_count >= 1`,
+        "media_devices.audio_input_count",
+      );
+    }
+    if (Array.isArray(mediaDevices.devices)) {
+      const seenIds = new Set();
+      for (let i = 0; i < mediaDevices.devices.length; i++) {
+        const dev = mediaDevices.devices[i];
+        if (!isPlainObject(dev)) {
+          err("media-devices-invalid", `media_devices.devices[${i}] must be an object`, `media_devices.devices[${i}]`);
+          continue;
+        }
+        const did = typeof dev.deviceId === "string" ? dev.deviceId : typeof dev.device_id === "string" ? dev.device_id : "";
+        const gid = typeof dev.groupId === "string" ? dev.groupId : typeof dev.group_id === "string" ? dev.group_id : "";
+        const label = typeof dev.label === "string" ? dev.label : "";
+        if (SYNTHETIC_MEDIA_DEVICE_RE.test(did) || SYNTHETIC_MEDIA_DEVICE_RE.test(gid) || SYNTHETIC_MEDIA_DEVICE_RE.test(label)) {
+          err(
+            "media-devices-synthetic-placeholder",
+            `media_devices.devices[${i}] contains synthetic placeholder metadata`,
+            `media_devices.devices[${i}]`,
+          );
+        }
+        if (did && did !== "default" && did !== "communications") {
+          if (did.length < 16 || !/^[a-f0-9]+$/i.test(did)) {
+            err(
+              "media-devices-id-entropy",
+              `media_devices.devices[${i}].deviceId must be a high-entropy hex identifier (>=16 chars), got ${JSON.stringify(did)}`,
+              `media_devices.devices[${i}].deviceId`,
+            );
+          }
+          const key = `${dev.kind ?? ""}|${did}`;
+          if (seenIds.has(key)) {
+            err("media-devices-duplicate-id", `Duplicate media device (${key})`, `media_devices.devices[${i}]`);
+          } else {
+            seenIds.add(key);
+          }
+          if (!gid || gid.length < 16 || !/^[a-f0-9]+$/i.test(gid)) {
+            err(
+              "media-devices-group-invalid",
+              `media_devices.devices[${i}].groupId must be a high-entropy hex identifier (>=16 chars)`,
+              `media_devices.devices[${i}].groupId`,
+            );
+          }
+        }
       }
     }
   }
@@ -558,6 +848,34 @@ export function validateTemplate(config, meta = {}) {
     }
     if (!VALID_DEVICE_MEMORY.has(nav.device_memory)) {
       err("navigator-hardware-invalid", `"navigator.device_memory" must be a Chromium quantized value (${[...VALID_DEVICE_MEMORY].join("/")}), got ${JSON.stringify(nav.device_memory)}`, "navigator.device_memory");
+    } else if (memory && isFiniteNumber(memory.heap_size_limit) && nav.device_memory <= 2 && memory.heap_size_limit >= 4294967296) {
+      err(
+        "memory-heap-coherence",
+        `device_memory=${nav.device_memory} GiB contradicts 4 GiB V8 heap_size_limit (${memory.heap_size_limit})`,
+        "memory.heap_size_limit",
+      );
+    }
+
+    if (mediaDevices && isNonNegInt(mediaDevices.audio_input_count)) {
+      const requiresMic = platform === "Android" || battery?.laptop === true;
+      if (requiresMic && mediaDevices.audio_input_count < 1) {
+        err(
+          "media-devices-coherence",
+          `${platform === "Android" ? "Android" : `${platform} laptop`} template must have media_devices.audio_input_count >= 1`,
+          "media_devices.audio_input_count",
+        );
+      }
+      if (platform === "Android" && isNonNegInt(mediaDevices.video_input_count) && mediaDevices.video_input_count < 1) {
+        err("media-devices-coherence", `Android template must have media_devices.video_input_count >= 1`, "media_devices.video_input_count");
+      }
+    }
+
+    if (platform !== "Android" && battery?.laptop === false && (battery.charging === false || (isFiniteNumber(battery.level) && battery.level < 1))) {
+      err(
+        "battery-state-inconsistent",
+        `Non-laptop ${platform} desktop template must not report discharging battery state`,
+        "battery",
+      );
     }
 
     const ua = nav.user_agent;
@@ -645,6 +963,17 @@ export function validateTemplate(config, meta = {}) {
       }
     }
 
+    if (platform !== "Android" && isNonEmptyString(ch.model)) {
+      err("client-hints-desktop-model", `Desktop ${platform} template must not set non-empty "client_hints.model" (${JSON.stringify(ch.model)})`, "client_hints.model");
+    }
+    if ("wow64" in ch) {
+      if (typeof ch.wow64 !== "boolean") {
+        err("client-hints-wow64-invalid", `"client_hints.wow64" must be a boolean`, "client_hints.wow64");
+      } else if (platform !== "Windows" && ch.wow64 === true) {
+        err("client-hints-wow64-invalid", `${platform} template must not set "client_hints.wow64": true`, "client_hints.wow64");
+      }
+    }
+
     // Architecture / bitness checks
     if (platform === "Windows" || platform === "Linux") {
       if (ch.architecture !== "x86" && ch.architecture !== "arm") {
@@ -709,6 +1038,25 @@ export function validateTemplate(config, meta = {}) {
     }
     if (!isNonEmptyString(webgl.renderer)) {
       err("webgl-required-fields", `"webgl.renderer" must be a non-empty string`, "webgl.renderer");
+    } else {
+      if (SOFTWARE_RENDERER_RE.test(webgl.renderer) || (typeof webgl.vendor === "string" && SOFTWARE_RENDERER_RE.test(webgl.vendor))) {
+        err("webgl-software-renderer", `Template must not declare a software rasterizer GPU (${JSON.stringify(webgl.renderer)})`, "webgl.renderer");
+      }
+      if (platform === "Windows" && /Metal|OpenGL ES|\bMesa\b/i.test(webgl.renderer)) {
+        err("webgl-os-backend-mismatch", `Windows template has non-Windows WebGL renderer (${JSON.stringify(webgl.renderer)})`, "webgl.renderer");
+      } else if (platform === "macOS" && /Direct3D|D3D11|OpenGL ES|\bMesa\b/i.test(webgl.renderer)) {
+        err("webgl-os-backend-mismatch", `macOS template has non-macOS WebGL renderer (${JSON.stringify(webgl.renderer)})`, "webgl.renderer");
+      } else if (platform === "Linux" && /Direct3D|D3D11|\bMetal\b|OpenGL ES/i.test(webgl.renderer)) {
+        err("webgl-os-backend-mismatch", `Linux template has non-Linux WebGL renderer (${JSON.stringify(webgl.renderer)})`, "webgl.renderer");
+      } else if (platform === "Android" && /Direct3D|D3D11|\bMetal\b|PCIe|SSE2/i.test(webgl.renderer)) {
+        err("webgl-os-backend-mismatch", `Android template has desktop WebGL renderer (${JSON.stringify(webgl.renderer)})`, "webgl.renderer");
+      }
+    }
+    if ("vendor_masked" in webgl && webgl.vendor_masked !== "WebKit") {
+      err("webgl-masked-invalid", `"webgl.vendor_masked" must be "WebKit", got ${JSON.stringify(webgl.vendor_masked)}`, "webgl.vendor_masked");
+    }
+    if ("renderer_masked" in webgl && webgl.renderer_masked !== "WebKit WebGL") {
+      err("webgl-masked-invalid", `"webgl.renderer_masked" must be "WebKit WebGL", got ${JSON.stringify(webgl.renderer_masked)}`, "webgl.renderer_masked");
     }
     if (!isPowerOfTwo(webgl.max_texture_size) || webgl.max_texture_size < 1024) {
       err("webgl-required-fields", `"webgl.max_texture_size" must be a power of 2 >= 1024`, "webgl.max_texture_size");
@@ -716,12 +1064,39 @@ export function validateTemplate(config, meta = {}) {
     if (!isPositiveInt(webgl.max_vertex_attribs)) {
       err("webgl-required-fields", `"webgl.max_vertex_attribs" must be a positive integer`, "webgl.max_vertex_attribs");
     }
+    if (isPlainObject(webgl.parameters)) {
+      if ("0x0D33" in webgl.parameters && webgl.parameters["0x0D33"] !== webgl.max_texture_size) {
+        err(
+          "webgl-param-mismatch",
+          `webgl.parameters["0x0D33"] (${webgl.parameters["0x0D33"]}) must match webgl.max_texture_size (${webgl.max_texture_size})`,
+          "webgl.parameters",
+        );
+      }
+      if ("0x8869" in webgl.parameters && webgl.parameters["0x8869"] !== webgl.max_vertex_attribs) {
+        err(
+          "webgl-param-mismatch",
+          `webgl.parameters["0x8869"] (${webgl.parameters["0x8869"]}) must match webgl.max_vertex_attribs (${webgl.max_vertex_attribs})`,
+          "webgl.parameters",
+        );
+      }
+    }
     for (const extKey of ["extensions", "extensions_v2"]) {
       const list = webgl[extKey];
       if (!Array.isArray(list) || list.length === 0 || !list.every(isNonEmptyString)) {
         err("webgl-required-fields", `"webgl.${extKey}" must be a non-empty array of strings`, `webgl.${extKey}`);
-      } else if (new Set(list).size !== list.length) {
-        err("webgl-duplicate-extensions", `"webgl.${extKey}" contains duplicate extension names`, `webgl.${extKey}`);
+      } else {
+        if (new Set(list).size !== list.length) {
+          err("webgl-duplicate-extensions", `"webgl.${extKey}" contains duplicate extension names`, `webgl.${extKey}`);
+        }
+        const wrongStage = extKey === "extensions" ? WEBGL2_ONLY_EXTENSIONS : WEBGL1_ONLY_EXTENSIONS;
+        const leaked = list.filter((e) => wrongStage.has(e));
+        if (leaked.length > 0) {
+          err(
+            "webgl-extension-stage-mismatch",
+            `"webgl.${extKey}" contains wrong-version extensions: ${leaked.join(", ")}`,
+            `webgl.${extKey}`,
+          );
+        }
       }
     }
   }
@@ -737,9 +1112,13 @@ export function validateTemplate(config, meta = {}) {
   if (webgpu) {
     if (!isNonEmptyString(webgpu.vendor)) {
       err("webgpu-vendor-missing", `"webgpu.vendor" must be a non-empty string`, "webgpu.vendor");
+    } else if (SOFTWARE_RENDERER_RE.test(webgpu.vendor)) {
+      err("webgl-software-renderer", `"webgpu.vendor" must not be a software rasterizer (${JSON.stringify(webgpu.vendor)})`, "webgpu.vendor");
     }
     if (typeof webgpu.architecture !== "string") {
       err("webgpu-arch-invalid", `"webgpu.architecture" must be a string`, "webgpu.architecture");
+    } else if (SOFTWARE_RENDERER_RE.test(webgpu.architecture)) {
+      err("webgl-software-renderer", `"webgpu.architecture" must not be a software rasterizer (${JSON.stringify(webgpu.architecture)})`, "webgpu.architecture");
     }
 
     // WebGPU <-> WebGL vendor agreement
@@ -779,6 +1158,13 @@ export function validateTemplate(config, meta = {}) {
             "webgpu.features",
           );
         }
+      }
+      if (features.includes("subgroup-size-control") && !features.includes("subgroups")) {
+        err(
+          "webgpu-subgroup-dependency",
+          `"webgpu.features" cannot advertise "subgroup-size-control" without "subgroups"`,
+          "webgpu.features",
+        );
       }
     }
 
@@ -882,14 +1268,17 @@ export function validateTemplate(config, meta = {}) {
     }
   }
 
-  // Android Qualcomm Adreno must NOT advertise desktop BC / WebGL S3TC / BPTC / RGTC
-  if (platform === "Android" && isAdrenoGpu(webgl, webgpu)) {
+  // Android mobile GPUs (Adreno, Mali, PowerVR, Xclipse) must NOT advertise desktop BC / S3TC / BPTC / RGTC
+  if (platform === "Android") {
+    const ruleName = isAdrenoGpu(webgl, webgpu)
+      ? "android-adreno-desktop-compression"
+      : "android-mobile-desktop-compression";
     if (Array.isArray(webgpu?.features)) {
       const badGpu = webgpu.features.filter((f) => DESKTOP_ADRENO_FORBIDDEN_WEBGPU_FEATURES.has(f) || f.startsWith("texture-compression-bc"));
       if (badGpu.length > 0) {
         err(
-          "android-adreno-desktop-compression",
-          `Android Qualcomm Adreno must not advertise desktop WebGPU BC compression: ${badGpu.join(", ")}`,
+          ruleName,
+          `Android mobile GPU must not advertise desktop WebGPU BC compression: ${badGpu.join(", ")}`,
           "webgpu.features",
         );
       }
@@ -900,8 +1289,8 @@ export function validateTemplate(config, meta = {}) {
         const badGl = list.filter((e) => DESKTOP_ADRENO_FORBIDDEN_WEBGL_EXTS.has(e));
         if (badGl.length > 0) {
           err(
-            "android-adreno-desktop-compression",
-            `Android Qualcomm Adreno must not advertise desktop WebGL compression in ${extKey}: ${badGl.join(", ")}`,
+            ruleName,
+            `Android mobile GPU must not advertise desktop WebGL compression in ${extKey}: ${badGl.join(", ")}`,
             `webgl.${extKey}`,
           );
         }
@@ -994,6 +1383,19 @@ export function validateTemplate(config, meta = {}) {
       }
       if (screen && isPositiveInt(screen.avail_height) && outer_height > screen.avail_height) {
         err("window-geometry-invalid", `window.outer_height (${outer_height}) must be <= screen.avail_height (${screen.avail_height})`, "window.outer_height");
+      } else if (
+        platform &&
+        platform !== "Android" &&
+        screen &&
+        isPositiveInt(screen.avail_height) &&
+        screen.avail_height > DESKTOP_WINDOW_OUTER_HEIGHT_MIN_MARGIN_PX &&
+        outer_height > screen.avail_height - DESKTOP_WINDOW_OUTER_HEIGHT_MIN_MARGIN_PX
+      ) {
+        err(
+          "window-outer-height-dpr-margin",
+          `Desktop window.outer_height (${outer_height}) must leave >= ${DESKTOP_WINDOW_OUTER_HEIGHT_MIN_MARGIN_PX}px margin below screen.avail_height (${screen.avail_height}) to avoid 1.25x DPR frame overflow`,
+          "window.outer_height",
+        );
       }
       if (inner_width > outer_width) {
         err("window-geometry-invalid", `window.inner_width (${inner_width}) must be <= window.outer_width (${outer_width})`, "window.inner_width");
@@ -1070,6 +1472,7 @@ export function validateTemplate(config, meta = {}) {
       err("speech-voices-empty", `"speech.voices" must be a non-empty array on all platforms (prevents Android as_IN fallback)`, "speech.voices");
     } else {
       let defaultIndices = [];
+      const seenVoiceNames = new Set();
       for (let i = 0; i < voices.length; i++) {
         const v = voices[i];
         if (!isPlainObject(v)) {
@@ -1078,6 +1481,48 @@ export function validateTemplate(config, meta = {}) {
         }
         if (!isNonEmptyString(v.name) || !isNonEmptyString(v.lang) || typeof v.local_service !== "boolean" || typeof v.is_default !== "boolean") {
           err("speech-voice-invalid", `speech.voices[${i}] must have string name/lang and boolean local_service/is_default`, `speech.voices[${i}]`);
+        } else {
+          if (seenVoiceNames.has(v.name)) {
+            err("speech-duplicate-voice", `Duplicate speech voice name ${JSON.stringify(v.name)}`, `speech.voices[${i}].name`);
+          } else {
+            seenVoiceNames.add(v.name);
+          }
+          if (/[\s_]/.test(v.lang)) {
+            err("speech-voice-invalid", `speech.voices[${i}].lang (${JSON.stringify(v.lang)}) must be a clean BCP-47 tag without whitespace or underscores`, `speech.voices[${i}].lang`);
+          }
+          if (platform) {
+            if (v.name.startsWith("Microsoft ")) {
+              if (platform !== "Windows" || v.local_service !== true) {
+                err(
+                  "speech-os-voice-leak",
+                  `Windows SAPI voice ${JSON.stringify(v.name)} is invalid on ${platform} (local_service=${v.local_service})`,
+                  `speech.voices[${i}]`,
+                );
+              }
+            } else if (/^Google[\s\u00a0]/.test(v.name)) {
+              if (v.local_service !== false || platform === "Android") {
+                err(
+                  "speech-os-voice-leak",
+                  `Chrome remote Google voice ${JSON.stringify(v.name)} is invalid on ${platform} (local_service=${v.local_service})`,
+                  `speech.voices[${i}]`,
+                );
+              }
+            }
+            if (platform === "Linux" && v.local_service === true) {
+              err(
+                "speech-os-voice-leak",
+                `Linux desktop Chrome exposes remote Google voices only; unexpected local voice ${JSON.stringify(v.name)}`,
+                `speech.voices[${i}]`,
+              );
+            }
+            if (platform !== "macOS" && v.local_service === true && MACOS_EXCLUSIVE_VOICE_NAMES.has(v.name)) {
+              err(
+                "speech-os-voice-leak",
+                `macOS-exclusive local voice ${JSON.stringify(v.name)} leaked onto ${platform}`,
+                `speech.voices[${i}]`,
+              );
+            }
+          }
         }
         if (v.is_default === true) defaultIndices.push(i);
       }
@@ -1217,11 +1662,18 @@ export function validateTemplate(config, meta = {}) {
     }
   }
 
-  // Noise section basic sanity
+  // Cross-OS font leakage & font-list hygiene
+  for (const issue of findCrossOsFontIssues(config, platform, stem)) {
+    err(issue.rule, issue.message, issue.path);
+  }
+
+  // Noise section sanity (library templates must ship inactive seed=0; runtime assigns per-profile seeds)
   if (noise) {
     for (const [nk, nv] of Object.entries(noise)) {
       if (!isPlainObject(nv) || typeof nv.enabled !== "boolean") {
         err("noise-invalid", `"noise.${nk}" must be an object with boolean "enabled"`, `noise.${nk}`);
+      } else if (nv.enabled === true) {
+        err("noise-template-enabled", `Shared template "noise.${nk}.enabled" must be false (runtime enables per-profile noise)`, `noise.${nk}.enabled`);
       }
     }
   }
@@ -1240,6 +1692,7 @@ export function validateCorpus(entries, options = {}) {
   const warnings = [];
 
   const seenNames = new Map();
+  const seenFingerprints = new Map();
   for (const entry of entries) {
     const name = entry?.config?.name;
     if (isNonEmptyString(name)) {
@@ -1251,6 +1704,33 @@ export function validateCorpus(entries, options = {}) {
         });
       } else {
         seenNames.set(name, entry.file);
+      }
+    }
+    const cfg = entry?.config;
+    if (isPlainObject(cfg)) {
+      const sig = JSON.stringify({
+        platform: cfg.navigator?.platform ?? null,
+        platform_version: cfg.client_hints?.platform_version ?? null,
+        cores: cfg.navigator?.hardware_concurrency ?? null,
+        mem: cfg.navigator?.device_memory ?? null,
+        screen: cfg.screen ?? null,
+        window: cfg.window ?? null,
+        webgl: cfg.webgl ?? null,
+        webgpu: cfg.webgpu ?? null,
+        storage: cfg.storage_estimate ?? null,
+        audio: cfg.audio ?? null,
+        fonts: cfg.fonts ?? null,
+        fonts_local: cfg.fonts_local ?? null,
+      });
+      if (seenFingerprints.has(sig)) {
+        const target = strictCorpus ? errors : warnings;
+        target.push({
+          file: entry.file,
+          rule: "corpus-duplicate-fingerprint",
+          message: `Template collides on identical hardware/screen/window/WebGL/WebGPU/storage/audio/fonts fingerprint with ${seenFingerprints.get(sig)}`,
+        });
+      } else {
+        seenFingerprints.set(sig, entry.file);
       }
     }
   }

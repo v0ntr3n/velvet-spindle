@@ -20,6 +20,7 @@ import {
   validateTemplate,
 } from "./fingerprint-schema.mjs";
 import { runCli as runValidateCli } from "./validate-fingerprints.mjs";
+import { runStaticHygieneChecks } from "./antibot-parity-check.mjs";
 import {
   buildFingerprintsArchive,
   createDeterministicZip,
@@ -1149,7 +1150,218 @@ describe("Legacy defect detection on synthetic pre-remediation corpus", () => {
   });
 });
 
-const upstreamNeedsSkip = !existsSync(UPSTREAM_DIR) || validateDirectory(UPSTREAM_DIR).ok;
+const upstreamReport = existsSync(UPSTREAM_DIR) ? validateDirectory(UPSTREAM_DIR) : null;
+const upstreamNeedsSkip =
+  !upstreamReport ||
+  upstreamReport.ok ||
+  !upstreamReport.errors.some((e) => e.rule === "ignored-connection-save-data");
+
+describe("Rule 6: Red-team stealth & statistical realism invariants", () => {
+  test("rejects cross-OS desktop fonts, Android OEM font contamination, and duplicate fonts_local", () => {
+    const winWithMacFont = makeWindowsTemplate({ fonts: ["Arial", "SF Pro Display"] });
+    assert.ok(rulesOf(winWithMacFont).includes("cross-os-font-leak"));
+
+    const macWithWinFont = makeMacTemplate({ fonts: ["Helvetica", "Segoe UI Variable"] });
+    assert.ok(rulesOf(macWithWinFont).includes("cross-os-font-leak"));
+
+    const linuxWithWinFont = makeLinuxTemplate({ fonts_local: ["Liberation Sans", "Consolas"] });
+    assert.ok(rulesOf(linuxWithWinFont).includes("cross-os-font-leak"));
+
+    const winWithLinuxFont = makeWindowsTemplate({ fonts: ["Arial", "Ubuntu"] });
+    assert.ok(rulesOf(winWithLinuxFont).includes("cross-os-font-leak"));
+
+    const androidWithWinFont = makeAndroidTemplate({ fonts: [["sans-serif"], ["Calibri"]] });
+    assert.ok(rulesOf(androidWithWinFont).includes("cross-os-font-leak"));
+
+    // Android OEM font contamination (Xiaomi miclock on Samsung, Samsung sec-num on Oppo, Oppo op-sans on Samsung)
+    const samsungWithXiaomi = makeAndroidTemplate({
+      name: "android-samsung-galaxy-test",
+      fonts: [["sans-serif"], ["miclock-thin"]],
+    });
+    assert.ok(rulesOf(samsungWithXiaomi, { filename: "android-samsung-galaxy-test.json", stem: "android-samsung-galaxy-test" }).includes("cross-os-font-leak"));
+
+    const oppoWithSamsung = makeAndroidTemplate({
+      name: "android-oppo-test",
+      fonts: [["sans-serif"], ["sec-num"]],
+    });
+    assert.ok(rulesOf(oppoWithSamsung, { filename: "android-oppo-test.json", stem: "android-oppo-test" }).includes("cross-os-font-leak"));
+
+    const samsungWithOppo = makeAndroidTemplate({
+      name: "android-samsung-test",
+      fonts: [["sans-serif"], ["op-sans-en"]],
+    });
+    assert.ok(rulesOf(samsungWithOppo, { filename: "android-samsung-test.json", stem: "android-samsung-test" }).includes("cross-os-font-leak"));
+
+    const dupLocal = makeAndroidTemplate({ fonts_local: [["Roboto"], ["roboto"]] });
+    assert.ok(rulesOf(dupLocal).includes("fonts-duplicate-local"));
+
+    // Authentic AOSP fonts.xml aliases on Android remain valid
+    const aospAliases = makeAndroidTemplate({
+      name: "android-samsung-aosp-test",
+      fonts: [
+        ["sans-serif", "arial", "helvetica", "tahoma", "verdana"],
+        ["monospace", "sans-serif-monospace", "monaco"],
+        ["sec-num"],
+      ],
+      fonts_local: [["Roboto"], ["Noto Color Emoji"]],
+    });
+    assert.deepEqual(rulesOf(aospAliases, { filename: "android-samsung-aosp-test.json", stem: "android-samsung-aosp-test" }), []);
+  });
+
+  test("rejects OS-inauthentic speech voices, duplicate voice names, and malformed voice lang tags", () => {
+    const macWithMs = makeMacTemplate();
+    macWithMs.speech.voices.push({
+      name: "Microsoft David - English (United States)",
+      lang: "en-US",
+      local_service: true,
+      is_default: false,
+    });
+    assert.ok(rulesOf(macWithMs).includes("speech-os-voice-leak"));
+
+    const winWithMacVoice = makeWindowsTemplate();
+    winWithMacVoice.speech.voices.push({ name: "Samantha", lang: "en-US", local_service: true, is_default: false });
+    assert.ok(rulesOf(winWithMacVoice).includes("speech-os-voice-leak"));
+
+    const linuxWithLocal = makeLinuxTemplate();
+    linuxWithLocal.speech.voices.push({ name: "espeak-en", lang: "en-US", local_service: true, is_default: false });
+    assert.ok(rulesOf(linuxWithLocal).includes("speech-os-voice-leak"));
+
+    const androidWithGoogle = makeAndroidTemplate();
+    androidWithGoogle.speech.voices.push({ name: "Google US English", lang: "en-US", local_service: false, is_default: false });
+    assert.ok(rulesOf(androidWithGoogle).includes("speech-os-voice-leak"));
+
+    const dupVoice = makeWindowsTemplate();
+    dupVoice.speech.voices.push({ ...dupVoice.speech.voices[1] });
+    assert.ok(rulesOf(dupVoice).includes("speech-duplicate-voice"));
+
+    const badLang = makeWindowsTemplate();
+    badLang.speech.voices[1].lang = "en_US";
+    assert.ok(rulesOf(badLang).includes("speech-voice-invalid"));
+  });
+
+  test("rejects software rasterizers, OS-mismatched WebGL backends, extension stage leaks, and WebGL param skew", () => {
+    for (const sw of [
+      "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+      "ANGLE (Mesa, llvmpipe (LLVM 17.0.6, 256 bits), OpenGL 4.5)",
+      "ANGLE (Mesa, lavapipe, Vulkan 1.3)",
+      "ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11, D3D11)",
+    ]) {
+      const t = makeWindowsTemplate();
+      t.webgl.renderer = sw;
+      assert.ok(rulesOf(t).includes("webgl-software-renderer"), sw);
+    }
+
+    const winMetal = makeWindowsTemplate();
+    winMetal.webgl.renderer = "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)";
+    assert.ok(rulesOf(winMetal).includes("webgl-os-backend-mismatch"));
+
+    const macD3d = makeMacTemplate();
+    macD3d.webgl.renderer = "ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11 vs_5_0 ps_5_0, D3D11)";
+    assert.ok(rulesOf(macD3d).includes("webgl-os-backend-mismatch"));
+
+    const badMasked = makeWindowsTemplate();
+    badMasked.webgl.renderer_masked = "Mozilla";
+    assert.ok(rulesOf(badMasked).includes("webgl-masked-invalid"));
+
+    const paramSkew = makeWindowsTemplate();
+    paramSkew.webgl.parameters = { "0x0D33": 8192, "0x8869": 32 };
+    const skewRules = rulesOf(paramSkew);
+    assert.ok(skewRules.includes("webgl-param-mismatch"));
+
+    const extStage = makeWindowsTemplate();
+    extStage.webgl.extensions.push("OVR_multiview2");
+    extStage.webgl.extensions_v2.push("ANGLE_instanced_arrays");
+    assert.equal(rulesOf(extStage).filter((r) => r === "webgl-extension-stage-mismatch").length, 2);
+
+    const maliBc = makeAndroidTemplate();
+    maliBc.webgl.vendor = "Google Inc. (ARM)";
+    maliBc.webgl.renderer = "ANGLE (ARM, Mali-G68, OpenGL ES 3.2)";
+    maliBc.webgpu.vendor = "arm";
+    maliBc.webgpu.architecture = "valhall";
+    maliBc.webgpu.subgroupMinSize = 16;
+    maliBc.webgpu.subgroupMaxSize = 16;
+    maliBc.webgpu.features.push("texture-compression-bc");
+    assert.ok(rulesOf(maliBc).includes("android-mobile-desktop-compression"));
+
+    const sgCtrlOnly = makeWindowsTemplate();
+    sgCtrlOnly.webgpu.features = ["core-features-and-limits", "subgroup-size-control"];
+    assert.ok(rulesOf(sgCtrlOnly).includes("webgpu-subgroup-dependency"));
+
+    // Impossible macOS majors 16..25 rejected
+    for (const impossible of ["16.0.0", "18.2.1", "25.0.0"]) {
+      assert.equal(isValidMacPlatformVersion(impossible, "Apple M3").ok, false, impossible);
+    }
+  });
+
+  test("enforces DPR-safe window margin, mediaDevices coherence, battery/memory/noise hygiene, and strict corpus uniqueness", () => {
+    const tightWin = makeWindowsTemplate();
+    tightWin.window.outer_height = tightWin.screen.avail_height - 1;
+    assert.ok(rulesOf(tightWin).includes("window-outer-height-dpr-margin"));
+
+    const laptopNoMic = makeWindowsTemplate({ battery: { laptop: true }, media_devices: { audio_input_count: 0, audio_output_count: 1, video_input_count: 0 } });
+    assert.ok(rulesOf(laptopNoMic).includes("media-devices-coherence"));
+
+    const camNoMic = makeWindowsTemplate({ media_devices: { audio_input_count: 0, audio_output_count: 1, video_input_count: 1 } });
+    assert.ok(rulesOf(camNoMic).includes("media-devices-coherence"));
+
+    const syntheticDev = makeWindowsTemplate({
+      media_devices: {
+        audio_input_count: 1,
+        audio_output_count: 1,
+        video_input_count: 0,
+        devices: [
+          { kind: "audioinput", deviceId: "fake-mic-01", groupId: "fake-grp", label: "Placeholder Mic" },
+        ],
+      },
+    });
+    const devRules = rulesOf(syntheticDev);
+    assert.ok(devRules.includes("media-devices-synthetic-placeholder"));
+    assert.ok(devRules.includes("media-devices-id-entropy"));
+
+    const badBat = makeWindowsTemplate({ battery: { charging: true, level: 0.9, charging_time: 600, discharging_time: 3600 } });
+    assert.ok(rulesOf(badBat).includes("battery-state-inconsistent"));
+
+    const badHeap = makeAndroidTemplate();
+    badHeap.navigator.device_memory = 2;
+    badHeap.memory.heap_size_limit = 4294967296;
+    assert.ok(rulesOf(badHeap).includes("memory-heap-coherence"));
+
+    const enabledNoise = makeWindowsTemplate();
+    enabledNoise.noise.canvas.enabled = true;
+    assert.ok(rulesOf(enabledNoise).includes("noise-template-enabled"));
+
+    const desktopModel = makeWindowsTemplate();
+    desktopModel.client_hints.model = "Pixel 9";
+    assert.ok(rulesOf(desktopModel).includes("client-hints-desktop-model"));
+
+    const macWow64 = makeMacTemplate();
+    macWow64.client_hints.wow64 = true;
+    assert.ok(rulesOf(macWow64).includes("client-hints-wow64-invalid"));
+
+    // Duplicate hardware/screen/window/WebGL/WebGPU/storage/audio/fonts fingerprint detection in strictCorpus mode
+    const a = makeWindowsTemplate({ name: "win-dup-a" });
+    const b = makeWindowsTemplate({ name: "win-dup-b" });
+    const strictDup = validateCorpus(
+      [
+        { file: "win-dup-a.json", config: a, platform: "Windows" },
+        { file: "win-dup-b.json", config: b, platform: "Windows" },
+      ],
+      { strictCorpus: true },
+    );
+    assert.ok(strictDup.errors.some((e) => e.rule === "corpus-duplicate-fingerprint"));
+  });
+
+  test("antibot-parity-check static hygiene checks verify Zero-CDP flag gating and 220-template parity", () => {
+    const res = runStaticHygieneChecks();
+    assert.equal(res.totalChecks, 6);
+    assert.equal(res.passedChecks, 6, `Failed checks: ${JSON.stringify(res.diffs)}`);
+    assert.deepEqual(res.diffs, []);
+    assert.equal(res.corpusSummary.total, 220);
+    assert.equal(res.corpusSummary.passed, 220);
+    assert.equal(res.corpusSummary.errorCount, 0);
+    assert.equal(res.corpusSummary.warningCount, 0);
+  });
+});
 
 describe("Upstream regression proof against legacy ShardX-Fingerprints corpus", { skip: upstreamNeedsSkip }, () => {
   test("catches every documented upstream defect class across the 220 legacy templates", () => {

@@ -832,11 +832,15 @@ fn parse_answer(raw: &str, engine: &str) -> Result<HostGlCaps> {
         webgpu_subgroup_max_size,
         webgpu_compute_subgroup_size,
     ) = if webgpu.is_some() {
+        let (sg_min, sg_max) = match (opt_u32("webgpu_subgroup_min_size"), opt_u32("webgpu_subgroup_max_size")) {
+            (Some(mn), Some(mx)) if mn > mx => (None, None),
+            pair => pair,
+        };
         (
             opt_str("webgpu_vendor"),
             opt_str("webgpu_architecture"),
-            opt_u32("webgpu_subgroup_min_size"),
-            opt_u32("webgpu_subgroup_max_size"),
+            sg_min,
+            sg_max,
             opt_u32("webgpu_compute_subgroup_size"),
         )
     } else {
@@ -983,13 +987,18 @@ async fn remove_scratch(dir: &Path) {
     }
 }
 
-/// Software WebGL rasterizers whose shader-math / timing signatures contradict
+/// Software WebGL/WebGPU rasterizers whose shader-math / timing signatures contradict
 /// any hardware GPU claim (`cpu_gmath` -> `SPOOFED`).
 pub fn is_software_renderer(renderer: &str) -> bool {
     let r = renderer.to_ascii_lowercase();
     r.contains("swiftshader")
         || r.contains("llvmpipe")
+        || r.contains("lavapipe")
+        || r.contains("softpipe")
+        || r.contains("swrast")
+        || r.contains("osmesa")
         || r.contains("software rasterizer")
+        || r.contains("apple software renderer")
         || r.contains("microsoft basic render driver")
 }
 
@@ -1028,6 +1037,12 @@ pub fn canonical_gpu_vendor(raw: &str) -> Option<&'static str> {
     }
     if has_word("qualcomm") || has_word("adreno") {
         return Some("qualcomm");
+    }
+    if has_word("imagination") || has_word("powervr") || has_word("imgtec") {
+        return Some("imgtec");
+    }
+    if has_word("samsung") || has_word("xclipse") {
+        return Some("samsung");
     }
     None
 }
@@ -1072,7 +1087,18 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
         .into_iter()
         .filter(|e| !host2.contains(e.as_str()))
         .collect();
-    let profile_renderer = payload["webgl"]["renderer"].as_str().unwrap_or_default().to_string();
+    let profile_renderer = payload["webgl"]["renderer"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload["webgl"]["unmasked_renderer"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+        .to_string();
     // The host's own GPU: the engine narrows the list to what this device has
     // here, which is the device's real answer, not a sign of another one (#174).
     let same_gpu = !profile_renderer.is_empty() && profile_renderer == caps.renderer;
@@ -1097,22 +1123,49 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
     };
     // A software-rendered host claiming a discrete/integrated hardware GPU is
     // caught by shader-math / timing checks even when extension lists match.
-    let software_host = is_software_renderer(&caps.renderer)
-        && !profile_renderer.is_empty()
-        && !is_software_renderer(&profile_renderer);
+    let host_is_software = is_software_renderer(&caps.renderer)
+        || is_software_renderer(&caps.vendor)
+        || caps.webgpu_vendor.as_deref().is_some_and(is_software_renderer)
+        || caps
+            .webgpu_architecture
+            .as_deref()
+            .is_some_and(|a| is_software_renderer(a) || a.trim().eq_ignore_ascii_case("cpu"));
+    let profile_claims_hw_webgpu = payload["webgpu"]["vendor"]
+        .as_str()
+        .and_then(canonical_gpu_vendor)
+        .is_some();
+    let profile_claims_hw_webgl =
+        !profile_renderer.is_empty() && !is_software_renderer(&profile_renderer);
+    let software_host = host_is_software && (profile_claims_hw_webgl || profile_claims_hw_webgpu);
     // WebGPU compute `@builtin(subgroup_size)` runs on the real host silicon;
     // claiming a template whose `subgroupMinSize..=subgroupMaxSize` excludes it
     // (e.g. NVIDIA Wave32 `32..=32` on an AMD GCN Wave64 `64` host) is a hard
-    // self-contradiction (#5). Templates with `0/0` bounds also cause the engine
-    // to write literal `0` into GPUAdapterInfo while compute shaders report the
-    // real positive host subgroup size (or contradict claiming `"subgroups"`).
-    let raw_min = payload["webgpu"]["subgroupMinSize"]
-        .as_u64()
+    // self-contradiction (#5). Templates with `0/0`, negative, non-power-of-2,
+    // `< 4`, or inverted `min > max` bounds also contradict real hardware.
+    let min_val = payload["webgpu"].get("subgroupMinSize").filter(|v| !v.is_null());
+    let max_val = payload["webgpu"].get("subgroupMaxSize").filter(|v| !v.is_null());
+    let raw_min = min_val
+        .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    let raw_max = payload["webgpu"]["subgroupMaxSize"]
-        .as_u64()
+    let raw_max = max_val
+        .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
     let tpl_zero_subgroup = matches!((raw_min, raw_max), (Some(0), _) | (_, Some(0)));
+    let valid_sg_size = |n: u32| n >= 4 && n.is_power_of_two();
+    let tpl_malformed_subgroup = match (min_val, max_val) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => !tpl_zero_subgroup,
+        (Some(_), Some(_)) => {
+            if tpl_zero_subgroup {
+                false
+            } else {
+                match (raw_min, raw_max) {
+                    (Some(mn), Some(mx)) => !valid_sg_size(mn) || !valid_sg_size(mx) || mn > mx,
+                    _ => true,
+                }
+            }
+        }
+    };
     let tpl_claims_subgroups = payload["webgpu"]["features"]
         .as_array()
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("subgroups")));
@@ -1120,7 +1173,9 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
     let host_has_positive_subgroup = host_sg.is_some()
         || caps.webgpu_subgroup_min_size.is_some_and(|s| s > 0)
         || caps.webgpu_subgroup_max_size.is_some_and(|s| s > 0);
-    let subgroup_mismatch = if tpl_zero_subgroup {
+    let subgroup_mismatch = if tpl_malformed_subgroup {
+        true
+    } else if tpl_zero_subgroup {
         host_has_positive_subgroup || tpl_claims_subgroups
     } else {
         match (host_sg, raw_min, raw_max) {
@@ -1130,20 +1185,29 @@ pub fn compat(payload: &Value, caps: &HostGlCaps) -> Compat {
             _ => false,
         }
     };
-    // Hardware vendor comparison: only asserted when the host reports a
-    // non-empty, non-software `webgpu_vendor`. Kept as an advisory/ranking
-    // mismatch rather than forcing `compatible = false` so same-subgroup
-    // cross-vendor templates remain selectable as a fallback tier.
-    let host_vendor = if is_software_renderer(&caps.renderer) {
+    // Hardware vendor comparison: prefer `webgpu_vendor`, falling back to WebGL
+    // vendor/renderer on non-WebGPU hosts (e.g. Linux desktop) so same-vendor
+    // templates still rank ahead of cross-vendor fallbacks. Never asserted on a
+    // software host.
+    let host_vendor = if host_is_software {
         None
     } else {
-        caps.webgpu_vendor.as_deref().and_then(canonical_gpu_vendor)
+        caps.webgpu_vendor
+            .as_deref()
+            .and_then(canonical_gpu_vendor)
+            .or_else(|| canonical_gpu_vendor(&caps.vendor))
+            .or_else(|| canonical_gpu_vendor(&caps.renderer))
     };
     let template_vendor = payload["webgpu"]["vendor"]
         .as_str()
         .and_then(canonical_gpu_vendor)
         .or_else(|| payload["webgl"]["vendor"].as_str().and_then(canonical_gpu_vendor))
-        .or_else(|| payload["webgl"]["renderer"].as_str().and_then(canonical_gpu_vendor));
+        .or_else(|| {
+            payload["webgl"]["unmasked_vendor"]
+                .as_str()
+                .and_then(canonical_gpu_vendor)
+        })
+        .or_else(|| canonical_gpu_vendor(&profile_renderer));
     let vendor_mismatch = match (host_vendor, template_vendor) {
         (Some(h), Some(t)) => h != t,
         _ => false,
@@ -2222,5 +2286,92 @@ mod tests {
         let recovered = flight.answer_with_cache(false, "159+1", || Some(caps()), || true, fail).await.unwrap();
         assert_eq!(recovered.renderer, "Apple M3");
         assert_eq!(asked.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn stealth_audit_software_renderers_unmasked_fallback_malformed_subgroups_and_webgl_vendor() {
+        // 1. Additional CPU/software rasterizers (lavapipe, softpipe, swrast, Apple Software Renderer, OSMesa)
+        for sw in [
+            "ANGLE (Mesa, lavapipe (LLVM 18.1.3, 256 bits), Vulkan 1.3)",
+            "ANGLE (Mesa, softpipe, OpenGL 3.3)",
+            "Mesa DRI swrast",
+            "Apple Software Renderer",
+            "Mesa OffScreen (OSMesa)",
+        ] {
+            assert!(is_software_renderer(sw), "must classify as software: {sw}");
+        }
+
+        // 2. Software host catches hardware profile using `webgl.unmasked_renderer` or `webgpu.vendor` alone.
+        let sw_host = HostGlCaps {
+            renderer: "ANGLE (Mesa, lavapipe, Vulkan 1.3)".into(),
+            vendor: "Google Inc. (Mesa)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec![]),
+            webgpu_architecture: Some("cpu".into()),
+            engine_version: "159".into(),
+            ..Default::default()
+        };
+        let unmasked_only = json!({
+            "webgl": {
+                "unmasked_renderer": "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11, D3D11)",
+                "extensions": ["EXT_float_blend"]
+            }
+        });
+        let c1 = compat(&unmasked_only, &sw_host);
+        assert!(!c1.compatible && c1.software_host && !c1.vendor_mismatch);
+        assert!(c1.profile_renderer.contains("RTX 4090"));
+
+        let webgpu_only_hw = json!({
+            "webgpu": { "vendor": "apple", "architecture": "metal-3", "features": [] }
+        });
+        let c2 = compat(&webgpu_only_hw, &sw_host);
+        assert!(!c2.compatible && c2.software_host);
+        assert!(compat(&json!({}), &sw_host).compatible, "real_gpu stays compatible");
+
+        // 3. Malformed WebGPU subgroup bounds (inverted, negative, non-pow2, <4, half-present) fail closed.
+        let hw_host = caps();
+        for bad_wg in [
+            json!({ "subgroupMinSize": 64, "subgroupMaxSize": 32 }),
+            json!({ "subgroupMinSize": -4, "subgroupMaxSize": 32 }),
+            json!({ "subgroupMinSize": 3, "subgroupMaxSize": 3 }),
+            json!({ "subgroupMinSize": 48, "subgroupMaxSize": 48 }),
+            json!({ "subgroupMinSize": 32 }),
+        ] {
+            let c = compat(&json!({ "webgpu": bad_wg }), &hw_host);
+            assert!(!c.compatible && c.subgroup_mismatch, "must reject {bad_wg}");
+        }
+
+        // 4. parse_answer sanitizes inverted host subgroup bounds to None.
+        let inv = json!({
+            "renderer": "ANGLE (AMD, Radeon)",
+            "vendor": "Google Inc. (AMD)",
+            "webgl1": ["EXT_float_blend"],
+            "webgl2": [],
+            "webgpu": ["subgroups"],
+            "webgpu_subgroup_min_size": 64,
+            "webgpu_subgroup_max_size": 32,
+        });
+        let parsed = parse_answer(&inv.to_string(), "159").unwrap();
+        assert_eq!(parsed.webgpu_subgroup_min_size, None);
+        assert_eq!(parsed.webgpu_subgroup_max_size, None);
+
+        // 5. Non-WebGPU Linux host falls back to WebGL vendor/renderer for same-vendor ranking,
+        //    and canonical_gpu_vendor recognizes PowerVR/IMGTEC and Samsung Xclipse.
+        assert_eq!(canonical_gpu_vendor("Imagination Technologies PowerVR"), Some("imgtec"));
+        assert_eq!(canonical_gpu_vendor("Samsung Xclipse 940"), Some("samsung"));
+        let linux_amd_host = HostGlCaps {
+            renderer: "ANGLE (AMD, AMD Radeon RX 6800 (radeonsi navi21), OpenGL 4.6)".into(),
+            vendor: "Google Inc. (AMD)".into(),
+            webgl1: vec!["EXT_float_blend".into()],
+            webgl2: vec!["EXT_float_blend".into()],
+            webgpu: Some(vec![]),
+            engine_version: "159".into(),
+            ..Default::default()
+        };
+        let nv_tpl = json!({ "webgl": { "vendor": "Google Inc. (NVIDIA Corporation)", "extensions": ["EXT_float_blend"] } });
+        let amd_tpl = json!({ "webgl": { "vendor": "Google Inc. (AMD)", "extensions": ["EXT_float_blend"] } });
+        assert!(compat(&nv_tpl, &linux_amd_host).vendor_mismatch);
+        assert!(!compat(&amd_tpl, &linux_amd_host).vendor_mismatch);
     }
 }

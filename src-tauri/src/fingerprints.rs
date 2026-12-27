@@ -166,6 +166,21 @@ pub(crate) fn desktop_derived_outer_height(avail_height: i64) -> i64 {
     }
 }
 
+fn is_valid_subgroup_size(v: &Value) -> Option<u32> {
+    let n = v.as_u64().and_then(|x| u32::try_from(x).ok())?;
+    (n >= 4 && n.is_power_of_two()).then_some(n)
+}
+
+fn dedup_string_array(arr: &mut Vec<Value>) -> bool {
+    let before = arr.len();
+    let mut seen = std::collections::HashSet::with_capacity(arr.len());
+    arr.retain(|v| match v.as_str() {
+        Some(s) => seen.insert(s.to_string()),
+        None => true,
+    });
+    arr.len() != before
+}
+
 /// Sanitize a `FingerprintConfig` JSON map in place so legacy saved profiles,
 /// third-party imports, and upstream templates cannot leak known defects into
 /// `chrome.exe`. Deterministic and idempotent. Returns `true` if modified.
@@ -173,18 +188,22 @@ pub fn sanitize_fingerprint_config(cfg: &mut Map<String, Value>) -> bool {
     let mut changed = false;
     let is_mobile = is_mobile_profile(cfg);
     let os = desktop_os(cfg, is_mobile);
-    let is_adreno = is_mobile && is_adreno_gpu(cfg);
+    let _is_adreno = is_mobile && is_adreno_gpu(cfg);
 
-    // 1. WebGPU subgroup integrity (`0/0` removal + RDNA-2 `(64,64) -> (32,64)`),
-    //    parser-ignored/null limit cleanup, and mobile Adreno desktop BC strip.
+    // 1. WebGPU subgroup integrity (invalid/0/negative/non-pow2/inverted/half-missing removal
+    //    + RDNA-2 `(64,64) -> (32,64)`), feature deduplication & dependency hygiene,
+    //    parser-ignored/null limit cleanup, and mobile desktop BC strip.
     if let Some(wg) = cfg.get_mut("webgpu").and_then(Value::as_object_mut) {
         let min_entry = wg.get("subgroupMinSize");
         let max_entry = wg.get("subgroupMaxSize");
-        let bad_subgroup = min_entry.is_some_and(|v| {
-            v.is_null() || v.as_f64().is_some_and(|n| !n.is_finite() || n <= 0.0)
-        }) || max_entry.is_some_and(|v| {
-            v.is_null() || v.as_f64().is_some_and(|n| !n.is_finite() || n <= 0.0)
-        });
+        let bad_subgroup = match (min_entry, max_entry) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(mn), Some(mx)) => match (is_valid_subgroup_size(mn), is_valid_subgroup_size(mx)) {
+                (Some(a), Some(b)) => a > b,
+                _ => true,
+            },
+        };
 
         if bad_subgroup {
             if wg.remove("subgroupMinSize").is_some() {
@@ -215,8 +234,20 @@ pub fn sanitize_fingerprint_config(cfg: &mut Map<String, Value>) -> bool {
             changed = true;
         }
 
-        if is_adreno {
-            if let Some(feats) = wg.get_mut("features").and_then(Value::as_array_mut) {
+        if let Some(feats) = wg.get_mut("features").and_then(Value::as_array_mut) {
+            if dedup_string_array(feats) {
+                changed = true;
+            }
+            // `subgroup-size-control` requires `subgroups` in WebGPU.
+            let has_subgroups = feats.iter().any(|v| v.as_str() == Some("subgroups"));
+            if !has_subgroups {
+                let before = feats.len();
+                feats.retain(|v| v.as_str() != Some("subgroup-size-control"));
+                if feats.len() != before {
+                    changed = true;
+                }
+            }
+            if is_mobile {
                 let before = feats.len();
                 feats.retain(|v| {
                     !v.as_str()
@@ -237,11 +268,14 @@ pub fn sanitize_fingerprint_config(cfg: &mut Map<String, Value>) -> bool {
         }
     }
 
-    // 2. Android Adreno desktop WebGL compression strip (S3TC / BPTC / RGTC).
-    if is_adreno {
-        if let Some(gl) = cfg.get_mut("webgl").and_then(Value::as_object_mut) {
-            for key in ["extensions", "extensions_v2"] {
-                if let Some(exts) = gl.get_mut(key).and_then(Value::as_array_mut) {
+    // 2. WebGL extension deduplication + mobile desktop compression strip (S3TC / BPTC / RGTC).
+    if let Some(gl) = cfg.get_mut("webgl").and_then(Value::as_object_mut) {
+        for key in ["extensions", "extensions_v2"] {
+            if let Some(exts) = gl.get_mut(key).and_then(Value::as_array_mut) {
+                if dedup_string_array(exts) {
+                    changed = true;
+                }
+                if is_mobile {
                     let before = exts.len();
                     exts.retain(|v| !v.as_str().is_some_and(is_desktop_webgl_compression_ext));
                     if exts.len() != before {
@@ -339,7 +373,8 @@ pub fn sanitize_fingerprint_config(cfg: &mut Map<String, Value>) -> bool {
         }
     }
 
-    // 5. Battery "Infinity" string cleanup (`FindDouble` fails on string values).
+    // 5. Battery "Infinity" string cleanup (`FindDouble` fails on string values)
+    //    and W3C Battery Status charging/discharging time state coherence.
     if let Some(bat) = cfg.get_mut("battery").and_then(Value::as_object_mut) {
         for key in ["charging_time", "discharging_time"] {
             if bat
@@ -351,6 +386,18 @@ pub fn sanitize_fingerprint_config(cfg: &mut Map<String, Value>) -> bool {
                 changed = true;
             }
         }
+        if bat.get("charging").and_then(Value::as_bool) == Some(true)
+            && bat.get("discharging_time").is_some_and(|v| !v.is_null())
+        {
+            bat.insert("discharging_time".into(), Value::Null);
+            changed = true;
+        }
+        if bat.get("charging").and_then(Value::as_bool) == Some(false)
+            && bat.get("charging_time").is_some_and(|v| !v.is_null())
+        {
+            bat.insert("charging_time".into(), Value::Null);
+            changed = true;
+        }
     }
 
     // 6. Parser-ignored `connection.save_data` cleanup.
@@ -360,13 +407,11 @@ pub fn sanitize_fingerprint_config(cfg: &mut Map<String, Value>) -> bool {
         }
     }
 
-    // 7. Non-laptop desktop touchscreen clamp (`battery.laptop == false` or macOS).
+    // 7. Non-laptop desktop touchscreen clamp (`battery` present without `laptop: true`, or macOS).
     if !is_mobile {
         let non_laptop = cfg
             .get("battery")
-            .and_then(|b| b.get("laptop"))
-            .and_then(Value::as_bool)
-            == Some(false);
+            .is_some_and(|b| b.get("laptop").and_then(Value::as_bool) != Some(true));
         if non_laptop || os == DesktopOs::MacOs {
             if let Some(nav) = cfg.get_mut("navigator").and_then(Value::as_object_mut) {
                 if nav
@@ -506,6 +551,24 @@ fn sanitize_screen_and_window(
                 DesktopOs::Other => {}
             }
 
+            if scr.get("avail_left").and_then(Value::as_i64).is_some_and(|v| v < 0) {
+                scr.insert("avail_left".into(), Value::from(0));
+                changed = true;
+            }
+            if scr.get("avail_top").and_then(Value::as_i64).is_some_and(|v| v < 0) {
+                scr.insert("avail_top".into(), Value::from(0));
+                changed = true;
+            }
+            let avail_left = scr
+                .get("avail_left")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            if avail_left > 0 && avail_left + aw > w {
+                aw = (w - avail_left).max(1);
+                scr.insert("avail_width".into(), Value::from(aw));
+                changed = true;
+            }
             let avail_top = scr
                 .get("avail_top")
                 .and_then(Value::as_i64)
@@ -1362,5 +1425,82 @@ mod tests {
         fs::write(dir.join("corrupt.json"), "{broken json").unwrap();
         let listed = list_all().unwrap();
         assert_eq!(listed.len(), 2, "corrupt.json skipped without breaking list_all");
+    }
+
+    #[test]
+    fn stealth_audit_sanitizes_omitted_laptop_touch_inverted_subgroups_mali_bc_and_battery_contradictions() {
+        // 1. Desktop battery without `laptop` key (standard desktop shape) still clamps max_touch_points to 0.
+        let mut desktop_omitted_laptop = obj(json!({
+            "navigator": { "platform": "Windows", "max_touch_points": 10 },
+            "battery": { "charging": true, "level": 1.0, "charging_time": 0, "discharging_time": 3600 }
+        }));
+        assert!(sanitize_fingerprint_config(&mut desktop_omitted_laptop));
+        assert_eq!(desktop_omitted_laptop["navigator"]["max_touch_points"], json!(0));
+        assert!(desktop_omitted_laptop["battery"]["discharging_time"].is_null());
+        assert!(!sanitize_fingerprint_config(&mut desktop_omitted_laptop), "idempotent");
+
+        // 2. Discharging battery with non-null charging_time gets cleared.
+        let mut discharging = obj(json!({
+            "battery": { "charging": false, "level": 0.5, "charging_time": 1200, "discharging_time": 7200 }
+        }));
+        assert!(sanitize_fingerprint_config(&mut discharging));
+        assert!(discharging["battery"]["charging_time"].is_null());
+        assert_eq!(discharging["battery"]["discharging_time"], json!(7200));
+
+        // 3. Inverted/non-pow2/half-missing subgroup sizes, subgroup-size-control without subgroups,
+        //    and duplicate features/extensions are cleaned up.
+        let mut malformed_gpu = obj(json!({
+            "webgl": {
+                "extensions": ["EXT_float_blend", "EXT_float_blend"],
+                "extensions_v2": ["OVR_multiview2", "OVR_multiview2"]
+            },
+            "webgpu": {
+                "subgroupMinSize": 64,
+                "subgroupMaxSize": 32,
+                "features": ["shader-f16", "shader-f16", "subgroups", "subgroup-size-control"]
+            }
+        }));
+        assert!(sanitize_fingerprint_config(&mut malformed_gpu));
+        assert!(malformed_gpu["webgpu"].get("subgroupMinSize").is_none());
+        assert!(malformed_gpu["webgpu"].get("subgroupMaxSize").is_none());
+        assert_eq!(malformed_gpu["webgpu"]["features"], json!(["shader-f16"]));
+        assert_eq!(malformed_gpu["webgl"]["extensions"], json!(["EXT_float_blend"]));
+        assert_eq!(malformed_gpu["webgl"]["extensions_v2"], json!(["OVR_multiview2"]));
+        assert!(!sanitize_fingerprint_config(&mut malformed_gpu));
+
+        // 4. Non-Adreno Android mobile GPU (ARM Mali) also strips desktop BC/S3TC/BPTC/RGTC.
+        let mut mali = obj(json!({
+            "navigator": {
+                "platform": "Android",
+                "user_agent": "Mozilla/5.0 (Linux; Android 10; K) Chrome/159.0.0.0 Mobile Safari/537.36",
+                "vendor": "Google Inc.",
+                "language": "auto"
+            },
+            "client_hints": {
+                "mobile": true,
+                "grease_brand": "Not/A)Brand",
+                "grease_version": "8",
+                "grease_full_version": "8.0.0.0"
+            },
+            "screen": { "width": 412, "height": 892, "color_gamut": "srgb" },
+            "webgl": {
+                "vendor": "Google Inc. (ARM)",
+                "renderer": "ANGLE (ARM, Mali-G68, OpenGL ES 3.2)",
+                "extensions": ["WEBGL_compressed_texture_astc", "WEBGL_compressed_texture_s3tc"],
+                "extensions_v2": ["EXT_texture_compression_rgtc"]
+            },
+            "webgpu": {
+                "vendor": "arm",
+                "architecture": "valhall",
+                "subgroupMinSize": 16,
+                "subgroupMaxSize": 16,
+                "features": ["texture-compression-astc", "texture-compression-bc", "subgroup-size-control"]
+            }
+        }));
+        assert!(sanitize_fingerprint_config(&mut mali));
+        assert_eq!(mali["webgl"]["extensions"], json!(["WEBGL_compressed_texture_astc"]));
+        assert_eq!(mali["webgl"]["extensions_v2"], json!([]));
+        assert_eq!(mali["webgpu"]["features"], json!(["texture-compression-astc"]));
+        assert!(!sanitize_fingerprint_config(&mut mali));
     }
 }

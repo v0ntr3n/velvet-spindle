@@ -20,9 +20,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inferWebglVendor, validateDirectory } from "./fingerprint-schema.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const FINGERPRINTS_DIR = path.resolve(ROOT, "fingerprints");
+const LAUNCH_RS_PATH = path.resolve(ROOT, "src-tauri", "src", "launch.rs");
 
 const DEFAULT_STOCK_CHROME = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
 const DEFAULT_SHARDX =
@@ -132,6 +134,7 @@ function parseArgs(argv) {
     jsonStdout: false,
     skipMediaPerm: false,
     skipWebrtc: false,
+    skipStatic: false,
     simulateLauncherFixes: true,
     forceDpr: null,
     strict: false,
@@ -164,6 +167,8 @@ function parseArgs(argv) {
       opts.skipMediaPerm = true;
     } else if (a === "--skip-webrtc") {
       opts.skipWebrtc = true;
+    } else if (a === "--skip-static") {
+      opts.skipStatic = true;
     } else if (a === "--simulate-launcher-fixes") {
       opts.simulateLauncherFixes = true;
     } else if (a === "--no-simulate-launcher-fixes" || a === "--legacy-launcher") {
@@ -703,6 +708,8 @@ function buildMediaPermHtml(token) {
   let hasCommunications = false;
   const labels = [];
   const groups = new Set();
+  let syntheticPlaceholderCount = 0;
+  const synthRe = /\\b(?:fake|placeholder|dummy|mock|test[-_\\s]?device|synthetic)\\b/i;
   for (const d of list) {
     if (d.kind in counts) counts[d.kind]++;
     const id = d.deviceId || "";
@@ -711,6 +718,9 @@ function buildMediaPermHtml(token) {
     if (id === "communications") hasCommunications = true;
     if (d.label) labels.push(d.label);
     if (d.groupId) groups.add(d.groupId);
+    if (synthRe.test(id) || synthRe.test(d.groupId || "") || synthRe.test(d.label || "")) {
+      syntheticPlaceholderCount++;
+    }
   }
   const report = {
     gumError,
@@ -721,6 +731,7 @@ function buildMediaPermHtml(token) {
     hasDefault,
     hasCommunications,
     uniqueGroupIds: groups.size,
+    syntheticPlaceholderCount,
     labels,
   };
   await fetch("/report?token=" + encodeURIComponent(TOKEN), {
@@ -1187,6 +1198,8 @@ function buildProbeHtml(token) {
         let hasDefault = false;
         let hasCommunications = false;
         let nonEmptyLabels = 0;
+        let syntheticPlaceholderCount = 0;
+        const synthRe = /\\b(?:fake|placeholder|dummy|mock|test[-_\\s]?device|synthetic)\\b/i;
         const groups = new Set();
         for (const d of list) {
           if (d.kind in counts) counts[d.kind]++;
@@ -1196,6 +1209,9 @@ function buildProbeHtml(token) {
           if (id === "communications") hasCommunications = true;
           if (d.label) nonEmptyLabels++;
           if (d.groupId) groups.add(d.groupId);
+          if (synthRe.test(id) || synthRe.test(d.groupId || "") || synthRe.test(d.label || "")) {
+            syntheticPlaceholderCount++;
+          }
         }
         const nonEmptyIdLens = idLengths.filter((n) => n > 0);
         mediaDevices = {
@@ -1209,6 +1225,7 @@ function buildProbeHtml(token) {
           hasCommunications,
           nonEmptyLabels,
           uniqueGroupIds: groups.size,
+          syntheticPlaceholderCount,
         };
       } catch (e) {
         mediaDevices.error = String(e);
@@ -1244,10 +1261,18 @@ function buildProbeHtml(token) {
       const defaults = [];
       let localCount = 0;
       let remoteCount = 0;
+      let hasMicrosoftVoice = false;
+      const seenNames = new Set();
+      let duplicateVoiceCount = 0;
       voices.forEach((v, idx) => {
         if (v.default) defaults.push(idx);
         if (v.localService) localCount++;
         else remoteCount++;
+        if (typeof v.name === "string") {
+          if (v.name.startsWith("Microsoft ")) hasMicrosoftVoice = true;
+          if (seenNames.has(v.name)) duplicateVoiceCount++;
+          else seenNames.add(v.name);
+        }
       });
       const v0 = voices[0] || null;
       speech = {
@@ -1260,6 +1285,8 @@ function buildProbeHtml(token) {
         defaultIndices: defaults,
         localCount,
         remoteCount,
+        hasMicrosoftVoice,
+        duplicateVoiceCount,
       };
     }
 
@@ -2120,6 +2147,19 @@ function summarizeDiffs(control, target) {
       "MAX_TEXTURE_SIZE differs",
     );
   }
+  if (tGpu.adapterPresent && tGpu.info?.vendor && tGl2.available) {
+    const inferredGlVendor = inferWebglVendor(tGl2.unmaskedVendor || "", tGl2.unmaskedRenderer || "");
+    const gpuVendor = String(tGpu.info.vendor).trim().toLowerCase();
+    if (inferredGlVendor && gpuVendor && inferredGlVendor !== gpuVendor) {
+      add(
+        "webgpu.webgl_vendor_parity",
+        `webgl=${inferWebglVendor(cGl2.unmaskedVendor || "", cGl2.unmaskedRenderer || "")} == webgpu=${cGpu.info?.vendor}`,
+        `webgl=${inferredGlVendor} vs webgpu=${gpuVendor}`,
+        "REPO_FIXABLE",
+        "WebGPU adapter.info.vendor disagrees with WebGL2 UNMASKED_VENDOR/RENDERER",
+      );
+    }
+  }
 
   // --- 3. OS / UA-CH / HTTP Accept-CH / Emoji / Fonts ---
   const cHe = c.osFontsEmoji.uaData.highEntropy || {};
@@ -2339,10 +2379,47 @@ function summarizeDiffs(control, target) {
           : "Same-OS media_devices omits Windows 'default'/'communications' IDs and uses 64-char IDs + hardcoded Intel SST labels; omitting media_devices restores exact Stock Chrome parity",
       );
     }
+    if (tm.syntheticPlaceholderCount > 0) {
+      add(
+        "mediaDevices.granted_synthetic_placeholder",
+        "synthetic=0",
+        `synthetic=${tm.syntheticPlaceholderCount}`,
+        "REPO_FIXABLE",
+        "Post-permission enumerateDevices() exposed synthetic/placeholder deviceId, groupId, or label",
+      );
+    }
+  }
+
+  if (tMd.syntheticPlaceholderCount > 0) {
+    add(
+      "mediaDevices.synthetic_placeholder",
+      "synthetic=0",
+      `synthetic=${tMd.syntheticPlaceholderCount}`,
+      "REPO_FIXABLE",
+      "enumerateDevices() exposed synthetic/placeholder deviceId, groupId, or label",
+    );
   }
 
   const cSp = c.mediaEtc.speech;
   const tSp = t.mediaEtc.speech;
+  if (tSp.duplicateVoiceCount > 0) {
+    add(
+      "speechSynthesis.duplicate_voices",
+      `dups=${cSp.duplicateVoiceCount ?? 0}`,
+      `dups=${tSp.duplicateVoiceCount}`,
+      "REPO_FIXABLE",
+      "speechSynthesis.getVoices() contains duplicate voice names",
+    );
+  }
+  if (isCrossOs && tSp.hasMicrosoftVoice) {
+    add(
+      "speechSynthesis.os_voice_leak",
+      "no foreign OS voices",
+      `Microsoft voice leaked on claimed ${cfg.platform}`,
+      "REPO_FIXABLE",
+      "Windows SAPI voice leaked into cross-OS speechSynthesis.getVoices()",
+    );
+  }
   if (tSp.count === 0 || tSp.defaultCount !== 1 || tSp.defaultIndices?.[0] !== 0) {
     add(
       "speechSynthesis.default_invariant",
@@ -2771,7 +2848,223 @@ async function runApiBoundaryCheck(port) {
   };
 }
 
-function formatMarkdownTable(control, results, apiCheck, opts) {
+/**
+ * Extract the body of `fn command_line(...)` from `src-tauri/src/launch.rs`
+ * (everything between the opening `{` and matching closing `}`).
+ */
+function extractRustFnBody(src, fnSignaturePrefix) {
+  const start = src.indexOf(fnSignaturePrefix);
+  if (start === -1) return null;
+  const braceOpen = src.indexOf("{", start);
+  if (braceOpen === -1) return null;
+  let depth = 0;
+  let inLineComment = false;
+  let inString = false;
+  for (let i = braceOpen; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (inLineComment) {
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+    if (!inString && ch === "/" && next === "/") {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' && src[i - 1] !== "\\") {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return src.slice(braceOpen, i + 1);
+    }
+  }
+  return null;
+}
+
+function stripRustLineComments(src) {
+  return src
+    .split(/\r?\n/)
+    .map((line) => {
+      let inStr = false;
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === '"' && line[i - 1] !== "\\") inStr = !inStr;
+        if (!inStr && line[i] === "/" && line[i + 1] === "/") return line.slice(0, i);
+      }
+      return line;
+    })
+    .join("\n");
+}
+
+/**
+ * Static stealth & corpus hygiene audit covering Zero-CDP flag gating in
+ * `src-tauri/src/launch.rs`, cross-OS font leakage, and speech/mediaDevices/GPU
+ * parity across the full 220-template `fingerprints/` corpus.
+ */
+export function runStaticHygieneChecks() {
+  const checks = [];
+  const diffs = [];
+  const record = (name, ok, expected, actual, note) => {
+    checks.push({ name, ok, expected, actual, note });
+    if (!ok) {
+      diffs.push({
+        probe: name,
+        stock: expected,
+        target: actual,
+        tag: "REPO_FIXABLE",
+        note,
+      });
+    }
+  };
+
+  // 1. Zero-CDP flag hygiene in src-tauri/src/launch.rs
+  if (!fs.existsSync(LAUNCH_RS_PATH)) {
+    record(
+      "static.zero_cdp_flag_hygiene",
+      false,
+      "launch.rs present and Zero-CDP clean",
+      `missing ${LAUNCH_RS_PATH}`,
+      "Cannot verify Zero-CDP flag gating because src-tauri/src/launch.rs is missing",
+    );
+  } else {
+    const launchSrc = fs.readFileSync(LAUNCH_RS_PATH, "utf8");
+    const cmdBodyRaw = extractRustFnBody(launchSrc, "fn command_line(");
+    if (!cmdBodyRaw) {
+      record(
+        "static.zero_cdp_flag_hygiene",
+        false,
+        "command_line() parsed cleanly",
+        "command_line() not found in launch.rs",
+        "Unable to locate fn command_line() in src-tauri/src/launch.rs",
+      );
+    } else {
+      const cmdCode = stripRustLineComments(cmdBodyRaw);
+      const cdpBlock = extractRustFnBody(cmdCode, "if input.cdp");
+      const outsideCdp = cdpBlock ? cmdCode.replace(cdpBlock, "") : cmdCode;
+
+      const cdpFlagOutsideGate =
+        /--remote-debugging-(?:port|pipe)/.test(outsideCdp) ||
+        /--shardx-automation/.test(outsideCdp);
+      const cdpFlagsInsideGate =
+        Boolean(cdpBlock) &&
+        cdpBlock.includes("--remote-debugging-port=0") &&
+        cdpBlock.includes("--shardx-automation");
+
+      const forbiddenFlags = [
+        "--remote-allow-origins",
+        "--enable-automation",
+        "--disable-blink-features=AutomationControlled",
+        "--shardx-webrtc-public-ip",
+      ].filter((flag) => cmdCode.includes(flag));
+
+      const busBlock = extractRustFnBody(cmdCode, "if opts.bus_port != 0");
+      const busWiredOutsideCdp =
+        Boolean(busBlock) &&
+        outsideCdp.includes("--shardx-bus=127.0.0.1:") &&
+        outsideCdp.includes("--shardx-bus-token=");
+
+      const ok = !cdpFlagOutsideGate && cdpFlagsInsideGate && forbiddenFlags.length === 0 && busWiredOutsideCdp;
+      const problems = [];
+      if (cdpFlagOutsideGate) problems.push("CDP/automation flag emitted outside `if input.cdp`");
+      if (!cdpFlagsInsideGate) problems.push("missing `if input.cdp` gate for CDP flags");
+      if (forbiddenFlags.length > 0) problems.push(`forbidden flags in command_line: ${forbiddenFlags.join(", ")}`);
+      if (!busWiredOutsideCdp) problems.push("Zero-CDP bus flags (--shardx-bus / --shardx-bus-token) missing outside `if input.cdp`");
+
+      record(
+        "static.zero_cdp_flag_hygiene",
+        ok,
+        "CDP/automation flags strictly gated on input.cdp; zero forbidden flags; bus flags wired for Zero-CDP",
+        ok ? "PASS (Zero-CDP clean, bus wired)" : problems.join("; "),
+        "Verifies launch.rs never emits --remote-debugging-port/--shardx-automation when enable_cdp==false and never emits forbidden anti-bot flags",
+      );
+    }
+  }
+
+  // 2. Full 220-template corpus audit: cross-OS font leakage, speech, mediaDevices, GPU parity
+  const corpusReport = validateDirectory(FINGERPRINTS_DIR, { strictCorpus: true });
+  const allIssues = [...corpusReport.errors, ...corpusReport.corpusErrors];
+
+  const fontIssues = allIssues.filter((e) => e.rule === "cross-os-font-leak" || e.rule.startsWith("fonts-"));
+  record(
+    "static.corpus_cross_os_font_leakage",
+    fontIssues.length === 0,
+    "0 cross-OS font leaks across all templates",
+    fontIssues.length === 0
+      ? `PASS (${corpusReport.total}/${corpusReport.total} templates clean)`
+      : `${fontIssues.length} issue(s): ${fontIssues.slice(0, 3).map((e) => `${e.file}: ${e.message}`).join(" | ")}`,
+    "Ensures zero Windows/macOS/Linux/OEM font leaks across the fingerprint library",
+  );
+
+  const speechIssues = allIssues.filter((e) => e.rule.startsWith("speech-"));
+  record(
+    "static.corpus_speech_parity",
+    speechIssues.length === 0,
+    "0 speech voice parity errors across all templates",
+    speechIssues.length === 0
+      ? `PASS (${corpusReport.total}/${corpusReport.total} templates clean)`
+      : `${speechIssues.length} issue(s): ${speechIssues.slice(0, 3).map((e) => `${e.file}: ${e.message}`).join(" | ")}`,
+    "Ensures local-first, index-0 language match, OS-authentic voice catalog, and canonical remote Google voice ordering",
+  );
+
+  const mediaIssues = allIssues.filter((e) => e.rule.startsWith("media-devices-"));
+  record(
+    "static.corpus_media_devices_parity",
+    mediaIssues.length === 0,
+    "0 mediaDevices coherence errors across all templates",
+    mediaIssues.length === 0
+      ? `PASS (${corpusReport.total}/${corpusReport.total} templates clean)`
+      : `${mediaIssues.length} issue(s): ${mediaIssues.slice(0, 3).map((e) => `${e.file}: ${e.message}`).join(" | ")}`,
+    "Ensures realistic microphone/output/camera coherence and zero synthetic placeholder device IDs or labels",
+  );
+
+  const gpuIssues = allIssues.filter(
+    (e) =>
+      e.rule.startsWith("webgl-") ||
+      e.rule.startsWith("webgpu-") ||
+      e.rule.startsWith("win10-webgpu-") ||
+      e.rule.startsWith("android-adreno-") ||
+      e.rule.startsWith("android-mobile-"),
+  );
+  record(
+    "static.corpus_gpu_parity",
+    gpuIssues.length === 0,
+    "0 WebGL/WebGPU parity errors across all templates",
+    gpuIssues.length === 0
+      ? `PASS (${corpusReport.total}/${corpusReport.total} templates clean)`
+      : `${gpuIssues.length} issue(s): ${gpuIssues.slice(0, 3).map((e) => `${e.file}: ${e.message}`).join(" | ")}`,
+    "Ensures WebGL<->WebGPU vendor/subgroup/backend parity, zero software rasterizers, Win10 WebGPU hygiene, and mobile compression rules",
+  );
+
+  const fullOk = corpusReport.ok && corpusReport.warningCount === 0 && corpusReport.total > 0;
+  record(
+    "static.corpus_strict_full",
+    fullOk,
+    `${corpusReport.total}/${corpusReport.total} valid, 0 errors, 0 warnings`,
+    `${corpusReport.passed}/${corpusReport.total} valid, ${corpusReport.errorCount} error(s), ${corpusReport.warningCount} warning(s)`,
+    "Full strict-corpus validation across all fingerprint templates",
+  );
+
+  return {
+    totalChecks: checks.length,
+    passedChecks: checks.filter((c) => c.ok).length,
+    corpusSummary: {
+      total: corpusReport.total,
+      passed: corpusReport.passed,
+      failed: corpusReport.failed,
+      errorCount: corpusReport.errorCount,
+      warningCount: corpusReport.warningCount,
+      byPlatform: corpusReport.byPlatform,
+    },
+    checks,
+    diffs,
+  };
+}
+
+function formatMarkdownTable(control, results, apiCheck, staticChecks, opts) {
   const lines = [];
   lines.push("## AntiBot Local Parity Check — Control vs ShardX Targets");
   lines.push("");
@@ -2850,9 +3143,25 @@ function formatMarkdownTable(control, results, apiCheck, opts) {
     }
   }
 
+  if (staticChecks) {
+    if (staticChecks.diffs.length === 0) {
+      lines.push(
+        `| \`static_hygiene\` | \`zero_cdp+fonts+speech+media+gpu\` | ${staticChecks.totalChecks}/${staticChecks.totalChecks} checks | ${staticChecks.passedChecks}/${staticChecks.totalChecks} PASS | PASS | Zero-CDP launch.rs gating + ${staticChecks.corpusSummary.passed}/${staticChecks.corpusSummary.total} templates clean (0 errors, 0 warnings) |`,
+      );
+    } else {
+      for (const d of staticChecks.diffs) {
+        repoFixable++;
+        lines.push(
+          `| \`static_hygiene\` | \`${esc(d.probe)}\` | ${esc(d.stock)} | ${esc(d.target)} | \`${d.tag}\` | ${esc(d.note)} |`,
+        );
+      }
+    }
+  }
+
   lines.push("");
   lines.push(
     `**Summary:** \`REPO_FIXABLE=${repoFixable}\`, \`ENGINE_CPP_ONLY=${engineOnly}\`, \`EXPECTED_SPOOF=${expectedSpoof}\`` +
+      (staticChecks ? `, \`STATIC_CHECKS=${staticChecks.passedChecks}/${staticChecks.totalChecks}\`` : "") +
       (opts.strict ? ` — **Strict gate:** \`${repoFixable === 0 ? "PASS" : "FAIL"}\`` : ""),
   );
   return { markdown: lines.join("\n"), counts: { repoFixable, engineOnly, expectedSpoof } };
@@ -2862,9 +3171,18 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     console.log(
-      "Usage: node scripts/antibot-parity-check.mjs [--strict] [--simulate-launcher-fixes|--legacy-launcher] [--check-api <port>] [--json [out.json]] [--targets id1,id2|none] [--skip-media-perm] [--skip-webrtc] [--force-dpr|--no-force-dpr] [--timeout-ms 25000] [--keep-temp]",
+      "Usage: node scripts/antibot-parity-check.mjs [--strict] [--simulate-launcher-fixes|--legacy-launcher] [--check-api <port>] [--json [out.json]] [--targets id1,id2|none] [--skip-static] [--skip-media-perm] [--skip-webrtc] [--force-dpr|--no-force-dpr] [--timeout-ms 25000] [--keep-temp]",
     );
     return 0;
+  }
+
+  let staticChecks = null;
+  if (!opts.skipStatic) {
+    console.error("[parity] running static Zero-CDP, cross-OS font, speech, mediaDevices & GPU parity checks ...");
+    staticChecks = runStaticHygieneChecks();
+    console.error(
+      `[parity] static hygiene checks: ${staticChecks.passedChecks}/${staticChecks.totalChecks} passed`,
+    );
   }
 
   const skipBrowsers =
@@ -2910,7 +3228,7 @@ async function main() {
   }
 
   const control = results.find((r) => r.id === "stock_chrome") || null;
-  const { markdown, counts } = formatMarkdownTable(control, results, apiCheck, opts);
+  const { markdown, counts } = formatMarkdownTable(control, results, apiCheck, staticChecks, opts);
 
   const diffsByTarget = control
     ? Object.fromEntries(
@@ -2922,17 +3240,32 @@ async function main() {
   if (apiCheck) {
     diffsByTarget[`local_api:${apiCheck.port}`] = apiCheck.diffs;
   }
+  if (staticChecks) {
+    diffsByTarget.static_hygiene = staticChecks.diffs;
+  }
 
   const payload = {
     generatedAt: new Date().toISOString(),
+    summary: {
+      ok: counts.repoFixable === 0,
+      strictGate: opts.strict ? (counts.repoFixable === 0 ? "PASS" : "FAIL") : "UNENFORCED",
+      counts: {
+        ...counts,
+        staticPassed: staticChecks ? staticChecks.passedChecks : 0,
+        staticTotal: staticChecks ? staticChecks.totalChecks : 0,
+      },
+      targetsEvaluated: results.map((r) => r.id),
+    },
     mode: {
       simulateLauncherFixes: opts.simulateLauncherFixes,
       forceDpr: opts.forceDpr ?? opts.simulateLauncherFixes,
       strict: opts.strict,
+      skipStatic: opts.skipStatic,
       checkApiPort: opts.checkApiPort,
     },
     counts,
     control: control ? control.id : null,
+    staticChecks,
     results,
     apiCheck,
     diffsByTarget,
