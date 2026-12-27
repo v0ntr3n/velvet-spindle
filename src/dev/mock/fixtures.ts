@@ -699,6 +699,7 @@ export function seed(): MockState {
     settings: {
       browser_path: null,
       theme: "dark",
+      default_control_mode: "auto",
       geo_checker: "ip-api.com",
       screen_resolution_mode: "fingerprint",
       helper_enabled: true,

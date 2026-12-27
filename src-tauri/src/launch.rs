@@ -431,6 +431,14 @@ fn opens_a_shut_door(arg: &str) -> bool {
                 | "load-extension"
                 | "disable-extensions-except"
                 | "fingerprint-profile"
+                | "shardx-automation"
+                | "enable-automation"
+                | "host-resolver-rules"
+                | "host-rules"
+                | "disable-web-security"
+                | "shardx-webrtc-public-ip"
+                | "shardx-bus"
+                | "shardx-bus-token"
         )
 }
 
@@ -1302,9 +1310,9 @@ fn strip_same_os_media_devices_for_host(
 }
 
 /// Format a finite positive `device_pixel_ratio` cleanly without trailing zeros
-/// (e.g. `1`, `1.25`, `2`, `2.8125`).
+/// (e.g. `1`, `1.25`, `2`, `2.8125`), rejecting out-of-range values `> 8.0`.
 fn format_device_scale_factor(dpr: f64) -> Option<String> {
-    if !dpr.is_finite() || dpr <= 0.0 {
+    if !dpr.is_finite() || dpr <= 0.0 || dpr > 8.0 {
         return None;
     }
     let rounded = (dpr * 10_000.0).round() / 10_000.0;
@@ -1347,9 +1355,10 @@ fn merge_disable_feature(extra: &mut [String], feature: &str) -> bool {
         let body = trimmed
             .strip_prefix("--")
             .or_else(|| trimmed.strip_prefix('-'))
+            .or_else(|| trimmed.strip_prefix('/'))
             .unwrap_or("");
         body.split_once('=')
-            .is_some_and(|(name, _)| name.eq_ignore_ascii_case("disable-features"))
+            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("disable-features"))
     }) else {
         return false;
     };
@@ -1359,7 +1368,7 @@ fn merge_disable_feature(extra: &mut [String], feature: &str) -> bool {
     let already = list
         .split(',')
         .map(str::trim)
-        .any(|f| f == feature);
+        .any(|f| f.split(':').next().unwrap_or("") == feature);
     if !already {
         let trimmed = list.trim();
         *slot = if trimmed.is_empty() {
@@ -1451,8 +1460,14 @@ fn command_line(
     }
 
     // WebRTC IP policy: block / tcp_only / auto (auto = relay if UDP, else tcp_only).
-    let webrtc_mode = ready.raw.get("webrtc").and_then(|v| v.as_str()).unwrap_or("auto");
-    match webrtc_mode {
+    // Normalize case & whitespace so "BLOCK" / " tcp_only " never fall open to direct UDP.
+    let webrtc_mode = ready
+        .raw
+        .get("webrtc")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "auto".into());
+    match webrtc_mode.as_str() {
         "block" => {
             args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
             args.push("--shardx-webrtc-policy=block".into());
@@ -1487,7 +1502,7 @@ fn command_line(
     // window size explicitly to avoid a portrait fallback on a landscape screen.
     if ready.use_real_screen {
         args.push("--shardx-real-screen".into());
-        if !extra.iter().any(|a| a.starts_with("--window-size")) {
+        if !has_cli_flag(&extra, "window-size") {
             if let Some((w, h)) = real_screen_window_size(ready.raw) {
                 args.push(format!("--window-size={w},{h}"));
             }
@@ -1563,7 +1578,7 @@ fn command_line(
 
     // Pin X11 (XWayland under Wayland): a Wayland client may not place its own windows,
     // so SetBounds moves nothing. Not without DISPLAY — forcing x11 then opens no window.
-    if ready.x11 && !extra.iter().any(|a| a.starts_with("--ozone-platform")) {
+    if ready.x11 && !has_cli_flag(&extra, "ozone-platform") {
         args.push("--ozone-platform=x11".into());
     }
 
@@ -1623,6 +1638,45 @@ async fn resolve_auto_fields(
     let want_geo_auto = is_auto_sentinel(cfg.get("geolocation").and_then(|g| g.get("mode")));
 
     if !(want_tz_auto || want_lang_auto || want_geo_auto) {
+        // Even when `navigator.language` is concrete, resolve any stray `"auto"`
+        // sentinel left in `icu_locale` or `navigator.accept_language` so it
+        // never leaks verbatim into `fingerprint.json`.
+        if let Some(concrete_lang) = cfg
+            .get("navigator")
+            .and_then(|n| n.get("language"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .map(str::to_string)
+        {
+            if is_auto_sentinel(cfg.get("icu_locale")) {
+                cfg.insert("icu_locale".into(), serde_json::Value::String(concrete_lang.clone()));
+            }
+            let accept_is_auto = is_auto_sentinel(
+                cfg.get("navigator").and_then(|n| n.get("accept_language")),
+            );
+            let langs_is_auto = cfg
+                .get("navigator")
+                .and_then(|n| n.get("languages"))
+                .is_some_and(|v| is_auto_sentinel(Some(v)));
+            if accept_is_auto || langs_is_auto {
+                let list = crate::chrome_languages::chrome_languages(&concrete_lang);
+                let accept = crate::chrome_languages::accept_language_header(&list);
+                if let Some(nav) = cfg.get_mut("navigator").and_then(|v| v.as_object_mut()) {
+                    if langs_is_auto {
+                        nav.insert(
+                            "languages".into(),
+                            serde_json::Value::Array(
+                                list.into_iter().map(serde_json::Value::String).collect(),
+                            ),
+                        );
+                    }
+                    if accept_is_auto {
+                        nav.insert("accept_language".into(), serde_json::Value::String(accept));
+                    }
+                }
+            }
+        }
         align_speech_default_voice_for_host(cfg, current_host_os());
         return;
     }
@@ -2066,8 +2120,11 @@ fn align_speech_default_voice(
     else {
         return populated;
     };
+    let before_filter = voices.len();
+    voices.retain(|v| v.is_object());
+    let mut changed = populated || voices.len() != before_filter;
     if voices.is_empty() {
-        return populated;
+        return changed;
     }
 
     fn voice_lang(v: &serde_json::Value) -> &str {
@@ -2116,8 +2173,6 @@ fn align_speech_default_voice(
     } else {
         find_matching_voice(voices, &target_norm, &target_primary, |_| true).unwrap_or(0)
     };
-
-    let mut changed = populated;
 
     if target_idx > 0 {
         let matched = voices.remove(target_idx);
@@ -4605,5 +4660,183 @@ mod tests {
         }));
         assert!(super::strip_same_os_media_devices_for_host(&mut cross_auto_md, true, "Windows"));
         assert!(cross_auto_md.get("media_devices").is_none());
+    }
+
+    #[test]
+    fn zero_cdp_mode_never_emits_cdp_or_automation_flags_and_wires_bus_cleanly() {
+        let proxy = json!({
+            "id": "px-zcdp",
+            "name": "socks",
+            "kind": "socks5",
+            "host": "198.51.100.10",
+            "port": 1080
+        });
+        let fp = PathBuf::from("/data/user-data/zcdp/fingerprint.json");
+
+        for (label, headless, light, lean, with_proxy, udp_ok, sync_group, team, real_screen) in [
+            ("headed-bus", false, false, None, false, false, None, false, false),
+            ("headless-bus", true, false, None, true, false, Some("grp-a"), false, false),
+            ("light-headless-bus", true, true, None, true, true, None, false, false),
+            ("lean-team-bus", false, false, Some(true), true, false, Some("grp-b"), true, true),
+        ] {
+            let mut p = input(
+                json!({
+                    "_meta": { "id": "zcdp", "rev": 1, "extensions": ["e1"] },
+                    "name": "ZeroCdp",
+                    "navigator": { "platform": "Windows", "user_agent": WIN_UA },
+                    "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032, "device_pixel_ratio": 1.25 },
+                    "window": { "outer_width": 1920, "outer_height": 1028, "inner_width": 1920, "inner_height": 941 },
+                    "webgpu": { "vendor": "amd", "architecture": "gcn-5" }
+                }),
+                with_proxy.then(|| proxy.clone()),
+            );
+            p.cdp = false;
+            p.team = team;
+            let mut raw = p.stored.config.clone();
+            raw.remove("_meta");
+            let opts = LaunchOpts {
+                enable_cdp: false,
+                headless,
+                light,
+                lean,
+                sync_group,
+                bus_port: 47231,
+                bus_token: "zero-cdp-secret-token",
+                space: None,
+                password: None,
+                proxy_tls: ProxyTls::Unattended,
+            };
+            let ready = Ready {
+                fp_file: &fp,
+                icon: None,
+                raw: &raw,
+                proxy_udp_ok: udp_ok,
+                proxy_quic_ok: udp_ok,
+                proxy_tls: false,
+                proxy_tls_args: &[],
+                use_real_screen: real_screen,
+                x11: false,
+                ext_alone: true,
+                change_ip: false,
+            };
+            let args = command_line(&p, &ready, &opts, &settings());
+
+            // Strict Zero-CDP & anti-detection flag invariants:
+            for forbidden in [
+                "--remote-debugging-port",
+                "--remote-debugging-pipe",
+                "--remote-allow-origins",
+                "--shardx-automation",
+                "--enable-automation",
+                "--disable-blink-features=AutomationControlled",
+                "--shardx-webrtc-public-ip",
+            ] {
+                assert!(
+                    !args.iter().any(|a| a.to_ascii_lowercase().starts_with(&forbidden.to_ascii_lowercase())),
+                    "{label}: Zero-CDP must NEVER emit {forbidden}: {args:?}"
+                );
+            }
+            // Bus v2 wiring must remain intact without CDP:
+            assert!(args.contains(&"--shardx-bus=127.0.0.1:47231".to_string()), "{label}: {args:?}");
+            assert!(args.contains(&"--shardx-bus-token=zero-cdp-secret-token".to_string()), "{label}: {args:?}");
+            assert!(args.contains(&"--shardx-sync-profile=zcdp".to_string()), "{label}: {args:?}");
+            if let Some(g) = sync_group {
+                assert!(args.contains(&format!("--shardx-sync-group={g}")), "{label}: {args:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_audit_webrtc_case_flag_dedup_team_doors_and_stray_auto_sentinels() {
+        let _root = crate::store::test_root("stealth-audit-launch");
+
+        // 1. Uppercase / whitespace WebRTC modes ("BLOCK", " tcp_only ") enforce fail-closed policy.
+        for (mode, want_policy) in [("BLOCK", "block"), ("  Block ", "block"), (" TCP_ONLY ", "tcp_only")] {
+            let p = input(
+                json!({ "_meta": { "id": "p-rtc-case", "rev": 1 }, "name": "Rtc", "webrtc": mode }),
+                None,
+            );
+            let args = argv(&p, &UI, &settings());
+            assert!(
+                args.contains(&"--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()),
+                "{mode}: {args:?}"
+            );
+            assert!(
+                args.contains(&format!("--shardx-webrtc-policy={want_policy}")),
+                "{mode}: {args:?}"
+            );
+        }
+
+        // 2. Team profiles also strip automation, DNS override, bus override, and WebRTC IP spoof switches.
+        let dangerous = [
+            "--shardx-automation",
+            "--enable-automation",
+            "--host-resolver-rules=MAP * 127.0.0.1",
+            "--host-rules=MAP example.com 1.2.3.4",
+            "--disable-web-security",
+            "--shardx-webrtc-public-ip=203.0.113.42",
+            "--shardx-bus=127.0.0.1:9999",
+            "--shardx-bus-token=evil",
+            "/ENABLE-AUTOMATION",
+            "--lang=fr",
+        ];
+        let kept = super::team_extra_args(dangerous.iter().map(|s| s.to_string()).collect());
+        assert_eq!(kept, ["--lang=fr"]);
+
+        // 3. Case-insensitive / Windows-prefix flag dedup for --disable-features, --window-size, --ozone-platform, and DPR > 8 cap.
+        let p = input(
+            json!({
+                "_meta": { "id": "p-dedup", "rev": 1 },
+                "name": "Dedup",
+                "screen": { "width": 1920, "height": 1080, "avail_width": 1920, "avail_height": 1032, "device_pixel_ratio": 12.0 }
+            }),
+            None,
+        );
+        let mut raw = p.stored.config.clone();
+        raw.remove("_meta");
+        let fp = PathBuf::from("/fp.json");
+        let s = crate::settings::Settings {
+            extra_args: "/disable-features=TranslateUI --WINDOW-SIZE=1280,720 --OZONE-PLATFORM=wayland".into(),
+            ..settings()
+        };
+        let args = command_line(
+            &p,
+            &Ready {
+                fp_file: &fp,
+                icon: None,
+                raw: &raw,
+                proxy_udp_ok: false,
+                proxy_quic_ok: false,
+                proxy_tls: false,
+                proxy_tls_args: &[],
+                use_real_screen: true,
+                x11: true,
+                ext_alone: false,
+                change_ip: false,
+            },
+            &UI,
+            &s,
+        );
+        assert!(args.contains(&"/disable-features=TranslateUI,WebGPUService".to_string()), "{args:?}");
+        assert_eq!(args.iter().filter(|a| a.to_ascii_lowercase().contains("window-size")).count(), 1);
+        assert_eq!(args.iter().filter(|a| a.to_ascii_lowercase().contains("ozone-platform")).count(), 1);
+        assert!(!args.iter().any(|a| a.starts_with("--force-device-scale-factor")), "DPR > 8 must not be emitted");
+
+        // 4. Stray "auto" in icu_locale / accept_language / languages is resolved when navigator.language is concrete.
+        let mut stray_auto = obj(json!({
+            "timezone": "Europe/Paris",
+            "icu_locale": "AUTO",
+            "navigator": {
+                "platform": "Windows",
+                "user_agent": WIN_UA,
+                "language": "fr-FR",
+                "languages": "auto",
+                "accept_language": "auto"
+            }
+        }));
+        super::resolve_auto_fields(&mut stray_auto, None).await;
+        assert_eq!(stray_auto["icu_locale"], json!("fr-FR"));
+        assert_eq!(stray_auto["navigator"]["languages"], json!(["fr-FR", "fr", "en-US", "en"]));
+        assert_eq!(stray_auto["navigator"]["accept_language"], json!("fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7"));
     }
 }

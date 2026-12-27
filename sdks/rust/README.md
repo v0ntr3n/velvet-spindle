@@ -114,6 +114,57 @@ cdp.close().await?;
 engine.stop().await?;
 ```
 
+### Zero-CDP Mode, Native OS-Input (`OsInputClient`) & Control Bus v2 (`BusClient`)
+
+Both `OsInputClient` and `BusClient` are always available (even with
+`default-features = false` — no CDP driver needed):
+
+```rust
+use shardx::{
+    BusClient, BusClientOptions, LaunchOptions, OsClickRequest, OsInputClient, OsMoveRequest,
+    OsScrollRequest,
+};
+
+// 1. Standalone Zero-CDP launch (omits --remote-debugging-port and --shardx-automation,
+//    while preserving --shardx-bus when bus_port is set):
+let mut engine = sdk
+    .launch(
+        profile.clone(),
+        LaunchOptions {
+            zero_cdp: true,
+            bus_port: Some(41234),
+            bus_token: Some("secret".into()),
+            sync_profile: Some(profile.id.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+// 2. Drive a Launcher-managed profile via the Zero-CDP HTTP API:
+let os_input = OsInputClient::new("http://127.0.0.1:40325", "your-token")?;
+let status = os_input.control_status(&profile.id).await?;
+let bounds = os_input
+    .bus_rpc(&profile.id, "dom.bounds", Some(serde_json::json!({ "selector": "#submit" })), None, None)
+    .await?;
+os_input.move_to(&profile.id, &OsMoveRequest::new(320.0, 240.0)).await?;
+os_input.click(&profile.id, &OsClickRequest::new(320.0, 240.0)).await?;
+os_input.type_text(&profile.id, "hello world").await?;
+os_input.key(&profile.id, "Enter", Some(&["Control".into()])).await?;
+os_input.scroll(&profile.id, &OsScrollRequest::new(320.0, 240.0, 0.0, -240.0)).await?;
+
+// 3. Direct NDJSON-over-TCP Control Bus v2 client:
+let bus = BusClient::connect(BusClientOptions {
+    port: 41234,
+    token: "secret".into(),
+    profile: profile.id.clone(),
+    ..Default::default()
+})
+.await?;
+let info = bus.page_info(None, None).await?;
+bus.close().await;
+engine.stop().await?;
+```
+
 ### Without a driver (lighter build)
 
 If you don't want the CDP client, disable the feature

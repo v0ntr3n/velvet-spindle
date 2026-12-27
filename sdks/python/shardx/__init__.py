@@ -65,6 +65,27 @@ from .engine_caps import checks_proxy_roots
 from .geo import GeoInfo, geo_check_via, provider_chain
 from .motion import Motion
 from .stealth_cdp import StealthCdp
+from .os_input import (
+    CONTROL_MODES,
+    DEFAULT_BUS_RPC_TIMEOUT_MS,
+    DEFAULT_LAUNCHER_API_URL,
+    DEFAULT_OS_INPUT_TIMEOUT,
+    MAX_BUS_RPC_TIMEOUT_MS,
+    OsInputClient,
+    OsInputError,
+    ProfileControlStatus,
+)
+from .bus_client import (
+    BUS_CAPABILITY_RPC_V2,
+    BUS_PROTOCOL_VERSION,
+    BusClient,
+    BusRpcError,
+    WindowBox,
+    hello_supports_rpc,
+    is_bus_action_packet,
+    is_v2_rpc_packet,
+    normalize_rpc_id,
+)
 from .host import (
     host_logical_cores,
     host_os_name,
@@ -318,6 +339,11 @@ class ShardX:
         The underlying `BrowserSession` is attached as `browser._shardx`
         if you need `cdp_url`, `geo`, `proxy_udp_ms`, etc.
         """
+        if kwargs.get("zero_cdp"):
+            raise ValueError(
+                "ShardX.session() requires CDP; for Zero-CDP launch use "
+                "sdk.launch(profile, zero_cdp=True, bus_port=...) with OsInputClient or BusClient"
+            )
         kwargs.setdefault("cdp", True)
         bsess = self.launch(profile, **kwargs)
         if not bsess.cdp_url:
@@ -427,6 +453,12 @@ __all__ = [
     "seed_widevine_from_launcher",
     "Motion",
     "StealthCdp",
+    "OsInputClient", "OsInputError", "ProfileControlStatus", "CONTROL_MODES",
+    "DEFAULT_LAUNCHER_API_URL", "DEFAULT_OS_INPUT_TIMEOUT",
+    "DEFAULT_BUS_RPC_TIMEOUT_MS", "MAX_BUS_RPC_TIMEOUT_MS",
+    "BusClient", "BusRpcError", "WindowBox",
+    "BUS_PROTOCOL_VERSION", "BUS_CAPABILITY_RPC_V2",
+    "normalize_rpc_id", "is_v2_rpc_packet", "is_bus_action_packet", "hello_supports_rpc",
     "checks_proxy_roots",
 ]
 __version__ = "2.1.9"

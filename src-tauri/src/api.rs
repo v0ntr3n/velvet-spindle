@@ -86,6 +86,7 @@ pub fn long_lived_token(secret: &str) -> Result<String, String> {
 
 // ---- error type ----
 
+#[derive(Debug)]
 struct ApiError(StatusCode, Value);
 
 impl IntoResponse for ApiError {
@@ -1127,6 +1128,12 @@ struct StartReq {
     /// for backward compatibility; pass `false` for a clean non-CDP launch (#7).
     #[serde(default)]
     cdp: Option<bool>,
+    /// When `true`, forces `enable_cdp = false` while keeping the Control Bus active.
+    #[serde(default)]
+    zero_cdp: Option<bool>,
+    /// Optional control transport mode (`"auto" | "os_input" | "motion_cdp"`).
+    #[serde(default)]
+    control_mode: Option<String>,
 }
 
 /// `headless` as sent: absent/null/false, true, or "light".
@@ -1138,6 +1145,33 @@ fn look_of(body: &StartReq) -> Result<crate::launch::Look, String> {
         other => return Err(format!("headless must be true, false or \"light\", not {other}")),
     };
     Ok(crate::launch::Look { headless, light, lean: body.lean })
+}
+
+fn parse_start_control_mode(raw: Option<&str>) -> Result<Option<crate::os_input::ControlMode>, ApiError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    s.parse::<crate::os_input::ControlMode>()
+        .map(Some)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid control_mode: {e}")))
+}
+
+fn resolve_start_options(
+    body: &StartReq,
+    settings_default: Option<crate::os_input::ControlMode>,
+) -> Result<(bool, crate::os_input::ControlMode), ApiError> {
+    let parsed_mode = parse_start_control_mode(body.control_mode.as_deref())?;
+    let enable_cdp = if body.zero_cdp == Some(true) {
+        false
+    } else {
+        body.cdp.unwrap_or(true)
+    };
+    let control_mode = match parsed_mode {
+        Some(m) => m,
+        None if !enable_cdp => crate::os_input::ControlMode::OsInput,
+        None => settings_default.unwrap_or(crate::os_input::ControlMode::MotionCdp),
+    };
+    Ok((enable_cdp, control_mode))
 }
 
 fn parse_start_req(raw: &[u8]) -> Result<StartReq, ApiError> {
@@ -1161,6 +1195,7 @@ fn parse_start_req(raw: &[u8]) -> Result<StartReq, ApiError> {
     let req: StartReq = serde_json::from_value(val)
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid start request body: {e}")))?;
     look_of(&req).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    parse_start_control_mode(req.control_mode.as_deref())?;
     if req
         .password
         .as_ref()
@@ -1174,7 +1209,13 @@ fn parse_start_req(raw: &[u8]) -> Result<StartReq, ApiError> {
     Ok(req)
 }
 
-fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::LaunchOutcome) -> Value {
+fn start_response(
+    id: &str,
+    look: crate::launch::Look,
+    outcome: crate::launch::LaunchOutcome,
+    zero_cdp: bool,
+    control_mode: crate::os_input::ControlMode,
+) -> Value {
     let headless = if look.light { json!("light") } else { json!(look.headless) };
     json!({
         "profile_id": id,
@@ -1182,10 +1223,12 @@ fn start_response(id: &str, look: crate::launch::Look, outcome: crate::launch::L
         "headless": headless,
         "cdp": outcome.cdp,
         "cdp_error": outcome.cdp_error,
+        "zero_cdp": zero_cdp,
+        "control_mode": control_mode,
     })
 }
 
-/// Launch a profile; body `{ "headless": true | "light", "lean": true, "password": "…", "cdp": true | false }`, all optional.
+/// Launch a profile; body `{ "headless": true | "light", "lean": true, "password": "…", "cdp": true | false, "zero_cdp": true | false, "control_mode": "auto" | "os_input" | "motion_cdp" }`, all optional.
 async fn start_profile(
     Path(id): Path<String>,
     raw: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
@@ -1196,7 +1239,17 @@ async fn start_profile(
     let raw = raw.map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request body: {e}")))?;
     let body = parse_start_req(&raw)?;
     let look = look_of(&body).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let enable_cdp = body.cdp.unwrap_or(true);
+    let settings_default = if body.control_mode.is_none()
+        && body.zero_cdp != Some(true)
+        && body.cdp.unwrap_or(true)
+    {
+        crate::settings::load()
+            .ok()
+            .and_then(|s| s.parsed_default_control_mode())
+    } else {
+        None
+    };
+    let (enable_cdp, control_mode) = resolve_start_options(&body, settings_default)?;
     let b = crate::bus()
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1211,7 +1264,8 @@ async fn start_profile(
     )
     .await
     .map_err(fail_locked(StatusCode::INTERNAL_SERVER_ERROR))?;
-    Ok(Json(start_response(&id, look, outcome)))
+    crate::record_profile_launch_meta(&id, look.headless, !enable_cdp, control_mode);
+    Ok(Json(start_response(&id, look, outcome, !enable_cdp, control_mode)))
 }
 
 async fn stop_profile(Path(id): Path<String>) -> ApiResult {
@@ -1223,7 +1277,583 @@ async fn stop_profile(Path(id): Path<String>) -> ApiResult {
         .kill(&id)
         .await
         .map_err(fail(StatusCode::INTERNAL_SERVER_ERROR))?;
+    if stopped {
+        crate::clear_profile_launch_meta(&id);
+    }
     Ok(Json(json!({ "profile_id": id, "stopped": stopped })))
+}
+
+// ---- Zero-CDP Control Plane, Native OS Input & Control Bus v2 RPC ----
+
+const MAX_INPUT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_KEY_MODIFIERS: usize = 8;
+
+fn err_coded(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {
+    ApiError(status, json!({ "error": msg.into(), "code": code }))
+}
+
+fn rpc_err(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {
+    ApiError(
+        status,
+        json!({
+            "ok": false,
+            "error": {
+                "code": code,
+                "message": msg.into(),
+            }
+        }),
+    )
+}
+
+fn validate_profile_id(id: &str) -> Result<&str, ApiError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "profile id must not be empty"));
+    }
+    Ok(trimmed)
+}
+
+fn validate_finite(name: &str, val: f64) -> Result<f64, ApiError> {
+    if !val.is_finite() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("`{name}` must be a finite number"),
+        ));
+    }
+    Ok(val)
+}
+
+fn validate_finite_opt(name: &str, val: Option<f64>) -> Result<Option<f64>, ApiError> {
+    match val {
+        Some(v) => validate_finite(name, v).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn validate_positive_opt(name: &str, val: Option<f64>) -> Result<Option<f64>, ApiError> {
+    match val {
+        Some(v) if !v.is_finite() || v <= 0.0 => Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("`{name}` must be a finite positive number"),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn parse_mouse_button(
+    raw: Option<&str>,
+) -> Result<(crate::os_input::MouseButton, &'static str), ApiError> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("left") => Ok((crate::os_input::MouseButton::Left, "left")),
+        Some("right") => Ok((crate::os_input::MouseButton::Right, "right")),
+        Some("middle") => Ok((crate::os_input::MouseButton::Middle, "middle")),
+        Some(other) => Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid button \"{other}\" (expected left, right, or middle)"),
+        )),
+    }
+}
+
+fn resolve_os_input_pid(id: &str, os_available: bool) -> Result<u32, ApiError> {
+    let id = validate_profile_id(id)?;
+    if !os_available {
+        return Err(err_coded(
+            StatusCode::NOT_IMPLEMENTED,
+            "OS_INPUT_UNSUPPORTED",
+            format!(
+                "native os_input is not supported on backend '{}'",
+                crate::os_input::backend_name()
+            ),
+        ));
+    }
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    if let Some(running) = space::running()
+        .into_iter()
+        .find(|r| r.profile_id == id)
+    {
+        if running.pid == 0 {
+            return Err(err_coded(
+                StatusCode::CONFLICT,
+                "PROFILE_NO_PID",
+                format!("profile '{id}' has no valid browser PID for os_input"),
+            ));
+        }
+        return Ok(running.pid);
+    }
+    if space::profile::in_active_space(id) {
+        return Err(err_coded(
+            StatusCode::CONFLICT,
+            "PROFILE_NOT_RUNNING",
+            format!("profile '{id}' is not running"),
+        ));
+    }
+    Err(refusal(&CmdError::Missing(format!("no profile {id} here"))))
+}
+
+async fn build_window_target(
+    id: &str,
+    pid: u32,
+    viewport_offset_x: Option<f64>,
+    viewport_offset_y: Option<f64>,
+    dpr: Option<f64>,
+) -> crate::os_input::WindowTarget {
+    let profile_dpr = dpr
+        .or_else(|| {
+            space::profile::load_raw(id)
+                .ok()
+                .and_then(|st| {
+                    st.config
+                        .get("screen")
+                        .and_then(|s| s.get("device_pixel_ratio"))
+                        .and_then(|v| v.as_f64())
+                })
+                .filter(|&v| v.is_finite() && v > 0.0)
+        })
+        .unwrap_or(1.0);
+
+    if let (Some(ox), Some(oy)) = (viewport_offset_x, viewport_offset_y) {
+        return crate::os_input::WindowTarget::new(pid, ox, oy, profile_dpr);
+    }
+
+    // Best-effort live viewport geometry over Control Bus v2 when offsets are omitted.
+    let mut bus_dims: Option<(f64, f64, f64)> = None;
+    if let Some(bus) = crate::bus_now().filter(|b| b.supports_rpc(id)) {
+        if let Ok(metrics) = bus
+            .rpc(
+                id,
+                None,
+                "page.metrics",
+                json!({}),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+        {
+            let w = metrics.get("inner_w").and_then(Value::as_f64).unwrap_or(0.0);
+            let h = metrics.get("inner_h").and_then(Value::as_f64).unwrap_or(0.0);
+            let m_dpr = metrics
+                .get("dpr")
+                .and_then(Value::as_f64)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(profile_dpr);
+            if w > 0.0 && h > 0.0 {
+                bus_dims = Some((w, h, m_dpr));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    if let (Some((css_w, css_h, m_dpr)), Ok((client_w, client_h))) =
+        (bus_dims, crate::os_input::win32::client_rect_size(pid))
+    {
+        if client_w > 0 && client_h > 0 {
+            let eff_dpr = dpr.unwrap_or_else(|| {
+                let derived = (client_w as f64) / css_w;
+                if derived.is_finite() && derived > 0.0 {
+                    derived
+                } else {
+                    m_dpr
+                }
+            });
+            let ox = viewport_offset_x
+                .unwrap_or_else(|| (((client_w as f64) - css_w * eff_dpr) / 2.0).max(0.0));
+            let oy = viewport_offset_y
+                .unwrap_or_else(|| ((client_h as f64) - css_h * eff_dpr).max(0.0));
+            return crate::os_input::WindowTarget::new(pid, ox, oy, eff_dpr);
+        }
+    }
+
+    let eff_dpr = dpr.or_else(|| bus_dims.map(|(_, _, d)| d)).unwrap_or(profile_dpr);
+    let ox = viewport_offset_x.unwrap_or(0.0);
+    let oy = viewport_offset_y.unwrap_or(87.0 * eff_dpr);
+    crate::os_input::WindowTarget::new(pid, ox, oy, eff_dpr)
+}
+
+fn map_os_input_error(e: anyhow::Error) -> ApiError {
+    let msg = e.to_string();
+    if msg.contains("no visible") || msg.contains("window") {
+        err_coded(StatusCode::CONFLICT, "OS_INPUT_WINDOW_UNAVAILABLE", msg)
+    } else {
+        err_coded(StatusCode::INTERNAL_SERVER_ERROR, "OS_INPUT_FAILED", msg)
+    }
+}
+
+async fn get_profile_control(Path(id): Path<String>) -> ApiResult {
+    let id = validate_profile_id(&id)?;
+    let running = space::running_everywhere();
+    let known = space::profile::in_active_space(id)
+        || running.iter().any(|r| r.profile_id == id && !r.elsewhere)
+        || (space::may_control(id) && crate::bus_now().is_some_and(|b| b.is_connected(id)));
+    if !known {
+        return Err(refusal(&CmdError::Missing(format!("no profile {id} here"))));
+    }
+    let caps = crate::control_capabilities_for(id, &running);
+    Ok(Json(serde_json::to_value(caps).unwrap_or(Value::Null)))
+}
+
+#[derive(Deserialize)]
+struct InputMoveReq {
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    target_width: Option<f64>,
+    #[serde(default)]
+    viewport_offset_x: Option<f64>,
+    #[serde(default)]
+    viewport_offset_y: Option<f64>,
+    #[serde(default)]
+    dpr: Option<f64>,
+}
+
+async fn input_move(Path(id): Path<String>, ApiJson(body): ApiJson<InputMoveReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
+    let id = validate_profile_id(&id)?;
+    let x = validate_finite("x", body.x)?;
+    let y = validate_finite("y", body.y)?;
+    let target_width = validate_positive_opt("target_width", body.target_width)?;
+    let ox = validate_finite_opt("viewport_offset_x", body.viewport_offset_x)?;
+    let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
+    let dpr = validate_positive_opt("dpr", body.dpr)?;
+
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
+    let target = build_window_target(id, pid, ox, oy, dpr).await;
+    let driver = crate::os_input::OsInputDriver::new();
+    driver
+        .move_to(target, x, y, target_width)
+        .await
+        .map_err(map_os_input_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": id,
+        "action": "move",
+        "x": x,
+        "y": y,
+        "backend": crate::os_input::backend_name(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InputClickReq {
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    button: Option<String>,
+    #[serde(default)]
+    click_count: Option<u32>,
+    #[serde(default)]
+    target_width: Option<f64>,
+    #[serde(default)]
+    viewport_offset_x: Option<f64>,
+    #[serde(default)]
+    viewport_offset_y: Option<f64>,
+    #[serde(default)]
+    dpr: Option<f64>,
+}
+
+async fn input_click(Path(id): Path<String>, ApiJson(body): ApiJson<InputClickReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
+    let id = validate_profile_id(&id)?;
+    let x = validate_finite("x", body.x)?;
+    let y = validate_finite("y", body.y)?;
+    let (button, button_name) = parse_mouse_button(body.button.as_deref())?;
+    let click_count = body.click_count.unwrap_or(1);
+    if !(1..=3).contains(&click_count) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "click_count must be between 1 and 3",
+        ));
+    }
+    let target_width = validate_positive_opt("target_width", body.target_width)?;
+    let ox = validate_finite_opt("viewport_offset_x", body.viewport_offset_x)?;
+    let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
+    let dpr = validate_positive_opt("dpr", body.dpr)?;
+
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
+    let target = build_window_target(id, pid, ox, oy, dpr).await;
+    let driver = crate::os_input::OsInputDriver::new();
+    driver
+        .click(target, x, y, button, click_count, target_width)
+        .await
+        .map_err(map_os_input_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": id,
+        "action": "click",
+        "x": x,
+        "y": y,
+        "button": button_name,
+        "click_count": click_count,
+        "backend": crate::os_input::backend_name(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InputDragReq {
+    from_x: f64,
+    from_y: f64,
+    to_x: f64,
+    to_y: f64,
+    #[serde(default)]
+    button: Option<String>,
+    #[serde(default)]
+    viewport_offset_x: Option<f64>,
+    #[serde(default)]
+    viewport_offset_y: Option<f64>,
+    #[serde(default)]
+    dpr: Option<f64>,
+}
+
+async fn input_drag(Path(id): Path<String>, ApiJson(body): ApiJson<InputDragReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
+    let id = validate_profile_id(&id)?;
+    let from_x = validate_finite("from_x", body.from_x)?;
+    let from_y = validate_finite("from_y", body.from_y)?;
+    let to_x = validate_finite("to_x", body.to_x)?;
+    let to_y = validate_finite("to_y", body.to_y)?;
+    let (button, button_name) = parse_mouse_button(body.button.as_deref())?;
+    let ox = validate_finite_opt("viewport_offset_x", body.viewport_offset_x)?;
+    let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
+    let dpr = validate_positive_opt("dpr", body.dpr)?;
+
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
+    let target = build_window_target(id, pid, ox, oy, dpr).await;
+    let driver = crate::os_input::OsInputDriver::new();
+    driver
+        .drag_to(target, from_x, from_y, to_x, to_y, button)
+        .await
+        .map_err(map_os_input_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": id,
+        "action": "drag",
+        "from_x": from_x,
+        "from_y": from_y,
+        "to_x": to_x,
+        "to_y": to_y,
+        "button": button_name,
+        "backend": crate::os_input::backend_name(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InputTypeReq {
+    text: String,
+}
+
+async fn input_type(Path(id): Path<String>, ApiJson(body): ApiJson<InputTypeReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
+    let id = validate_profile_id(&id)?;
+    if body.text.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "`text` must not be empty"));
+    }
+    if body.text.len() > MAX_INPUT_TEXT_BYTES {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("`text` exceeds {MAX_INPUT_TEXT_BYTES} bytes"),
+        ));
+    }
+
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
+    let target = crate::os_input::WindowTarget::new(pid, 0.0, 0.0, 1.0);
+    let driver = crate::os_input::OsInputDriver::new();
+    driver
+        .type_text(target, &body.text)
+        .await
+        .map_err(map_os_input_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": id,
+        "action": "type",
+        "length": body.text.chars().count(),
+        "backend": crate::os_input::backend_name(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InputKeyReq {
+    key: String,
+    #[serde(default)]
+    modifiers: Vec<String>,
+}
+
+async fn input_key(Path(id): Path<String>, ApiJson(body): ApiJson<InputKeyReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
+    let id = validate_profile_id(&id)?;
+    let key = body.key.trim();
+    if key.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "`key` must not be empty"));
+    }
+    if body.modifiers.len() > MAX_KEY_MODIFIERS {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("at most {MAX_KEY_MODIFIERS} modifiers are allowed"),
+        ));
+    }
+    let mut modifiers = Vec::with_capacity(body.modifiers.len());
+    for m in &body.modifiers {
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "`modifiers` entries must not be empty",
+            ));
+        }
+        modifiers.push(trimmed.to_string());
+    }
+
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
+    let target = crate::os_input::WindowTarget::new(pid, 0.0, 0.0, 1.0);
+    let driver = crate::os_input::OsInputDriver::new();
+    driver
+        .press_key_chord(target, key, &modifiers)
+        .await
+        .map_err(map_os_input_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": id,
+        "action": "key",
+        "key": key,
+        "modifiers": modifiers,
+        "backend": crate::os_input::backend_name(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct InputScrollReq {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+    #[serde(default)]
+    viewport_offset_x: Option<f64>,
+    #[serde(default)]
+    viewport_offset_y: Option<f64>,
+    #[serde(default)]
+    dpr: Option<f64>,
+}
+
+async fn input_scroll(Path(id): Path<String>, ApiJson(body): ApiJson<InputScrollReq>) -> ApiResult {
+    use crate::os_input::InputDriver as _;
+    let id = validate_profile_id(&id)?;
+    let x = validate_finite("x", body.x)?;
+    let y = validate_finite("y", body.y)?;
+    let dx = validate_finite("dx", body.dx)?;
+    let dy = validate_finite("dy", body.dy)?;
+    let ox = validate_finite_opt("viewport_offset_x", body.viewport_offset_x)?;
+    let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
+    let dpr = validate_positive_opt("dpr", body.dpr)?;
+
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
+    let target = build_window_target(id, pid, ox, oy, dpr).await;
+    let driver = crate::os_input::OsInputDriver::new();
+    driver
+        .wheel(target, x, y, dx, dy)
+        .await
+        .map_err(map_os_input_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "profile_id": id,
+        "action": "scroll",
+        "x": x,
+        "y": y,
+        "dx": dx,
+        "dy": dy,
+        "backend": crate::os_input::backend_name(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct BusRpcReq {
+    method: String,
+    #[serde(default)]
+    params: Option<Value>,
+    #[serde(default)]
+    tab_id: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn bus_rpc(Path(id): Path<String>, ApiJson(body): ApiJson<BusRpcReq>) -> ApiResult {
+    let id = validate_profile_id(&id)?;
+    let method = body.method.trim();
+    if method.is_empty() {
+        return Err(rpc_err(
+            StatusCode::BAD_REQUEST,
+            "INVALID_PARAMS",
+            "`method` must not be empty",
+        ));
+    }
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    let timeout_ms = crate::clamp_bus_rpc_timeout_ms(body.timeout_ms);
+    let bus = crate::bus_now().ok_or_else(|| {
+        rpc_err(
+            StatusCode::CONFLICT,
+            "BUS_RPC_UNSUPPORTED",
+            format!("control bus is not running or profile '{id}' is disconnected"),
+        )
+    })?;
+    if !bus.supports_rpc(id) {
+        return Err(rpc_err(
+            StatusCode::CONFLICT,
+            "BUS_RPC_UNSUPPORTED",
+            format!("profile '{id}' is disconnected or does not support Control Bus v2 RPC"),
+        ));
+    }
+    let tab_id = body
+        .tab_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let params = body.params.unwrap_or_else(|| json!({}));
+
+    match bus
+        .rpc(
+            id,
+            tab_id,
+            method,
+            params,
+            std::time::Duration::from_millis(timeout_ms),
+        )
+        .await
+    {
+        Ok(result) => Ok(Json(json!({ "ok": true, "result": result }))),
+        Err(e) => {
+            use crate::sync_bus::BusRpcError;
+            match e.downcast_ref::<BusRpcError>() {
+                Some(BusRpcError::Unsupported { .. }) => Err(rpc_err(
+                    StatusCode::CONFLICT,
+                    "BUS_RPC_UNSUPPORTED",
+                    e.to_string(),
+                )),
+                Some(BusRpcError::Timeout { .. }) => Err(rpc_err(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "TIMEOUT",
+                    e.to_string(),
+                )),
+                Some(BusRpcError::Remote { code, message, .. }) => Err(rpc_err(
+                    StatusCode::BAD_GATEWAY,
+                    code,
+                    message.clone(),
+                )),
+                Some(BusRpcError::Disconnected { .. }) => Err(rpc_err(
+                    StatusCode::BAD_GATEWAY,
+                    "DISCONNECTED",
+                    e.to_string(),
+                )),
+                Some(BusRpcError::QueueFull { .. }) => Err(rpc_err(
+                    StatusCode::BAD_GATEWAY,
+                    "OUTBOUND_QUEUE_FULL",
+                    e.to_string(),
+                )),
+                None => Err(rpc_err(StatusCode::BAD_GATEWAY, "RPC_ERROR", e.to_string())),
+            }
+        }
+    }
 }
 
 async fn export_cookies(Path(id): Path<String>) -> ApiResult {
@@ -2281,6 +2911,14 @@ fn router_for_port(expected_port: u16) -> BoundaryService {
         .route("/profiles/:id", get(get_profile).patch(edit_profile).delete(delete_profile))
         .route("/profiles/:id/start", post(start_profile))
         .route("/profiles/:id/stop", post(stop_profile))
+        .route("/profiles/:id/control", get(get_profile_control))
+        .route("/profiles/:id/input/move", post(input_move))
+        .route("/profiles/:id/input/click", post(input_click))
+        .route("/profiles/:id/input/drag", post(input_drag))
+        .route("/profiles/:id/input/type", post(input_type))
+        .route("/profiles/:id/input/key", post(input_key))
+        .route("/profiles/:id/input/scroll", post(input_scroll))
+        .route("/profiles/:id/bus/rpc", post(bus_rpc))
         .route("/profiles/:id/cookies", get(export_cookies).post(import_cookies))
         .route("/folders", get(list_folders))
         .route("/folders/:folder", patch(rename_folder_ep).delete(delete_folder_ep))
@@ -2801,6 +3439,13 @@ mod tests {
                 "POST /profiles/temporary" | "POST /profiles/:id/start" | "POST /automation/import" => Some(json!({})),
                 "PATCH /profiles/:id" => Some(json!({ "name": "y" })),
                 "POST /profiles/:id/cookies" => Some(json!({ "cookies": [] })),
+                "POST /profiles/:id/input/move" => Some(json!({ "x": 10.0, "y": 10.0 })),
+                "POST /profiles/:id/input/click" => Some(json!({ "x": 10.0, "y": 10.0 })),
+                "POST /profiles/:id/input/drag" => Some(json!({ "from_x": 1.0, "from_y": 2.0, "to_x": 3.0, "to_y": 4.0 })),
+                "POST /profiles/:id/input/type" => Some(json!({ "text": "x" })),
+                "POST /profiles/:id/input/key" => Some(json!({ "key": "Enter" })),
+                "POST /profiles/:id/input/scroll" => Some(json!({ "x": 1.0, "y": 2.0, "dx": 0.0, "dy": 120.0 })),
+                "POST /profiles/:id/bus/rpc" => Some(json!({ "method": "page.info" })),
                 "PATCH /folders/:folder" => Some(json!({ "name": "Renamed" })),
                 "POST /proxies" => Some(json!({ "proxy": "203.0.113.9:1080" })),
                 "POST /extensions" => Some(json!({ "path": "/nonexistent/ext.zip" })),
@@ -3117,6 +3762,167 @@ mod tests {
 
             crate::profile_delete("p-1".into(), Some(crate::team::space_epoch())).await.unwrap();
             assert!(!listed(t.admin_call(Method::GET, "/profiles", None).await));
+            drop(t.srv);
+        }
+
+        /// Zero-CDP control plane (`GET /control`, `POST /bus/rpc`, `POST /input/*`,
+        /// and Tauri `bus_rpc_call`/`get_control_capabilities`) enforces Team `Cookies`
+        /// RBAC and never exposes hidden or `Cookies`-denied profiles.
+        #[tokio::test]
+        async fn zero_cdp_control_plane_enforces_team_cookies_rbac_and_isolation() {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let start_only = [allow(folder("Ads"), Action::See), allow(folder("Ads"), Action::Start)];
+            let t = Team::new(&start_only).await;
+            t.folder("Ads").await;
+            t.folder("Secret").await;
+            let pid = format!("team-zcdp-{}", uuid::Uuid::new_v4().simple());
+            let hidden_pid = format!("team-hidden-{}", uuid::Uuid::new_v4().simple());
+            t.profile(&pid, "Ads", "VisibleZeroCdp", json!({})).await;
+            t.profile(&hidden_pid, "Secret", "HiddenZeroCdp", json!({})).await;
+            t.enter().await;
+
+            // Connect both profiles to Control Bus v2 (Zero-CDP: no CDP socket attached).
+            let bus = crate::bus().await.unwrap();
+            let s_vis = tokio::net::TcpStream::connect(("127.0.0.1", bus.port)).await.unwrap();
+            let (r_vis, mut w_vis) = s_vis.into_split();
+            let mut r_vis = BufReader::new(r_vis);
+            let hello_vis = json!({
+                "hello": "default",
+                "token": bus.token,
+                "profile": pid,
+                "protocol_version": 2,
+                "capabilities": ["rpc-v2"],
+            });
+            w_vis.write_all(format!("{hello_vis}\n").as_bytes()).await.unwrap();
+
+            let s_hid = tokio::net::TcpStream::connect(("127.0.0.1", bus.port)).await.unwrap();
+            let (_r_hid, mut w_hid) = s_hid.into_split();
+            let hello_hid = json!({
+                "hello": "default",
+                "token": bus.token,
+                "profile": hidden_pid,
+                "protocol_version": 2,
+                "capabilities": ["rpc-v2"],
+            });
+            w_hid.write_all(format!("{hello_hid}\n").as_bytes()).await.unwrap();
+
+            for _ in 0..50 {
+                if bus.supports_rpc(&pid) && bus.supports_rpc(&hidden_pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(bus.supports_rpc(&pid));
+            assert!(bus.supports_rpc(&hidden_pid));
+
+            // 1. Hidden profile (no `See`) is invisible (404) even when connected to Bus v2.
+            let (st, _) = t.call("GET", &format!("/profiles/{hidden_pid}/control"), None).await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+            let (st, _) = t
+                .call("POST", &format!("/profiles/{hidden_pid}/bus/rpc"), Some(json!({ "method": "page.info" })))
+                .await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+            let (st, _) = t
+                .call("POST", &format!("/profiles/{hidden_pid}/input/move"), Some(json!({ "x": 10.0, "y": 20.0 })))
+                .await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+
+            // 2. Start-only member (no `Cookies`): Bus v2 RPC and all 6 OS input routes return 403 Forbidden.
+            let (st, got) = t
+                .call("POST", &format!("/profiles/{pid}/bus/rpc"), Some(json!({ "method": "page.cookies" })))
+                .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{got}");
+            assert_eq!((got["code"].as_str(), got["need"].as_str(), got["on"].as_str()), (Some("forbidden"), Some("cookies"), Some("profile")));
+
+            for (action, payload) in [
+                ("move", json!({ "x": 10.0, "y": 20.0 })),
+                ("click", json!({ "x": 10.0, "y": 20.0 })),
+                ("drag", json!({ "from_x": 1.0, "from_y": 2.0, "to_x": 3.0, "to_y": 4.0 })),
+                ("type", json!({ "text": "secret" })),
+                ("key", json!({ "key": "Enter" })),
+                ("scroll", json!({ "x": 10.0, "y": 20.0, "dx": 0.0, "dy": 120.0 })),
+            ] {
+                let (st, got) = t.call("POST", &format!("/profiles/{pid}/input/{action}"), Some(payload)).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "action={action} got={got}");
+                assert_eq!((got["code"].as_str(), got["need"].as_str()), (Some("forbidden"), Some("cookies")));
+            }
+
+            let ipc_err = crate::bus_rpc_call(pid.clone(), "page.cookies".into(), None, None, Some(2000))
+                .await
+                .unwrap_err();
+            assert!(ipc_err.to_ascii_lowercase().contains("cookie"), "expected cookies refusal, got: {ipc_err}");
+
+            // GET /control and Tauri get_control_capabilities suppress bus/cdp/os_input recommendation without Cookies.
+            let (st, ctrl) = t.call("GET", &format!("/profiles/{pid}/control"), None).await;
+            assert_eq!(st, StatusCode::OK, "{ctrl}");
+            assert_eq!(ctrl["bus_connected"], json!(false));
+            assert_eq!(ctrl["bus_rpc_v2"], json!(false));
+            assert_eq!(ctrl["cdp_enabled"], json!(false));
+            assert_eq!(ctrl["cdp_ws_url"], json!(null));
+            assert_eq!(ctrl["recommended_mode"], json!("motion_cdp"));
+
+            let ipc_caps = crate::get_control_capabilities(pid.clone()).unwrap();
+            assert!(!ipc_caps.bus_connected);
+            assert!(!ipc_caps.bus_rpc_v2);
+            assert!(!ipc_caps.cdp_enabled);
+            assert_eq!(ipc_caps.recommended_mode, "motion_cdp");
+
+            // 3. Grant `Cookies`: Zero-CDP Bus v2 RPC and capabilities succeed without CDP!
+            t.set_grants(&[
+                allow(folder("Ads"), Action::See),
+                allow(folder("Ads"), Action::Start),
+                allow(folder("Ads"), Action::Cookies),
+            ])
+            .await;
+
+            let (st, ctrl_ok) = t.call("GET", &format!("/profiles/{pid}/control"), None).await;
+            assert_eq!(st, StatusCode::OK, "{ctrl_ok}");
+            assert_eq!(ctrl_ok["bus_connected"], json!(true));
+            assert_eq!(ctrl_ok["bus_rpc_v2"], json!(true));
+            assert_eq!(ctrl_ok["cdp_enabled"], json!(false));
+
+            // Live loopback Bus v2 RPC over HTTP succeeds in Zero-CDP mode.
+            let rpc_uri = format!("/profiles/{pid}/bus/rpc");
+            let rpc_fut = t.call("POST", &rpc_uri, Some(json!({ "method": "page.info", "timeout_ms": 5000 })));
+            let responder = async {
+                let mut line = String::new();
+                r_vis.read_line(&mut line).await.unwrap();
+                let wire: Value = serde_json::from_str(line.trim()).unwrap();
+                let reply = json!({ "id": wire["id"], "ok": true, "result": { "url": "https://example.test/" } });
+                w_vis.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            };
+            let ((st, rpc_ok), ()) = tokio::join!(rpc_fut, responder);
+            assert_eq!(st, StatusCode::OK, "{rpc_ok}");
+            assert_eq!(rpc_ok["ok"], json!(true));
+            assert_eq!(rpc_ok["result"]["url"], json!("https://example.test/"));
+
+            // Live loopback Bus v2 RPC via Tauri command also succeeds.
+            let ipc_fut = crate::bus_rpc_call(pid.clone(), "page.info".into(), None, None, Some(5000));
+            let responder2 = async {
+                let mut line = String::new();
+                r_vis.read_line(&mut line).await.unwrap();
+                let wire: Value = serde_json::from_str(line.trim()).unwrap();
+                let reply = json!({ "id": wire["id"], "ok": true, "result": { "title": "OK" } });
+                w_vis.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            };
+            let (ipc_res, ()) = tokio::join!(ipc_fut, responder2);
+            assert_eq!(ipc_res.unwrap()["title"], json!("OK"));
+
+            // Input route passes RBAC (reaches 409 PROFILE_NOT_RUNNING or 501, not 403).
+            let (st, got) = t
+                .call("POST", &format!("/profiles/{pid}/input/move"), Some(json!({ "x": 10.0, "y": 20.0 })))
+                .await;
+            let expected = if crate::os_input::is_available() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_IMPLEMENTED
+            };
+            assert_eq!(st, expected, "{got}");
+
+            drop(w_vis);
+            drop(w_hid);
+            drop(r_vis);
             drop(t.srv);
         }
     }
@@ -3486,11 +4292,23 @@ mod tests {
     fn start_req_cdp_default_and_non_cdp_response() {
         let default_req: StartReq = serde_json::from_str("{}").unwrap();
         assert_eq!(default_req.cdp, None);
-        assert!(default_req.cdp.unwrap_or(true), "cdp defaults to true for backward compatibility");
+        assert_eq!(default_req.zero_cdp, None);
+        assert_eq!(default_req.control_mode, None);
+        let (enable_cdp, mode) = resolve_start_options(&default_req, None).unwrap();
+        assert!(enable_cdp, "cdp defaults to true for backward compatibility");
+        assert_eq!(mode, crate::os_input::ControlMode::MotionCdp);
 
         let no_cdp: StartReq = serde_json::from_str(r#"{"cdp":false}"#).unwrap();
-        assert_eq!(no_cdp.cdp, Some(false));
-        assert!(!no_cdp.cdp.unwrap_or(true));
+        let (enable_cdp, mode) = resolve_start_options(&no_cdp, None).unwrap();
+        assert!(!enable_cdp);
+        assert_eq!(mode, crate::os_input::ControlMode::OsInput);
+
+        // zero_cdp: true forces enable_cdp = false even if cdp is true or omitted.
+        let zero_cdp: StartReq =
+            serde_json::from_str(r#"{"zero_cdp":true,"cdp":true,"control_mode":"auto"}"#).unwrap();
+        let (enable_cdp, mode) = resolve_start_options(&zero_cdp, None).unwrap();
+        assert!(!enable_cdp);
+        assert_eq!(mode, crate::os_input::ControlMode::Auto);
 
         let with_cdp: StartReq = serde_json::from_str(r#"{"cdp":true,"headless":"light"}"#).unwrap();
         assert_eq!(with_cdp.cdp, Some(true));
@@ -3501,6 +4319,8 @@ mod tests {
             "p-clean",
             crate::launch::Look { headless: false, light: false, lean: None },
             crate::launch::LaunchOutcome { pid: 4242, cdp: None, cdp_error: None },
+            true,
+            crate::os_input::ControlMode::OsInput,
         );
         assert_eq!(
             clean_resp,
@@ -3510,6 +4330,8 @@ mod tests {
                 "headless": false,
                 "cdp": null,
                 "cdp_error": null,
+                "zero_cdp": true,
+                "control_mode": "os_input",
             })
         );
     }
@@ -3932,6 +4754,9 @@ mod tests {
         for bad in [
             r#"{"lean":"yes"}"#.to_string(),
             r#"{"cdp":"true"}"#.to_string(),
+            r#"{"zero_cdp":"yes"}"#.to_string(),
+            r#"{"control_mode":"bogus_mode"}"#.to_string(),
+            r#"{"control_mode":42}"#.to_string(),
             r#"{"headless":123}"#.to_string(),
             r#"{"headless":"bogus"}"#.to_string(),
             r#"{"password":42}"#.to_string(),
@@ -3970,5 +4795,301 @@ mod tests {
                 "expected JSON error for {path}, got {text}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn control_input_and_bus_rpc_require_auth_and_loopback_boundary() {
+        let _serial = crate::migrate::serial();
+        set_secret("api-ctrl-guard-test");
+        let token = mint("api-ctrl-guard-test", 600).unwrap();
+
+        let endpoints = [
+            ("GET", "/profiles/p1/control"),
+            ("POST", "/profiles/p1/input/move"),
+            ("POST", "/profiles/p1/input/click"),
+            ("POST", "/profiles/p1/input/drag"),
+            ("POST", "/profiles/p1/input/type"),
+            ("POST", "/profiles/p1/input/key"),
+            ("POST", "/profiles/p1/input/scroll"),
+            ("POST", "/profiles/p1/bus/rpc"),
+        ];
+        for (method, path) in endpoints {
+            // Missing bearer -> 401.
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, "127.0.0.1:40325")
+                .body(Body::empty())
+                .unwrap();
+            let res = router_for_port(40325).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+
+            // Cross-origin probe -> 403 even with valid bearer.
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, "127.0.0.1:40325")
+                .header(ORIGIN, "https://evil.example")
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let res = router_for_port(40325).oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn control_endpoint_and_bus_rpc_live_roundtrip_and_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-control-bus").with_config();
+
+        // Unknown profile -> 404.
+        let (status, _, _) = authed("GET", "/profiles/no-such-profile/control", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Start shared control bus and connect v1 + v2 mock members.
+        let bus = crate::bus().await.unwrap();
+        let p_v1 = format!("api-v1-{}", uuid::Uuid::new_v4().simple());
+        let p_v2 = format!("api-v2-{}", uuid::Uuid::new_v4().simple());
+
+        let stream_v1 = tokio::net::TcpStream::connect(("127.0.0.1", bus.port))
+            .await
+            .unwrap();
+        let (_r1, mut w1) = stream_v1.into_split();
+        let hello_v1 = json!({
+            "hello": "default",
+            "token": bus.token,
+            "profile": p_v1,
+        });
+        w1.write_all(format!("{hello_v1}\n").as_bytes())
+            .await
+            .unwrap();
+
+        let stream_v2 = tokio::net::TcpStream::connect(("127.0.0.1", bus.port))
+            .await
+            .unwrap();
+        let (r2, mut w2) = stream_v2.into_split();
+        let mut r2 = BufReader::new(r2);
+        let hello_v2 = json!({
+            "hello": "default",
+            "token": bus.token,
+            "profile": p_v2,
+            "protocol_version": 2,
+            "capabilities": ["rpc-v2"],
+        });
+        w2.write_all(format!("{hello_v2}\n").as_bytes())
+            .await
+            .unwrap();
+
+        for _ in 0..50 {
+            if bus.is_connected(&p_v1) && bus.supports_rpc(&p_v2) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(bus.is_connected(&p_v1));
+        assert!(bus.supports_rpc(&p_v2));
+
+        // GET /profiles/:id/control reflects v1 vs v2 bus capabilities.
+        let (status, _, ctrl_v1) = authed("GET", &format!("/profiles/{p_v1}/control"), None).await;
+        assert_eq!(status, StatusCode::OK, "{ctrl_v1}");
+        assert_eq!(ctrl_v1["profile_id"], json!(p_v1));
+        assert_eq!(ctrl_v1["running"], json!(false));
+        assert_eq!(ctrl_v1["cdp_enabled"], json!(false));
+        assert_eq!(ctrl_v1["bus_connected"], json!(true));
+        assert_eq!(ctrl_v1["bus_rpc_v2"], json!(false));
+        assert_eq!(ctrl_v1["os_input_backend"], json!(crate::os_input::backend_name()));
+        assert_eq!(ctrl_v1["os_input_available"], json!(crate::os_input::is_available()));
+        assert_eq!(ctrl_v1["recommended_mode"], json!("motion_cdp"));
+
+        let (status, _, ctrl_v2) = authed("GET", &format!("/profiles/{p_v2}/control"), None).await;
+        assert_eq!(status, StatusCode::OK, "{ctrl_v2}");
+        assert_eq!(ctrl_v2["bus_connected"], json!(true));
+        assert_eq!(ctrl_v2["bus_rpc_v2"], json!(true));
+
+        // POST /profiles/:id/bus/rpc validation -> 400 on empty method.
+        let (status, _, bad_method) = authed(
+            "POST",
+            &format!("/profiles/{p_v2}/bus/rpc"),
+            Some(json!({ "method": "   " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_method}");
+        assert_eq!(bad_method["ok"], json!(false));
+        assert_eq!(bad_method["error"]["code"], json!("INVALID_PARAMS"));
+
+        // POST /profiles/:id/bus/rpc on v1 or disconnected -> 409 BUS_RPC_UNSUPPORTED.
+        for target in [&p_v1, &"disconnected-profile".to_string()] {
+            let (status, _, resp) = authed(
+                "POST",
+                &format!("/profiles/{target}/bus/rpc"),
+                Some(json!({ "method": "page.info" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+            assert_eq!(resp["ok"], json!(false));
+            assert_eq!(resp["error"]["code"], json!("BUS_RPC_UNSUPPORTED"));
+        }
+
+        // POST /profiles/:id/bus/rpc -> 200 OK with live loopback reply.
+        let rpc_path = format!("/profiles/{p_v2}/bus/rpc");
+        let path_ok = rpc_path.clone();
+        let req_task = tokio::spawn(async move {
+            authed(
+                "POST",
+                &path_ok,
+                Some(json!({
+                    "method": "dom.rect",
+                    "tab_id": "tab-9",
+                    "params": { "selector": "#login" },
+                    "timeout_ms": 5000
+                })),
+            )
+            .await
+        });
+        let mut line = String::new();
+        r2.read_line(&mut line).await.unwrap();
+        let wire: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(wire["method"], "dom.rect");
+        assert_eq!(wire["tab_id"], "tab-9");
+        assert_eq!(wire["params"]["selector"], "#login");
+        let reply = json!({
+            "id": wire["id"],
+            "ok": true,
+            "result": { "x": 12.0, "y": 34.0, "width": 56.0, "height": 20.0 }
+        });
+        w2.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        let (status, _, ok_resp) = req_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{ok_resp}");
+        assert_eq!(ok_resp["ok"], json!(true));
+        assert_eq!(ok_resp["result"]["x"], json!(12.0));
+
+        // POST /profiles/:id/bus/rpc -> 502 on remote RPC error.
+        let path_err = rpc_path.clone();
+        let err_task = tokio::spawn(async move {
+            authed(
+                "POST",
+                &path_err,
+                Some(json!({ "method": "dom.rect", "params": { "selector": "#missing" } })),
+            )
+            .await
+        });
+        line.clear();
+        r2.read_line(&mut line).await.unwrap();
+        let wire_err: Value = serde_json::from_str(line.trim()).unwrap();
+        let err_reply = json!({
+            "id": wire_err["id"],
+            "ok": false,
+            "error": { "code": "NOT_FOUND", "message": "selector not matched" }
+        });
+        w2.write_all(format!("{err_reply}\n").as_bytes())
+            .await
+            .unwrap();
+        let (status, _, err_resp) = err_task.await.unwrap();
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{err_resp}");
+        assert_eq!(err_resp["ok"], json!(false));
+        assert_eq!(err_resp["error"]["code"], json!("NOT_FOUND"));
+        assert_eq!(err_resp["error"]["message"], json!("selector not matched"));
+
+        // POST /profiles/:id/bus/rpc -> 504 on timeout.
+        let (status, _, timeout_resp) = authed(
+            "POST",
+            &rpc_path,
+            Some(json!({ "method": "page.info", "timeout_ms": 40 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{timeout_resp}");
+        assert_eq!(timeout_resp["ok"], json!(false));
+        assert_eq!(timeout_resp["error"]["code"], json!("TIMEOUT"));
+
+        drop(w1);
+        drop(w2);
+        drop(r2);
+    }
+
+    #[tokio::test]
+    async fn input_endpoints_validate_inputs_and_return_deterministic_status_codes() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("api-input-validation").with_config();
+
+        // Create a stopped profile in active space so we can test 409 vs 404.
+        let (status, _, created) = authed(
+            "POST",
+            "/profiles",
+            Some(json!({
+                "name": "input-test-profile",
+                "fingerprint": { "navigator": { "platform": "Win32" } }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let pid = created["id"].as_str().unwrap().to_string();
+
+        // 400 Bad Request on invalid payloads across all 6 input routes.
+        let invalid_cases = [
+            ("/profiles/p1/input/move", json!({ "x": 10.0, "y": 20.0, "dpr": 0.0 })),
+            ("/profiles/p1/input/move", json!({ "x": 10.0, "y": 20.0, "target_width": -5.0 })),
+            ("/profiles/p1/input/click", json!({ "x": 10.0, "y": 20.0, "button": "side" })),
+            ("/profiles/p1/input/click", json!({ "x": 10.0, "y": 20.0, "click_count": 0 })),
+            ("/profiles/p1/input/click", json!({ "x": 10.0, "y": 20.0, "click_count": 4 })),
+            ("/profiles/p1/input/drag", json!({ "from_x": 1.0, "from_y": 2.0, "to_x": 3.0, "to_y": 4.0, "button": "bogus" })),
+            ("/profiles/p1/input/type", json!({ "text": "" })),
+            ("/profiles/p1/input/key", json!({ "key": "   " })),
+            ("/profiles/p1/input/key", json!({ "key": "a", "modifiers": ["Control", ""] })),
+            ("/profiles/p1/input/scroll", json!({ "x": 1.0, "y": 2.0, "dx": 0.0, "dy": 120.0, "dpr": -1.0 })),
+        ];
+        for (path, payload) in invalid_cases {
+            let (status, _, body) = authed("POST", path, Some(payload)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "path={path} body={body}");
+            assert!(
+                body.get("error").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "path={path} body={body}"
+            );
+        }
+
+        // Valid payloads on unknown profile -> 404 (on supported OS) or 501 (on unsupported OS).
+        let expected_unknown = if crate::os_input::is_available() {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::NOT_IMPLEMENTED
+        };
+        let valid_payloads = [
+            ("move", json!({ "x": 100.0, "y": 150.0 })),
+            ("click", json!({ "x": 100.0, "y": 150.0, "button": "left", "click_count": 1 })),
+            ("drag", json!({ "from_x": 10.0, "from_y": 20.0, "to_x": 90.0, "to_y": 120.0 })),
+            ("type", json!({ "text": "hello" })),
+            ("key", json!({ "key": "Enter", "modifiers": ["Control"] })),
+            ("scroll", json!({ "x": 100.0, "y": 150.0, "dx": 0.0, "dy": 240.0 })),
+        ];
+        for (action, payload) in &valid_payloads {
+            let (status, _, body) = authed(
+                "POST",
+                &format!("/profiles/does-not-exist/input/{action}"),
+                Some(payload.clone()),
+            )
+            .await;
+            assert_eq!(status, expected_unknown, "action={action} body={body}");
+        }
+
+        // Valid payloads on existing stopped profile -> 409 PROFILE_NOT_RUNNING (on supported OS).
+        if crate::os_input::is_available() {
+            for (action, payload) in &valid_payloads {
+                let (status, _, body) = authed(
+                    "POST",
+                    &format!("/profiles/{pid}/input/{action}"),
+                    Some(payload.clone()),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CONFLICT, "action={action} body={body}");
+                assert_eq!(body["code"], json!("PROFILE_NOT_RUNNING"), "body={body}");
+            }
+        }
+
+        // Unsupported OS check always returns deterministic 501 JSON.
+        let unsupported = resolve_os_input_pid(&pid, false).unwrap_err();
+        assert_eq!(unsupported.0, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(unsupported.1["code"], json!("OS_INPUT_UNSUPPORTED"));
     }
 }

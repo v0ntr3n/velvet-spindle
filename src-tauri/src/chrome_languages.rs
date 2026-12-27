@@ -41,10 +41,15 @@ const ES_419_REGIONS: &[&str] = &[
 const EN_US_REGIONS: &[&str] = &["", "US", "PH", "LR", "AS", "GU", "MH", "MP", "PR", "UM", "VI"];
 
 /// Language, script and region of a tag: ("es", "", "PE") for "es-PE".
+/// Rejects non-BCP-47 sentinels/POSIX tags ("auto", "C", "POSIX", digits) so
+/// callers fall back cleanly to Chrome's en-US defaults instead of leaking them.
 fn parts(tag: &str) -> (String, String, String) {
     let clean = tag.trim().split(['.', '@']).next().unwrap_or("");
     let mut it = clean.split(['-', '_']).filter(|s| !s.is_empty());
     let lang = it.next().unwrap_or("").to_ascii_lowercase();
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return (String::new(), String::new(), String::new());
+    }
     let (mut script, mut region) = (String::new(), String::new());
     for p in it {
         if p.len() == 4 && script.is_empty() && p.chars().all(|c| c.is_ascii_alphabetic()) {
@@ -114,20 +119,29 @@ pub fn chrome_languages(tag: &str) -> Vec<String> {
 /// The Accept-Language header Chrome sends for a language list (net::HttpUtil's
 /// ExpandLanguageList, then GenerateAcceptLanguageHeader's q-values).
 pub fn accept_language_header(languages: &[String]) -> String {
+    let clean_tag = |l: &str| l.trim().replace('_', "-");
     let base = |l: &str| l.split('-').next().unwrap_or("").trim().to_string();
+    let cleaned: Vec<String> = languages
+        .iter()
+        .map(|l| clean_tag(l))
+        .filter(|l| !l.is_empty())
+        .collect();
     let mut expanded: Vec<String> = Vec::new();
     let mut add = |l: String| {
-        if !l.is_empty() && !expanded.contains(&l) {
+        if !l.is_empty() && !expanded.iter().any(|e| e.eq_ignore_ascii_case(&l)) {
             expanded.push(l);
         }
     };
-    for (i, l) in languages.iter().enumerate() {
+    for (i, l) in cleaned.iter().enumerate() {
         add(l.clone());
         let b = base(l);
-        if b == "x" || b == "i" {
+        if b.eq_ignore_ascii_case("x") || b.eq_ignore_ascii_case("i") {
             continue;
         }
-        if languages.get(i + 1).is_none_or(|next| base(next) != b) {
+        if cleaned
+            .get(i + 1)
+            .is_none_or(|next| !base(next).eq_ignore_ascii_case(&b))
+        {
             add(b);
         }
     }
@@ -270,5 +284,23 @@ mod tests {
             assert_eq!(langs(empty), ["en-US", "en"], "{empty:?}");
         }
         assert_eq!(langs("zz-ZZ"), ["zz-ZZ", "zz", "en-US", "en"]);
+    }
+
+    #[test]
+    fn sentinel_posix_and_malformed_locale_tags_fall_back_cleanly_without_leaking() {
+        for bad in ["auto", "AUTO", "  auto ", "C", "C.UTF-8", "POSIX", "123", "123-US", "x", "english-US"] {
+            assert_eq!(chrome_pack(bad), "en-US", "pack for {bad:?}");
+            assert_eq!(langs(bad), ["en-US", "en"], "langs for {bad:?}");
+            assert_eq!(accept_language_header(&langs(bad)), "en-US,en;q=0.9", "header for {bad:?}");
+        }
+
+        // Accept-Language header normalizes underscores, trims whitespace, and deduplicates case-insensitively.
+        let messy = vec![
+            " en_US ".to_string(),
+            "en-us".to_string(),
+            "".to_string(),
+            "de_DE".to_string(),
+        ];
+        assert_eq!(accept_language_header(&messy), "en-US,en;q=0.9,de-DE;q=0.8,de;q=0.7");
     }
 }

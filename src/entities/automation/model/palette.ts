@@ -152,6 +152,34 @@ const NEW_TAB: ParamSpec = {
   default: "stay",
 };
 
+/** Optional per-step input transport override (runner.rs `resolve_control_mode`). */
+export const CONTROL_MODE_PARAM: ParamSpec = {
+  name: "controlMode",
+  label: "palette.controlMode.label",
+  kind: "select",
+  options: ["", "auto", "os_input", "motion_cdp"],
+  optionLabels: {
+    "": "palette.controlMode.inherit",
+    auto: "palette.controlMode.auto",
+    os_input: "palette.controlMode.osInput",
+    motion_cdp: "palette.controlMode.motionCdp",
+  },
+};
+
+/** Interactive desktop input block kinds that support a per-step `controlMode` override. */
+export const CONTROL_MODE_BLOCK_KINDS = [
+  "click",
+  "doubleClick",
+  "rightClick",
+  "hover",
+  "drag",
+  "swipe",
+  "scroll",
+  "type",
+  "press",
+  "clear",
+] as const;
+
 /** Which tab a tab step means: any of the three, all that are filled have to hold. */
 const TAB_BY: ParamSpec[] = [
   { name: "index", label: "palette.tab.index.label", kind: "number", decimals: 0, min: 1, hint: "palette.tab.index.hint" },
@@ -462,6 +490,7 @@ export const PALETTE: Category[] = [
         params: [{ name: "selector", label: "palette.click.selector.label", kind: "text", hint: "palette.click.selector.hint" },
           { name: "timeout", label: "palette.click.timeout.label", kind: "number", min: 0, default: 5 },
           NEW_TAB,
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -472,6 +501,7 @@ export const PALETTE: Category[] = [
         params: [{ name: "selector", label: "palette.doubleclick.selector.label", kind: "text", hint: "palette.doubleclick.selector.hint" },
           { name: "timeout", label: "palette.doubleclick.timeout.label", kind: "number", min: 0, default: 5 },
           NEW_TAB,
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -481,6 +511,7 @@ export const PALETTE: Category[] = [
         about: "palette.rightclick.about",
         params: [{ name: "selector", label: "palette.rightclick.selector.label", kind: "text", hint: "palette.rightclick.selector.hint" },
           { name: "timeout", label: "palette.rightclick.timeout.label", kind: "number", min: 0, default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -490,6 +521,7 @@ export const PALETTE: Category[] = [
         about: "palette.hover.about",
         params: [{ name: "selector", label: "palette.hover.selector.label", kind: "text", hint: "palette.hover.selector.hint" },
           { name: "timeout", label: "palette.hover.timeout.label", kind: "number", min: 0, default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -509,6 +541,7 @@ export const PALETTE: Category[] = [
           },
           { name: "holdMs", label: "palette.select.holdms.label", kind: "number", decimals: 0, min: 0, hint: "palette.select.holdms.hint" },
           { name: "timeout", label: "palette.select.timeout.label", kind: "number", min: 0, default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -528,6 +561,7 @@ export const PALETTE: Category[] = [
             default: "left",
           },
           { name: "timeout", label: "palette.select.timeout.label", kind: "number", min: 0, default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -539,6 +573,7 @@ export const PALETTE: Category[] = [
           { name: "deltaY", label: "palette.scroll.deltay.label", kind: "number", decimals: 0, default: 600 },
           { name: "deltaX", label: "palette.scroll.deltax.label", kind: "number", decimals: 0, default: 0 },
           { name: "timeout", label: "palette.scroll.timeout.label", kind: "number", min: 0, default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
     ],
@@ -557,6 +592,7 @@ export const PALETTE: Category[] = [
           { name: "text", label: "palette.type.text.label", kind: "text", hint: "palette.type.text.hint", secret: true },
           { name: "selector", label: "palette.type.selector.label", kind: "text", hint: "palette.type.selector.hint" },
           { name: "timeout", label: "palette.type.timeout.label", kind: "number", default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -567,6 +603,7 @@ export const PALETTE: Category[] = [
         params: [
           { name: "key", label: "palette.press.key.label", kind: "key", hint: "palette.press.key.hint" },
           { name: "modifiers", label: "palette.press.modifiers.label", kind: "text", hint: "palette.press.modifiers.hint" },
+          CONTROL_MODE_PARAM,
         ],
       },
       {
@@ -576,6 +613,7 @@ export const PALETTE: Category[] = [
         about: "palette.clear.about",
         params: [{ name: "selector", label: "palette.clear.selector.label", kind: "text", hint: "palette.clear.selector.hint" },
           { name: "timeout", label: "palette.clear.timeout.label", kind: "number", default: 5 },
+          CONTROL_MODE_PARAM,
         ],
       },
     ],

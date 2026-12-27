@@ -264,7 +264,7 @@
     "laptop": true
   },
   "media_devices": {
-    "audio_input_count": 0,
+    "audio_input_count": 1,
     "audio_output_count": 1,
     "video_input_count": 0
   },

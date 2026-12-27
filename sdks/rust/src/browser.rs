@@ -285,6 +285,9 @@ pub enum WebRtcMode {
 pub struct LaunchOptions {
     pub proxy: Option<String>,
     pub cdp: bool,
+    /// Launch in Zero-CDP mode: omits `--remote-debugging-port` and `--shardx-automation`
+    /// (even when `cdp: true` is set) while keeping `--shardx-bus` if `bus_port` is configured.
+    pub zero_cdp: bool,
     pub headless: bool,
     /// With `headless`: one process, about half the memory (a page crash closes the browser).
     pub light: bool,
@@ -331,6 +334,7 @@ impl Default for LaunchOptions {
         Self {
             proxy: None,
             cdp: false,
+            zero_cdp: false,
             headless: false,
             light: false,
             lean: false,
@@ -360,6 +364,13 @@ impl LaunchOptions {
     /// Enable or disable the virtual camera switch (`--shardx-camera`, enabled by default).
     pub fn camera(mut self, enabled: bool) -> Self {
         self.camera = enabled;
+        self
+    }
+
+    /// Enable or disable Zero-CDP mode (omits `--remote-debugging-port` and `--shardx-automation`
+    /// while preserving `--shardx-bus` when `bus_port` is configured).
+    pub fn zero_cdp(mut self, enabled: bool) -> Self {
+        self.zero_cdp = enabled;
         self
     }
 }
@@ -433,10 +444,11 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
     if opts.android_media && profile.claims_mobile() {
         argv.push("--shardx-android-media".into());
     }
+    let enable_cdp = opts.cdp && !opts.zero_cdp;
     if opts.hide_profile_name {
         argv.push("--shardx-hide-profile-name".into());
     }
-    if !opts.headless && !opts.cdp {
+    if !opts.headless && !enable_cdp {
         argv.push("--hide-crash-restore-bubble".into());
     }
     // Engine-side real-screen switch only fires when host screen size was resolved
@@ -480,7 +492,7 @@ pub fn build_launch_args(input: &BuildLaunchArgsInput<'_>) -> Vec<String> {
         }
         WebRtcMode::Auto => {}
     }
-    if opts.cdp {
+    if enable_cdp {
         argv.push("--remote-debugging-port=0".into());
         // Gates the Motion domain, which every synthesised click and
         // keystroke goes through. `--remote-allow-origins=*` is intentionally
@@ -537,6 +549,8 @@ pub struct BrowserSession {
     pub quic_enabled: bool,
     pub webrtc_mode: WebRtcMode,
     pub geo: Option<GeoInfo>,
+    /// Whether this session was launched in Zero-CDP mode.
+    pub zero_cdp: bool,
     child: Option<Child>,
     stopped: bool,
 }
@@ -777,7 +791,8 @@ impl Browser {
             .unwrap_or_else(|| std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()));
         let x11 = cfg!(target_os = "linux") && has_display;
 
-        if opts.cdp {
+        let enable_cdp = opts.cdp && !opts.zero_cdp;
+        if enable_cdp {
             let marker = udd.join("DevToolsActivePort");
             let _ = std::fs::remove_file(&marker);
         }
@@ -808,7 +823,7 @@ impl Browser {
         let child = cmd.spawn()?;
         let pid = child.id();
 
-        let cdp_url = if opts.cdp {
+        let cdp_url = if enable_cdp {
             read_cdp_endpoint(&udd, 15_000).await
         } else {
             None
@@ -823,6 +838,7 @@ impl Browser {
             quic_enabled,
             webrtc_mode,
             geo,
+            zero_cdp: opts.zero_cdp,
             child: Some(child),
             stopped: false,
         })
@@ -915,6 +931,7 @@ mod stop_tests {
             quic_enabled: false,
             webrtc_mode: WebRtcMode::Auto,
             geo: None,
+            zero_cdp: false,
             child: Some(ours),
             stopped: false,
         };
@@ -1100,5 +1117,35 @@ mod antibot_launch_tests {
         assert!(cdp_args.iter().any(|a| a == "--shardx-automation"));
         assert!(!cdp_args.iter().any(|a| a == "--shardx-camera"));
         assert!(!cdp_args.iter().any(|a| a == "--hide-crash-restore-bubble"));
+
+        // zero_cdp=true suppresses CDP flags even if cdp=true, while preserving --shardx-bus flags.
+        let zero_opts = LaunchOptions {
+            cdp: true,
+            zero_cdp: true,
+            bus_port: Some(45123),
+            bus_token: Some("tok-v2".into()),
+            sync_profile: Some("sync-rs".into()),
+            ..Default::default()
+        };
+        let zero_args = build_launch_args(&BuildLaunchArgsInput {
+            profile: &no_gpu,
+            fp_file: Path::new("/tmp/fp.json"),
+            udd: Path::new("/tmp/udd"),
+            opts: &zero_opts,
+            use_real_screen: false,
+            use_real_gpu: false,
+            proxy_arg: None,
+            proxy_tls_flags: &[],
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            webrtc_public_ip: None,
+            x11: false,
+        });
+        assert!(!zero_args.iter().any(|a| a == "--remote-debugging-port=0"));
+        assert!(!zero_args.iter().any(|a| a == "--shardx-automation"));
+        assert!(zero_args.iter().any(|a| a == "--hide-crash-restore-bubble"));
+        assert!(zero_args.iter().any(|a| a == "--shardx-bus=127.0.0.1:45123"));
+        assert!(zero_args.iter().any(|a| a == "--shardx-bus-token=tok-v2"));
+        assert!(zero_args.iter().any(|a| a == "--shardx-sync-profile=sync-rs"));
     }
 }

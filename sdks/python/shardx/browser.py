@@ -243,6 +243,7 @@ def build_launch_args(
     use_real_screen: bool,
     use_real_gpu: bool,
     cdp: bool = False,
+    zero_cdp: bool = False,
     headless: Union[bool, str] = False,
     lean: bool = False,
     android_media: bool = False,
@@ -276,9 +277,10 @@ def build_launch_args(
         argv.append("--shardx-camera")
     if android_media and profile.claims_mobile:
         argv.append("--shardx-android-media")
+    enable_cdp = bool(cdp) and not bool(zero_cdp)
     if hide_profile_name:
         argv.append("--shardx-hide-profile-name")
-    if not headless and not cdp:
+    if not headless and not enable_cdp:
         argv.append("--hide-crash-restore-bubble")
     # Engine-side real-screen switch only fires when host screen size was resolved
     # under use_host, and is paired with explicit landscape --window-size so
@@ -312,7 +314,7 @@ def build_launch_args(
         # `webrtc_public_ip` is intentionally ignored: emitting `--shardx-webrtc-public-ip`
         # causes fabricated `srflx` ICE candidates for `.invalid` STUN hosts.
         _ = webrtc_public_ip
-    if cdp:
+    if enable_cdp:
         # Gates the Motion domain, which every synthesised click and
         # keystroke goes through. `--remote-allow-origins=*` is intentionally
         # omitted so web pages cannot connect cross-origin to the ephemeral CDP
@@ -393,6 +395,7 @@ class BrowserSession:
     geo: Optional[GeoInfo] = None
     # TLS to the proxy: the engine got `https://`.
     proxy_tls: bool = False
+    zero_cdp: bool = False
     _stopped: bool = field(default=False, repr=False)
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -454,6 +457,7 @@ class Browser:
         *,
         proxy: Optional[str] = None,
         cdp: bool = False,
+        zero_cdp: bool = False,
         headless: Union[bool, str] = False,   # True | False | "light"
         lean: bool = False,                    # a window without the browser's idle pages
         extra_args: Optional[list[str]] = None,
@@ -574,7 +578,8 @@ class Browser:
 
         proc_env = build_browser_env(profile.config, os.environ, env)
         x11 = sys.platform.startswith("linux") and bool(proc_env.get("DISPLAY"))
-        if cdp:
+        enable_cdp = bool(cdp) and not bool(zero_cdp)
+        if enable_cdp:
             (udd / "DevToolsActivePort").unlink(missing_ok=True)
 
         argv = build_launch_args(
@@ -585,6 +590,7 @@ class Browser:
             use_real_screen=use_real_screen,
             use_real_gpu=use_real_gpu,
             cdp=cdp,
+            zero_cdp=zero_cdp,
             headless=headless,
             lean=lean,
             android_media=android_media,
@@ -615,7 +621,7 @@ class Browser:
             ) from exc
 
         try:
-            cdp_url = _read_cdp_endpoint(udd, timeout=15.0, proc=proc) if cdp else None
+            cdp_url = _read_cdp_endpoint(udd, timeout=15.0, proc=proc) if enable_cdp else None
         except BaseException:
             try:
                 if proc.poll() is None:
@@ -643,6 +649,7 @@ class Browser:
             quic_enabled=quic_enabled,
             webrtc_mode=webrtc_mode,
             geo=geo,
+            zero_cdp=bool(zero_cdp),
         )
 
 

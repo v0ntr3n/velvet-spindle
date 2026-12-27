@@ -48,10 +48,8 @@ struct Member {
     /// Its greeting said it knows `{"quit":true}`; an older engine would ignore the line.
     quits: bool,
     /// Protocol version advertised in `Hello` (None for v1 engines).
-    #[allow(dead_code)]
     protocol_version: Option<u32>,
     /// Capability flags advertised in `Hello` (e.g. `"rpc-v2"`).
-    #[allow(dead_code)]
     capabilities: Vec<String>,
     tx: mpsc::Sender<String>,
 }
@@ -61,12 +59,116 @@ impl Member {
         try_send_member(&self.tx, &self.profile, self.id, msg)
     }
 
-    #[allow(dead_code)]
     fn supports_rpc(&self) -> bool {
         self.protocol_version.is_some_and(|v| v >= 2)
             || self.capabilities.iter().any(|c| c == "rpc-v2")
     }
 }
+
+/// Snapshot of a profile's Control Bus connection state and advertised capabilities.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusMemberInfo {
+    pub connected: bool,
+    pub connected_count: usize,
+    pub protocol_version: Option<u32>,
+    pub capabilities: Vec<String>,
+    pub supports_rpc: bool,
+}
+
+/// Element bounding rectangle returned by Control Bus v2 `dom.rect` / `dom.bounds` / `dom.query`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DomRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl DomRect {
+    /// Center point `(x + width/2, y + height/2)` in CSS viewport coordinates.
+    #[allow(dead_code)]
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+}
+
+/// Result returned by Control Bus v2 `nav.goto`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavGotoResult {
+    pub url: String,
+    pub status: Option<u16>,
+}
+
+/// Typed error for Control Bus v2 RPC invocations so callers (HTTP API, runner,
+/// Tauri commands) can map timeout/unsupported/remote failures deterministically
+/// without string matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusRpcError {
+    Unsupported {
+        profile: String,
+    },
+    Timeout {
+        method: String,
+        profile: String,
+        timeout_ms: u64,
+    },
+    Disconnected {
+        method: String,
+        profile: String,
+        member_id: u64,
+    },
+    QueueFull {
+        method: String,
+        profile: String,
+        member_id: u64,
+    },
+    Remote {
+        method: String,
+        code: String,
+        message: String,
+    },
+}
+
+impl std::fmt::Display for BusRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported { profile } => {
+                write!(f, "no rpc-v2 member connected for profile '{profile}'")
+            }
+            Self::Timeout {
+                method,
+                profile,
+                timeout_ms,
+            } => write!(
+                f,
+                "rpc '{method}' timed out after {timeout_ms}ms for profile '{profile}'"
+            ),
+            Self::Disconnected {
+                method,
+                profile,
+                member_id,
+            } => write!(
+                f,
+                "rpc '{method}' aborted (DISCONNECTED): member {member_id} closed for profile '{profile}'"
+            ),
+            Self::QueueFull {
+                method,
+                profile,
+                member_id,
+            } => write!(
+                f,
+                "outbound queue full for member {member_id} for profile '{profile}' while sending rpc '{method}'"
+            ),
+            Self::Remote {
+                method,
+                code,
+                message,
+            } => write!(f, "rpc '{method}' failed ({code}): {message}"),
+        }
+    }
+}
+
+impl std::error::Error for BusRpcError {}
 
 /// Structured error returned by a browser on a failed v2 RPC call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +179,6 @@ pub struct RpcError {
 
 /// Parsed v2 RPC reply from a browser member.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct RpcReply {
     ok: bool,
     result: serde_json::Value,
@@ -85,7 +186,6 @@ struct RpcReply {
 }
 
 #[derive(Serialize)]
-#[allow(dead_code)]
 struct RpcRequest<'a> {
     id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,7 +213,6 @@ struct State {
     /// (member_id, normalized_rpc_id) -> reply channel for in-flight v2 RPCs.
     pending_rpc: HashMap<(u64, String), oneshot::Sender<RpcReply>>,
     next_id: u64,
-    #[allow(dead_code)]
     next_rpc_id: u64,
 }
 
@@ -691,8 +790,50 @@ impl Bus {
         None
     }
 
+    /// Whether any browser member for `profile` is currently connected to the bus.
+    pub fn is_connected(&self, profile: &str) -> bool {
+        let st = self.lock_state();
+        st.groups
+            .values()
+            .flatten()
+            .any(|m| m.profile == profile)
+    }
+
+    /// Returns protocol version, capabilities, RPC v2 support, and active member
+    /// count for `profile`. Selects metadata from the newest `rpc-v2` member when
+    /// present, otherwise the newest connected member.
+    pub fn member_info(&self, profile: &str) -> BusMemberInfo {
+        let st = self.lock_state();
+        let matching: Vec<&Member> = st
+            .groups
+            .values()
+            .flatten()
+            .filter(|m| m.profile == profile)
+            .collect();
+        let connected_count = matching.len();
+        if connected_count == 0 {
+            return BusMemberInfo::default();
+        }
+        let supports_rpc = matching.iter().any(|m| m.supports_rpc());
+        let primary = matching
+            .iter()
+            .copied()
+            .filter(|m| m.supports_rpc())
+            .max_by_key(|m| m.id)
+            .or_else(|| matching.iter().copied().max_by_key(|m| m.id));
+        match primary {
+            Some(m) => BusMemberInfo {
+                connected: true,
+                connected_count,
+                protocol_version: m.protocol_version,
+                capabilities: m.capabilities.clone(),
+                supports_rpc,
+            },
+            None => BusMemberInfo::default(),
+        }
+    }
+
     /// Whether a connected browser for `profile` supports v2 correlated RPC.
-    #[allow(dead_code)]
     pub fn supports_rpc(&self, profile: &str) -> bool {
         let st = self.lock_state();
         st.groups
@@ -703,7 +844,6 @@ impl Bus {
 
     /// Sends a correlated v2 RPC request to the newest `rpc-v2`-capable member for
     /// `profile` and awaits its matching response up to `timeout`.
-    #[allow(dead_code)]
     pub async fn rpc(
         &self,
         profile: &str,
@@ -720,7 +860,11 @@ impl Bus {
                 .flatten()
                 .filter(|m| m.profile == profile && m.supports_rpc())
                 .max_by_key(|m| m.id)
-                .ok_or_else(|| anyhow!("no rpc-v2 member connected for profile '{profile}'"))?;
+                .ok_or_else(|| {
+                    anyhow::Error::new(BusRpcError::Unsupported {
+                        profile: profile.to_string(),
+                    })
+                })?;
             let member_id = target.id;
             let member_tx = target.tx.clone();
 
@@ -741,12 +885,20 @@ impl Bus {
             if let Err(e) = member_tx.try_send(format!("{payload}\n")) {
                 st.pending_rpc.remove(&(member_id, req_id));
                 return Err(match e {
-                    mpsc::error::TrySendError::Full(_) => anyhow!(
-                        "outbound queue full for member {member_id} for profile '{profile}' while sending rpc '{method}'"
-                    ),
-                    mpsc::error::TrySendError::Closed(_) => anyhow!(
-                        "failed to send rpc '{method}' to disconnected member {member_id} for profile '{profile}'"
-                    ),
+                    mpsc::error::TrySendError::Full(_) => {
+                        anyhow::Error::new(BusRpcError::QueueFull {
+                            method: method.to_string(),
+                            profile: profile.to_string(),
+                            member_id,
+                        })
+                    }
+                    mpsc::error::TrySendError::Closed(_) => {
+                        anyhow::Error::new(BusRpcError::Disconnected {
+                            method: method.to_string(),
+                            profile: profile.to_string(),
+                            member_id,
+                        })
+                    }
                 });
             }
             (member_id, req_id, rx_reply)
@@ -757,33 +909,129 @@ impl Bus {
                 if reply.ok {
                     Ok(reply.result)
                 } else if let Some(err) = reply.error {
-                    Err(anyhow!(
-                        "rpc '{method}' failed ({}): {}",
-                        err.code,
-                        err.message
-                    ))
+                    Err(anyhow::Error::new(BusRpcError::Remote {
+                        method: method.to_string(),
+                        code: err.code,
+                        message: err.message,
+                    }))
                 } else {
-                    Err(anyhow!("rpc '{method}' failed with ok=false"))
+                    Err(anyhow::Error::new(BusRpcError::Remote {
+                        method: method.to_string(),
+                        code: "RPC_ERROR".to_string(),
+                        message: "rpc failed with ok=false".to_string(),
+                    }))
                 }
             }
             Ok(Err(_closed)) => {
                 self.lock_state()
                     .pending_rpc
                     .remove(&(member_id, req_id));
-                Err(anyhow!(
-                    "rpc '{method}' aborted: member {member_id} closed for profile '{profile}'"
-                ))
+                Err(anyhow::Error::new(BusRpcError::Disconnected {
+                    method: method.to_string(),
+                    profile: profile.to_string(),
+                    member_id,
+                }))
             }
             Err(_elapsed) => {
                 self.lock_state()
                     .pending_rpc
                     .remove(&(member_id, req_id));
-                Err(anyhow!(
-                    "rpc '{method}' timed out after {}ms for profile '{profile}'",
-                    timeout.as_millis()
-                ))
+                Err(anyhow::Error::new(BusRpcError::Timeout {
+                    method: method.to_string(),
+                    profile: profile.to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                }))
             }
         }
+    }
+
+    /// Resolves an element's CSS viewport bounding rectangle via Control Bus v2
+    /// without opening a CDP session. Queries `dom.rect`, falling back to
+    /// `dom.bounds` and `dom.query` only when the browser replies `UNKNOWN_METHOD`.
+    #[allow(dead_code)]
+    pub async fn rpc_dom_rect(
+        &self,
+        profile: &str,
+        selector: &str,
+        tab_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<DomRect> {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return Err(anyhow!("selector must not be empty"));
+        }
+        let attempts: [(&str, serde_json::Value); 3] = [
+            ("dom.rect", serde_json::json!({ "selector": sel })),
+            ("dom.bounds", serde_json::json!({ "selector": sel })),
+            (
+                "dom.query",
+                serde_json::json!({ "selector": sel, "pierce_shadow": true }),
+            ),
+        ];
+        let total_attempts = attempts.len();
+
+        for (idx, (method, params)) in attempts.into_iter().enumerate() {
+            match self.rpc(profile, tab_id, method, params, timeout).await {
+                Ok(val) => {
+                    if val.get("found").and_then(|v| v.as_bool()) == Some(false) {
+                        return Err(anyhow!("no element matches {sel}"));
+                    }
+                    if let Some(rect) = parse_dom_rect(&val) {
+                        return Ok(rect);
+                    }
+                    return Err(anyhow!("{method} returned no valid rect for {sel}"));
+                }
+                Err(e) => {
+                    let is_unknown = matches!(
+                        e.downcast_ref::<BusRpcError>(),
+                        Some(BusRpcError::Remote { code, .. }) if code == "UNKNOWN_METHOD"
+                    );
+                    if is_unknown && idx + 1 < total_attempts {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(anyhow!("no element matches {sel}"))
+    }
+
+    /// Navigates the active or specified tab via Control Bus v2 `nav.goto`.
+    #[allow(dead_code)]
+    pub async fn rpc_nav_goto(
+        &self,
+        profile: &str,
+        url: &str,
+        wait_until: Option<&str>,
+        tab_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<NavGotoResult> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("url must not be empty"));
+        }
+        let mut params = serde_json::json!({
+            "url": trimmed,
+            "timeout_ms": timeout.as_millis() as u64,
+        });
+        if let Some(wu) = wait_until.map(str::trim).filter(|s| !s.is_empty()) {
+            params["wait_until"] = serde_json::json!(wu);
+        }
+        let res = self.rpc(profile, tab_id, "nav.goto", params, timeout).await?;
+        let final_url = res
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_string();
+        let status = res
+            .get("status")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok());
+        Ok(NavGotoResult {
+            url: final_url,
+            status,
+        })
     }
 
     /// Asks one profile's browser to quit as its Quit menu does, cookies written out.
@@ -894,6 +1142,56 @@ impl Bus {
             }
         }
     }
+}
+
+#[allow(dead_code)]
+fn parse_rect_object(obj: &serde_json::Map<String, serde_json::Value>) -> Option<DomRect> {
+    let x = obj.get("x")?.as_f64()?;
+    let y = obj.get("y")?.as_f64()?;
+    let width = obj
+        .get("width")
+        .or_else(|| obj.get("w"))
+        .and_then(|v| v.as_f64())?;
+    let height = obj
+        .get("height")
+        .or_else(|| obj.get("h"))
+        .and_then(|v| v.as_f64())?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width < 0.0
+        || height < 0.0
+    {
+        return None;
+    }
+    Some(DomRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[allow(dead_code)]
+fn parse_dom_rect(val: &serde_json::Value) -> Option<DomRect> {
+    let obj = val.as_object()?;
+    if let Some(rect) = parse_rect_object(obj) {
+        return Some(rect);
+    }
+    if let Some(rect) = obj
+        .get("rect")
+        .and_then(|r| r.as_object())
+        .and_then(parse_rect_object)
+    {
+        return Some(rect);
+    }
+    obj.get("nodes")
+        .and_then(|n| n.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|node| node.get("rect"))
+        .and_then(|r| r.as_object())
+        .and_then(parse_rect_object)
 }
 
 #[cfg(test)]
@@ -1255,5 +1553,211 @@ mod tests {
         // Closed receiver also returns false without panicking.
         drop(rx);
         assert!(!try_send_member(&tx, "p-slow", 1, "{\"after\":true}\n".into()));
+    }
+
+    #[tokio::test]
+    async fn is_connected_and_member_info_track_v1_and_v2_members() {
+        let bus = Bus::start("tok-info".into()).await.unwrap();
+        assert!(!bus.is_connected("p-none"));
+        assert_eq!(bus.member_info("p-none"), BusMemberInfo::default());
+
+        let (_r1, _w1) = connect_member(
+            &bus,
+            serde_json::json!({
+                "hello": "default",
+                "token": "tok-info",
+                "profile": "p-v1"
+            }),
+        )
+        .await;
+        for _ in 0..50 {
+            if bus.is_connected("p-v1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(bus.is_connected("p-v1"));
+        let info_v1 = bus.member_info("p-v1");
+        assert!(info_v1.connected);
+        assert_eq!(info_v1.connected_count, 1);
+        assert_eq!(info_v1.protocol_version, None);
+        assert!(info_v1.capabilities.is_empty());
+        assert!(!info_v1.supports_rpc);
+
+        let (_r2, _w2) = connect_member(
+            &bus,
+            serde_json::json!({
+                "hello": "default",
+                "token": "tok-info",
+                "profile": "p-v2",
+                "protocol_version": 2,
+                "capabilities": ["rpc-v2", "dom"]
+            }),
+        )
+        .await;
+        wait_for_rpc_support(&bus, "p-v2", true).await;
+        assert!(bus.is_connected("p-v2"));
+        let info_v2 = bus.member_info("p-v2");
+        assert!(info_v2.connected);
+        assert_eq!(info_v2.connected_count, 1);
+        assert_eq!(info_v2.protocol_version, Some(2));
+        assert_eq!(info_v2.capabilities, vec!["rpc-v2", "dom"]);
+        assert!(info_v2.supports_rpc);
+    }
+
+    #[tokio::test]
+    async fn rpc_dom_rect_and_rpc_nav_goto_work_over_loopback_v2_member() {
+        let bus = Bus::start("tok-helpers".into()).await.unwrap();
+        let (mut r, mut w) = connect_member(
+            &bus,
+            serde_json::json!({
+                "hello": "default",
+                "token": "tok-helpers",
+                "profile": "p-zero",
+                "protocol_version": 2,
+                "capabilities": ["rpc-v2"]
+            }),
+        )
+        .await;
+        wait_for_rpc_support(&bus, "p-zero", true).await;
+
+        // 1. Direct dom.rect reply.
+        let bus_rect = bus.clone();
+        let fut = tokio::spawn(async move {
+            bus_rect
+                .rpc_dom_rect("p-zero", "#submit", Some("tab-1"), Duration::from_secs(2))
+                .await
+        });
+        let req = read_json_line(&mut r).await;
+        assert_eq!(req["method"], "dom.rect");
+        assert_eq!(req["tab_id"], "tab-1");
+        assert_eq!(req["params"]["selector"], "#submit");
+        let reply = serde_json::json!({
+            "id": req["id"],
+            "ok": true,
+            "result": { "x": 100.0, "y": 200.0, "width": 80.0, "height": 40.0 }
+        });
+        w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        let rect = fut.await.unwrap().unwrap();
+        assert_eq!(
+            rect,
+            DomRect {
+                x: 100.0,
+                y: 200.0,
+                width: 80.0,
+                height: 40.0
+            }
+        );
+        assert_eq!(rect.center(), (140.0, 220.0));
+
+        // 2. Fallback from dom.rect -> dom.bounds -> dom.query when UNKNOWN_METHOD is returned.
+        let bus_q = bus.clone();
+        let fut_q = tokio::spawn(async move {
+            bus_q
+                .rpc_dom_rect("p-zero", ".cta", None, Duration::from_secs(2))
+                .await
+        });
+        let req1 = read_json_line(&mut r).await;
+        assert_eq!(req1["method"], "dom.rect");
+        w.write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": req1["id"],
+                    "ok": false,
+                    "error": { "code": "UNKNOWN_METHOD", "message": "not implemented" }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let req2 = read_json_line(&mut r).await;
+        assert_eq!(req2["method"], "dom.bounds");
+        w.write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": req2["id"],
+                    "ok": false,
+                    "error": { "code": "UNKNOWN_METHOD", "message": "not implemented" }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let req3 = read_json_line(&mut r).await;
+        assert_eq!(req3["method"], "dom.query");
+        assert_eq!(req3["params"]["selector"], ".cta");
+        w.write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": req3["id"],
+                    "ok": true,
+                    "result": {
+                        "found": true,
+                        "count": 1,
+                        "nodes": [{ "tag": "BUTTON", "rect": { "x": 10.0, "y": 20.0, "w": 60.0, "h": 30.0 } }]
+                    }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let rect_q = fut_q.await.unwrap().unwrap();
+        assert_eq!(rect_q.center(), (40.0, 35.0));
+
+        // 3. nav.goto helper.
+        let bus_nav = bus.clone();
+        let fut_nav = tokio::spawn(async move {
+            bus_nav
+                .rpc_nav_goto(
+                    "p-zero",
+                    "http://127.0.0.1:8080/login",
+                    Some("domcontentloaded"),
+                    Some("tab-2"),
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        let nav_req = read_json_line(&mut r).await;
+        assert_eq!(nav_req["method"], "nav.goto");
+        assert_eq!(nav_req["tab_id"], "tab-2");
+        assert_eq!(nav_req["params"]["url"], "http://127.0.0.1:8080/login");
+        assert_eq!(nav_req["params"]["wait_until"], "domcontentloaded");
+        w.write_all(
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": nav_req["id"],
+                    "ok": true,
+                    "result": { "url": "http://127.0.0.1:8080/login", "status": 200 }
+                })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let nav_res = fut_nav.await.unwrap().unwrap();
+        assert_eq!(
+            nav_res,
+            NavGotoResult {
+                url: "http://127.0.0.1:8080/login".into(),
+                status: Some(200),
+            }
+        );
+
+        // 4. Validation errors on empty selector / url.
+        assert!(bus
+            .rpc_dom_rect("p-zero", "  ", None, Duration::from_secs(1))
+            .await
+            .is_err());
+        assert!(bus
+            .rpc_nav_goto("p-zero", "", None, None, Duration::from_secs(1))
+            .await
+            .is_err());
     }
 }

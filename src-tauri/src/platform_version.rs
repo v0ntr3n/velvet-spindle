@@ -52,12 +52,17 @@ fn platform_of(payload: &Map<String, Value>) -> &'static str {
     if crate::space::profile::claims_mobile(payload) {
         return "Android";
     }
+    let mut saw_explicit_platform = false;
     for (block, key) in [("navigator", "platform"), ("client_hints", "platform")] {
         let raw = payload
             .get(block)
             .and_then(|n| n.get(key))
             .and_then(|v| v.as_str())
+            .map(str::trim)
             .unwrap_or("");
+        if !raw.is_empty() {
+            saw_explicit_platform = true;
+        }
         match crate::space::templates::os_of(raw).as_str() {
             "Windows" => return "Windows",
             "macOS" => return "macOS",
@@ -66,7 +71,39 @@ fn platform_of(payload: &Map<String, Value>) -> &'static str {
             _ => {}
         }
     }
-    ""
+    if saw_explicit_platform {
+        return "";
+    }
+    // Only when both platform fields are absent/blank, recover OS from platform_value or UA
+    // so a Win10 host never fails to clamp a Windows profile lacking `navigator.platform`.
+    if let Some(pv) = payload
+        .get("navigator")
+        .and_then(|n| n.get("platform_value"))
+        .and_then(|v| v.as_str())
+    {
+        match crate::space::templates::os_of(pv).as_str() {
+            "Windows" => return "Windows",
+            "macOS" => return "macOS",
+            "Linux" => return "Linux",
+            "Android" => return "Android",
+            _ => {}
+        }
+    }
+    let ua = payload
+        .get("navigator")
+        .and_then(|n| n.get("user_agent"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("windows") {
+        "Windows"
+    } else if ua.contains("macintosh") || ua.contains("mac os x") {
+        "macOS"
+    } else if ua.contains("x11; linux") || ua.contains("linux x86_64") || ua.contains("linux aarch64") {
+        "Linux"
+    } else {
+        ""
+    }
 }
 
 /// The first macOS major the claimed Apple chip shipped with: M4 came with 15, M5 with 26.
@@ -282,6 +319,10 @@ fn settled_macos(version: &str, first_major: u32) -> String {
     let Some(mut parts) = parts.filter(|p| (1..=3).contains(&p.len()) && p[0] >= 12) else {
         return MACOS_SETTLED.into();
     };
+    // Apple jumped directly from macOS 15 (Sequoia) to macOS 26 (Tahoe); 16..=25 never shipped.
+    if (16..=25).contains(&parts[0]) {
+        return MACOS_SETTLED.into();
+    }
     if parts[0] < first_major {
         return if first_major >= 26 { MACOS_SETTLED } else { MACOS_SETTLED_M4 }.into();
     }
@@ -697,5 +738,56 @@ mod tests {
             randomize_platform_version_for_host(&mut p, Some(19045));
             assert_eq!(p, before, "{non_desktop} randomize");
         }
+    }
+
+    #[test]
+    fn stealth_audit_platform_fallback_impossible_macos_and_non_string_pv() {
+        // 1. Missing navigator.platform + client_hints.platform recovers via platform_value or UA
+        //    so a Win10 host still clamps Windows 11 claims and strips Win11 WebGPU features.
+        let mut by_pv = json!({
+            "navigator": { "platform_value": "Win32", "platform_version": "19.0.0" },
+            "client_hints": { "platform_version": "19.0.0" },
+            "webgpu": { "features": ["subgroups", "subgroup-size-control", "shader-f16"] }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert!(settle_platform_version_for_host(&mut by_pv, Some(19045)));
+        assert_eq!(pv(&by_pv), ("10.0.0".into(), "10.0.0".into()));
+        assert_eq!(by_pv["webgpu"]["features"], json!(["subgroups", "shader-f16"]));
+
+        let mut by_ua = json!({
+            "navigator": {
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0",
+                "platform_version": "15.0.0"
+            },
+            "client_hints": { "platform_version": "15.0.0" },
+            "webgpu": { "features": ["subgroups", "atomic-vec2u-min-max"] }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert!(settle_platform_version_for_host(&mut by_ua, Some(19045)));
+        assert_eq!(pv(&by_ua), ("10.0.0".into(), "10.0.0".into()));
+        assert_eq!(by_ua["webgpu"]["features"], json!(["subgroups"]));
+
+        // 2. Non-existent macOS majors 16..=25 settle cleanly to MACOS_SETTLED (26.7.2).
+        for impossible in ["16.0.0", "17.4.1", "20.1.0", "25.9.9"] {
+            let mut m = profile("macOS", impossible, "ANGLE (Apple, Apple M3)");
+            assert!(settle_platform_version(&mut m), "{impossible}");
+            assert_eq!(pv(&m), ("26.7.2".into(), "26.7.2".into()), "{impossible}");
+            assert!(!settle_platform_version(&mut m), "idempotent: {impossible}");
+        }
+
+        // 3. Non-string platform_version (null / integer) is overwritten cleanly.
+        let mut non_str = json!({
+            "navigator": { "platform": "Windows", "platform_version": 19 },
+            "client_hints": { "platform_version": null }
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert!(settle_platform_version_for_host(&mut non_str, Some(19045)));
+        assert_eq!(pv(&non_str), ("10.0.0".into(), "10.0.0".into()));
     }
 }

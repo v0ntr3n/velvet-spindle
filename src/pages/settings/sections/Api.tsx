@@ -5,6 +5,8 @@ import { Button, Switch } from "@proxyshard/shardx-ui-kit";
 import { DownloadIcon } from "../../../shared/icons";
 import { DetailRow, DetailsCard } from "../../../shared/ui/DetailsCard";
 import { NumField } from "../../../shared/ui/NumField";
+import { SelectField } from "../../../shared/ui/SelectField";
+import { normalizeControlMode, type ControlMode } from "../../../shared/api/controlMode";
 import { toast } from "../../../shared/model/toast";
 import { confirmModal } from "../../../shared/lib/confirm";
 import { withUtm } from "../../../shared/lib/utils";
@@ -140,6 +142,32 @@ export function ApiSection({ s, saved, setS, api, setApi, apiError, retryApi }: 
           </div>
         </div>
       )}
+      <SettingsGroup title={t("settings.controlTitle")}>
+        <SettingRow
+          id="control-mode"
+          title={t("settings.controlModeLabel")}
+          help={t("settings.controlModeHelp")}
+          control={({ labelId, helpId }) => (
+            <div className="w-[240px]">
+              <SelectField<ControlMode>
+                aria-labelledby={labelId}
+                aria-describedby={helpId}
+                value={normalizeControlMode(s.default_control_mode, "auto")}
+                onChange={(v) => setS({ ...s, default_control_mode: v })}
+                options={[
+                  {
+                    value: "auto",
+                    label: t("settings.controlModeAuto"),
+                    badge: { label: t("settings.controlModeRecommended"), color: "success" },
+                  },
+                  { value: "os_input", label: t("settings.controlModeOsInput") },
+                  { value: "motion_cdp", label: t("settings.controlModeMotionCdp") },
+                ]}
+              />
+            </div>
+          )}
+        />
+      </SettingsGroup>
       <SettingsGroup title={t("settings.mcpTitle")}>
         <SettingRow
           id="mcp"

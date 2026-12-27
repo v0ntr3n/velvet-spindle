@@ -5,7 +5,9 @@ import { scriptRun, type LogView, type RunSummary } from "../../entities/automat
 import type { ProfileMeta } from "../../entities/profile/model/types";
 import { openElsewhere, profileRefusal, startRefusal } from "../../entities/profile";
 import { CloseIcon, PlayIcon } from "../../shared/icons";
+import { controlStatusKind } from "../../shared/api/control";
 import { useT } from "../../shared/i18n";
+import { ControlStatusBadge, useControlCapabilities } from "../../shared/ui/ControlStatusBadge";
 import { SelectField } from "../../shared/ui/SelectField";
 import { StatusPill } from "../../shared/ui/StatusPill";
 import type { LiveBrowser } from "../../widgets/LiveView";
@@ -69,6 +71,8 @@ export function BrowserColumn({
 
   const targetRow = target ? profiles.find((p) => p.id === target) : undefined;
   const targetWhy = targetRow && !browser.live ? startRefusal(targetRow) ?? profileRefusal(targetRow, "cookies") : null;
+  const controlCaps = useControlCapabilities(target, browser.live);
+  const showControl = controlStatusKind(controlCaps) !== "offline";
   const running = run?.workers.filter((w) => w.status === "running").length ?? 0;
   const failed = run?.workers.filter((w) => w.status === "failed").length ?? 0;
 
@@ -147,6 +151,12 @@ export function BrowserColumn({
       <div className="flex min-h-0 flex-1 flex-col">
         <div hidden={tab !== "page"} className="flex min-h-0 flex-1 flex-col">
           <TabPanel tabsId={tabsId} value="page" className="flex min-h-0 flex-1 flex-col gap-2 p-2.5">
+            {showControl && (
+              <div data-browser-control className="flex shrink-0 items-center justify-between gap-2">
+                <span className="text-secondary text-text-soft-400">{t("controlStatus.channelLabel")}</span>
+                <ControlStatusBadge caps={controlCaps} />
+              </div>
+            )}
             <div className="min-h-0 flex-1">{page}</div>
             {pageNote && <p className="m-0 shrink-0 text-secondary text-text-soft-400">{pageNote}</p>}
           </TabPanel>

@@ -229,6 +229,9 @@ export function prewarmGpuShaderCache(
 export interface LaunchOptions {
   proxy?: string;
   cdp?: boolean;
+  /** Launch in Zero-CDP mode: omits `--remote-debugging-port` and `--shardx-automation`
+   *  (even when `cdp: true` is passed) while keeping `--shardx-bus` if `busPort` is set. */
+  zeroCdp?: boolean;
   /** true, or "light": headless in one process, about half the memory (a page crash closes the browser). */
   headless?: boolean | "light";
   /** A window without the browser's idle pages (spare tab process, Gemini, preloaded popups). */
@@ -332,8 +335,9 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
   if (opts.androidMedia && profile.claimsMobile) {
     argv.push("--shardx-android-media");
   }
+  const enableCdp = Boolean(opts.cdp) && !opts.zeroCdp;
   if (opts.hideProfileName) argv.push("--shardx-hide-profile-name");
-  if (!opts.headless && !opts.cdp) {
+  if (!opts.headless && !enableCdp) {
     argv.push("--hide-crash-restore-bubble");
   }
   // Engine-side real-screen switch only fires when host screen size was resolved
@@ -368,7 +372,7 @@ export function buildLaunchArgs(input: BuildLaunchArgsInput): string[] {
       "--shardx-webrtc-policy=tcp_only",
     );
   }
-  if (opts.cdp) {
+  if (enableCdp) {
     // Gates the Motion domain, which every synthesised click and keystroke
     // goes through. Without it `Motion.createPointer` comes back as "wasn't
     // found": the domain is absent from Schema.getDomains and
@@ -455,6 +459,8 @@ export class BrowserSession {
     readonly geo: GeoInfo | null = null,
     /** TLS to the proxy: the engine got `https://`. */
     readonly proxyTls: boolean = false,
+    /** Whether this session was launched in Zero-CDP mode. */
+    readonly zeroCdp: boolean = false,
   ) {}
 
   /** Closes the browser and resolves once it has let go of the profile. */
@@ -574,8 +580,9 @@ export class Browser {
 
     const spawnEnv = buildBrowserEnv(profile.config, process.env, opts.env);
     const x11 = process.platform === "linux" && Boolean(spawnEnv["DISPLAY"]);
+    const enableCdp = Boolean(opts.cdp) && !opts.zeroCdp;
     const cdpMarker = join(udd, "DevToolsActivePort");
-    if (opts.cdp && existsSync(cdpMarker)) rmSync(cdpMarker, { force: true });
+    if (enableCdp && existsSync(cdpMarker)) rmSync(cdpMarker, { force: true });
 
     const argv = buildLaunchArgs({
       profile,
@@ -597,9 +604,9 @@ export class Browser {
       detached: process.platform !== "win32",
     });
 
-    const cdpUrl = opts.cdp ? await readCdpEndpoint(udd, 15_000) : null;
+    const cdpUrl = enableCdp ? await readCdpEndpoint(udd, 15_000) : null;
     return new BrowserSession(
-      child.pid!, udd, cdpUrl, child, proxyUdpMs, quicEnabled, webrtcMode, geo, useTls,
+      child.pid!, udd, cdpUrl, child, proxyUdpMs, quicEnabled, webrtcMode, geo, useTls, Boolean(opts.zeroCdp),
     );
   }
 }

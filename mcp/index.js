@@ -16,6 +16,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { chromium } from "patchright";
 import {
+  CONTROL_MODES,
   SUPPORTED_PLATFORMS,
   applyNetworkConditions,
   cleanupProfileState,
@@ -33,7 +34,19 @@ import {
 import {
   START_API_TIMEOUT_MS,
   apiRequest,
+  callBusRpc,
+  getProfileControlStatus,
+  osInputClick,
+  osInputDrag,
+  osInputKey,
+  osInputMove,
+  osInputScroll,
+  osInputType,
   resolveApiTimeoutMs,
+  startProfileViaApi,
+  tryRouteHumanClickToOsInput,
+  tryRouteHumanMoveToOsInput,
+  tryRouteHumanTypeToOsInput,
 } from "./api.js";
 
 const API = (process.env.SHARDX_API || "http://127.0.0.1:40325").replace(/\/+$/, "");
@@ -50,6 +63,7 @@ async function api(path, { method = "GET", body, timeoutMs = API_TIMEOUT_MS } = 
 
 const browsers = new Map(); // profile_id → patchright Browser
 const activePage = new Map(); // profile_id → active Page
+const controlState = new Map(); // profile_id → { zeroCdp: boolean, controlMode: string }
 
 async function cdpEndpoint(profileId, { autostart = true, headless = false } = {}) {
   const running = await api("/running");
@@ -376,25 +390,25 @@ server.tool(
 
 server.tool(
   "start_profile",
-  "Launch a profile (with CDP by default). Returns { profile_id, pid, headless, cdp, cdp_error }. Set cdp: false to launch without remote-debugging or --shardx-automation (returns cdp: null, cdp_error: null). Otherwise waits up to 30s for the CDP endpoint; if it still has none, cdp is null and cdp_error says why. Set headless to run without a window, or \"light\" for headless in one process (about half the memory; a page crash closes the browser). lean starts a window without the browser's idle pages. A password-protected profile needs its password.",
+  "Launch a profile (with CDP by default). Returns { profile_id, pid, headless, cdp, cdp_error, control_mode? }. Set zero_cdp: true (or cdp: false) to launch without --remote-debugging-port or --shardx-automation while keeping the Control Bus active. control_mode selects \"auto\", \"os_input\", or \"motion_cdp\". When zero_cdp is true or control_mode is \"os_input\", human_move/human_click/human_type with coordinates or text automatically route to the Launcher's native OS-Input HTTP API without requiring a CDP websocket. Set headless to run without a window, or \"light\" for headless in one process. lean starts a window without idle pages. A password-protected profile needs its password.",
   {
     id: z.string(),
     headless: z.union([z.boolean(), z.literal("light")]).optional(),
     lean: z.boolean().optional(),
     cdp: z.boolean().optional(),
+    zero_cdp: z.boolean().optional(),
+    control_mode: z.enum(CONTROL_MODES).optional(),
     password: z.string().optional(),
   },
-  async ({ id, headless, lean, cdp, password }) =>
-    text(await api(`/profiles/${id}/start`, {
-      method: "POST",
-      timeoutMs: Math.max(API_TIMEOUT_MS, START_API_TIMEOUT_MS),
-      body: {
-        headless: headless === "light" ? "light" : !!headless,
-        lean,
-        ...(cdp !== undefined ? { cdp } : {}),
-        password,
-      },
-    })),
+  async ({ id, headless, lean, cdp, zero_cdp, control_mode, password }) =>
+    text(
+      await startProfileViaApi(
+        api,
+        controlState,
+        { id, headless, lean, cdp, zero_cdp, control_mode, password },
+        { timeoutMs: Math.max(API_TIMEOUT_MS, START_API_TIMEOUT_MS) },
+      ),
+    ),
 );
 
 server.tool(
@@ -410,9 +424,182 @@ server.tool(
       dialogHandlers,
       captures,
       mocks,
+      controlState,
     });
-    return text(await api(`/profiles/${id}/stop`, { method: "POST" }));
+    return text(await api(`/profiles/${encodeURIComponent(id)}/stop`, { method: "POST" }));
   },
+);
+
+server.tool(
+  "profile_control_status",
+  "Inspect a profile's live control capabilities: running state, pid, CDP status, Control Bus v2 RPC readiness, native OS-Input availability/backend, and recommended control mode.",
+  { profile_id: z.string() },
+  async ({ profile_id }) => text(await getProfileControlStatus(api, profile_id, controlState)),
+);
+
+server.tool(
+  "os_move",
+  "Move the OS cursor to viewport coordinates (x, y) inside a running profile using the Launcher's native OS-Input backend (Zero-CDP).",
+  {
+    profile_id: z.string(),
+    x: z.number(),
+    y: z.number(),
+    target_width: z.number().optional(),
+    viewport_offset_x: z.number().optional(),
+    viewport_offset_y: z.number().optional(),
+    dpr: z.number().positive().optional(),
+  },
+  async ({ profile_id, x, y, target_width, viewport_offset_x, viewport_offset_y, dpr }) =>
+    text(
+      await osInputMove(api, profile_id, {
+        x,
+        y,
+        target_width,
+        viewport_offset_x,
+        viewport_offset_y,
+        dpr,
+      }),
+    ),
+);
+
+server.tool(
+  "os_click",
+  "Move and click at viewport coordinates (x, y) inside a running profile using the Launcher's native OS-Input backend (Zero-CDP).",
+  {
+    profile_id: z.string(),
+    x: z.number(),
+    y: z.number(),
+    button: z.enum(["left", "middle", "right"]).optional(),
+    click_count: z.number().int().min(1).max(3).optional(),
+    target_width: z.number().optional(),
+    viewport_offset_x: z.number().optional(),
+    viewport_offset_y: z.number().optional(),
+    dpr: z.number().positive().optional(),
+  },
+  async ({
+    profile_id,
+    x,
+    y,
+    button,
+    click_count,
+    target_width,
+    viewport_offset_x,
+    viewport_offset_y,
+    dpr,
+  }) =>
+    text(
+      await osInputClick(api, profile_id, {
+        x,
+        y,
+        button,
+        click_count,
+        target_width,
+        viewport_offset_x,
+        viewport_offset_y,
+        dpr,
+      }),
+    ),
+);
+
+server.tool(
+  "os_drag",
+  "Drag with the OS pointer from (from_x, from_y) to (to_x, to_y) inside a running profile using the Launcher's native OS-Input backend (Zero-CDP).",
+  {
+    profile_id: z.string(),
+    from_x: z.number(),
+    from_y: z.number(),
+    to_x: z.number(),
+    to_y: z.number(),
+    button: z.enum(["left", "middle", "right"]).optional(),
+    viewport_offset_x: z.number().optional(),
+    viewport_offset_y: z.number().optional(),
+    dpr: z.number().positive().optional(),
+  },
+  async ({
+    profile_id,
+    from_x,
+    from_y,
+    to_x,
+    to_y,
+    button,
+    viewport_offset_x,
+    viewport_offset_y,
+    dpr,
+  }) =>
+    text(
+      await osInputDrag(api, profile_id, {
+        from_x,
+        from_y,
+        to_x,
+        to_y,
+        button,
+        viewport_offset_x,
+        viewport_offset_y,
+        dpr,
+      }),
+    ),
+);
+
+server.tool(
+  "os_type",
+  "Type text into the focused element of a running profile using the Launcher's native OS-Input backend (Zero-CDP).",
+  {
+    profile_id: z.string(),
+    text: z.string(),
+  },
+  async ({ profile_id, text: value }) => text(await osInputType(api, profile_id, { text: value })),
+);
+
+server.tool(
+  "os_key",
+  "Press a keyboard key (with optional modifiers such as Control, Shift, Alt, Meta) using the Launcher's native OS-Input backend (Zero-CDP).",
+  {
+    profile_id: z.string(),
+    key: z.string(),
+    modifiers: z.array(z.string()).optional(),
+  },
+  async ({ profile_id, key, modifiers }) => text(await osInputKey(api, profile_id, { key, modifiers })),
+);
+
+server.tool(
+  "os_scroll",
+  "Scroll the mouse wheel by (dx, dy) at viewport coordinates (x, y) using the Launcher's native OS-Input backend (Zero-CDP).",
+  {
+    profile_id: z.string(),
+    x: z.number(),
+    y: z.number(),
+    dx: z.number(),
+    dy: z.number(),
+    viewport_offset_x: z.number().optional(),
+    viewport_offset_y: z.number().optional(),
+    dpr: z.number().positive().optional(),
+  },
+  async ({ profile_id, x, y, dx, dy, viewport_offset_x, viewport_offset_y, dpr }) =>
+    text(
+      await osInputScroll(api, profile_id, {
+        x,
+        y,
+        dx,
+        dy,
+        viewport_offset_x,
+        viewport_offset_y,
+        dpr,
+      }),
+    ),
+);
+
+server.tool(
+  "bus_rpc",
+  "Invoke a Control Bus v2 RPC method (e.g. nav.goto, dom.query, dom.bounds, page.info, page.metrics, tab.list) over the Launcher's loopback Control Bus without CDP.",
+  {
+    profile_id: z.string(),
+    method: z.string(),
+    params: z.any().optional(),
+    tab_id: z.string().optional(),
+    timeout_ms: z.number().int().positive().max(60000).optional(),
+  },
+  async ({ profile_id, method, params, tab_id, timeout_ms }) =>
+    text(await callBusRpc(api, profile_id, { method, params, tab_id, timeout_ms })),
 );
 
 server.tool(
@@ -1641,7 +1828,7 @@ server.tool(
 
 server.tool(
   "human_move",
-  "Move the pointer to an element (or a point) along a human trajectory. Give either selector or x+y.",
+  "Move the pointer to an element (or a point) along a human trajectory. Give either selector or x+y. Routes to the Launcher's native OS-Input HTTP API automatically when the profile was started with zero_cdp: true or control_mode: \"os_input\" and coordinates are provided.",
   {
     profile_id: z.string(),
     selector: z.string().optional(),
@@ -1651,6 +1838,15 @@ server.tool(
     offset_y: z.number().optional(),
   },
   async ({ profile_id, selector, x, y, offset_x, offset_y }) => {
+    const routed = await tryRouteHumanMoveToOsInput(api, controlState, {
+      profile_id,
+      selector,
+      x,
+      y,
+      offset_x,
+      offset_y,
+    });
+    if (routed.routed) return text(routed.result);
     const page = await pageFor(profile_id);
     // A phone has no cursor and nothing to hover with. Refused rather than
     // approximated: a menu that opens on hover has no touch equivalent, and a
@@ -1669,7 +1865,7 @@ server.tool(
 
 server.tool(
   "human_click",
-  "Move to an element (or a point) and click it the way a person does. Give either selector or x+y.",
+  "Move to an element (or a point) and click it the way a person does. Give either selector or x+y. Routes to the Launcher's native OS-Input HTTP API automatically when the profile was started with zero_cdp: true or control_mode: \"os_input\" and coordinates are provided.",
   {
     profile_id: z.string(),
     selector: z.string().optional(),
@@ -1681,6 +1877,17 @@ server.tool(
     click_count: z.number().int().min(1).max(3).optional(),
   },
   async ({ profile_id, selector, x, y, offset_x, offset_y, button, click_count }) => {
+    const routed = await tryRouteHumanClickToOsInput(api, controlState, {
+      profile_id,
+      selector,
+      x,
+      y,
+      offset_x,
+      offset_y,
+      button,
+      click_count,
+    });
+    if (routed.routed) return text(routed.result);
     const page = await pageFor(profile_id);
     const m = await motionFor(profile_id);
     const t = await pointOf(page, { selector, x, y, offset_x, offset_y });
@@ -1712,13 +1919,18 @@ server.tool(
 
 server.tool(
   "human_type",
-  "Type text into whatever currently has focus, key by key with human timing. Use human_fill to focus a field first.",
+  "Type text into whatever currently has focus, key by key with human timing. Use human_fill to focus a field first. Routes to the Launcher's native OS-Input HTTP API automatically when the profile was started with zero_cdp: true or control_mode: \"os_input\".",
   {
     profile_id: z.string(),
     text: z.string(),
     allow_typos: z.boolean().optional(),
   },
   async ({ profile_id, text: value, allow_typos }) => {
+    const routed = await tryRouteHumanTypeToOsInput(api, controlState, {
+      profile_id,
+      text: value,
+    });
+    if (routed.routed) return text(routed.result);
     const page = await pageFor(profile_id);
     const m = await motionFor(profile_id);
     // enterText goes to whatever the page has focused and needs no pointer;

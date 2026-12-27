@@ -115,6 +115,8 @@ tags:
   - name: Templates
   - name: Trash
   - name: Automation
+  - name: Control
+    description: Zero-CDP control capabilities, native OS-level input, and Control Bus v2 RPC.
 
 paths:
   /health:
@@ -465,6 +467,15 @@ paths:
                     Whether to enable remote debugging and `--shardx-automation`.
                     Defaults to `true`. Set to `false` for anti-detect manual /
                     non-CDP launches (`cdp` and `cdp_error` return `null`).
+                zero_cdp:
+                  type: boolean
+                  default: false
+                  description: |
+                    When `true`, forces `cdp = false` (omits `--remote-debugging-port`
+                    and `--shardx-automation`) while keeping `--shardx-bus` active
+                    for Control Bus v2 RPC and native OS-level input.
+                control_mode:
+                  $ref: "#/components/schemas/ControlMode"
                 password:
                   type: string
                   description: |
@@ -491,6 +502,11 @@ paths:
                     nullable: true
                     description: >
                       Why `cdp` is null, when it is. Absent otherwise.
+                  zero_cdp:
+                    type: boolean
+                    description: True when launched with CDP disabled.
+                  control_mode:
+                    $ref: "#/components/schemas/ControlMode"
         "400":
           description: Invalid start request body, empty profile id, or invalid `headless` value.
           content:
@@ -534,6 +550,331 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/control:
+    get:
+      tags: [Control, Profiles]
+      summary: Inspect Zero-CDP & input control capabilities
+      description: |
+        Returns live process, CDP, Control Bus v2, and native OS-input capability
+        state for the profile along with the launcher's `recommended_mode`
+        (`"os_input"` for a running visible desktop profile when OS input is
+        available, else `"motion_cdp"`).
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      responses:
+        "200":
+          description: Control capability snapshot.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ControlCapabilities" }
+        "400":
+          description: Empty profile id.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile is neither stored, running, nor connected on the Control Bus.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/input/move:
+    post:
+      tags: [Control]
+      summary: Native OS-level pointer move
+      description: |
+        Moves the host pointer to CSS viewport `(x, y)` of the running profile
+        using the native OS input engine (250 Hz Sigma-Lognormal relative motion).
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InputMoveRequest" }
+      responses:
+        "200":
+          description: Pointer moved.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InputActionResponse" }
+        "400":
+          description: Invalid coordinates or geometry parameters.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Profile is not running or has no visible desktop window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Native OS input is unsupported on this host OS.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/input/click:
+    post:
+      tags: [Control]
+      summary: Native OS-level pointer click
+      description: |
+        Glides to CSS viewport `(x, y)` and performs a native OS mouse click
+        (single, double, or triple; left, right, or middle button).
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InputClickRequest" }
+      responses:
+        "200":
+          description: Click dispatched.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InputActionResponse" }
+        "400":
+          description: Invalid coordinates, button, or click_count (must be 1..=3).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Profile is not running or has no visible desktop window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Native OS input is unsupported on this host OS.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/input/drag:
+    post:
+      tags: [Control]
+      summary: Native OS-level pointer drag
+      description: |
+        Moves to `(from_x, from_y)`, holds the requested mouse button, drags
+        smoothly to `(to_x, to_y)`, and releases.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InputDragRequest" }
+      responses:
+        "200":
+          description: Drag dispatched.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InputActionResponse" }
+        "400":
+          description: Invalid coordinates or button.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Profile is not running or has no visible desktop window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Native OS input is unsupported on this host OS.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/input/type:
+    post:
+      tags: [Control]
+      summary: Native OS-level keyboard typing
+      description: |
+        Focuses the profile's browser window and types `text` using hardware
+        scancodes with human inter-keystroke and hold-duration timing.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InputTypeRequest" }
+      responses:
+        "200":
+          description: Text typed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InputActionResponse" }
+        "400":
+          description: Empty or oversized `text`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Profile is not running or has no visible desktop window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Native OS input is unsupported on this host OS.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/input/key:
+    post:
+      tags: [Control]
+      summary: Native OS-level key or chord press
+      description: |
+        Focuses the profile's browser window and presses `key` with optional
+        `modifiers` (e.g. `["Control", "Shift"]`).
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InputKeyRequest" }
+      responses:
+        "200":
+          description: Key dispatched.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InputActionResponse" }
+        "400":
+          description: Empty `key` or invalid `modifiers`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Profile is not running or has no visible desktop window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Native OS input is unsupported on this host OS.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/input/scroll:
+    post:
+      tags: [Control]
+      summary: Native OS-level mouse wheel scroll
+      description: |
+        Positions the pointer at CSS viewport `(x, y)` and emits discrete
+        OS wheel detents corresponding to `(dx, dy)`.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InputScrollRequest" }
+      responses:
+        "200":
+          description: Scroll dispatched.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InputActionResponse" }
+        "400":
+          description: Invalid coordinates or geometry parameters.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: Profile not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Profile is not running or has no visible desktop window.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "501":
+          description: Native OS input is unsupported on this host OS.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /profiles/{id}/bus/rpc:
+    post:
+      tags: [Control]
+      summary: Invoke a Control Bus v2 RPC method
+      description: |
+        Sends a point-to-point correlated JSON-RPC request over the loopback
+        Control Bus (`--shardx-bus`) to the profile's v2-capable browser without
+        opening CDP. See `docs/control-bus-v2.md` for standard `nav.*`, `dom.*`,
+        `page.*`, and `tab.*` methods.
+      parameters:
+        - $ref: "#/components/parameters/ProfileId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BusRpcRequest" }
+      responses:
+        "200":
+          description: RPC succeeded.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusRpcResponse" }
+        "400":
+          description: Missing or empty `method`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusRpcErrorResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409":
+          description: Browser is disconnected or only supports Control Bus v1 (`BUS_RPC_UNSUPPORTED`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusRpcErrorResponse" }
+        "502":
+          description: Browser returned an RPC error or disconnected mid-call.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusRpcErrorResponse" }
+        "504":
+          description: RPC timed out (`TIMEOUT`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BusRpcErrorResponse" }
 
   /profiles/{id}/cookies:
     get:
@@ -2997,3 +3338,148 @@ components:
           items: { type: object, additionalProperties: true }
           description: Block descriptors, in the same shape as the built-in palette.
         error: { type: string, description: "Empty when the module loaded; otherwise why it did not." }
+
+    ControlMode:
+      type: string
+      enum: [auto, os_input, motion_cdp]
+      description: |
+        Automation input transport mode:
+        - `auto`: uses native OS input on visible desktop sessions, else `motion_cdp`.
+        - `os_input`: native OS-level relative pointer & hardware scancode keyboard.
+        - `motion_cdp`: stealth CDP `Motion.*` domain.
+
+    ControlCapabilities:
+      type: object
+      required:
+        - profile_id
+        - running
+        - cdp_enabled
+        - bus_connected
+        - bus_rpc_v2
+        - os_input_available
+        - os_input_backend
+        - recommended_mode
+      properties:
+        profile_id: { type: string }
+        running: { type: boolean }
+        pid: { type: integer, format: int64, nullable: true }
+        cdp_enabled: { type: boolean }
+        cdp_ws_url: { type: string, nullable: true }
+        bus_connected: { type: boolean }
+        bus_rpc_v2: { type: boolean }
+        os_input_available: { type: boolean }
+        os_input_backend: { type: string, enum: [win32, linux, unsupported] }
+        recommended_mode: { type: string, enum: [os_input, motion_cdp] }
+
+    InputMoveRequest:
+      type: object
+      required: [x, y]
+      properties:
+        x: { type: number, description: Target CSS viewport X coordinate. }
+        y: { type: number, description: Target CSS viewport Y coordinate. }
+        target_width: { type: number, exclusiveMinimum: 0 }
+        viewport_offset_x: { type: number }
+        viewport_offset_y: { type: number }
+        dpr: { type: number, exclusiveMinimum: 0 }
+
+    InputClickRequest:
+      type: object
+      required: [x, y]
+      properties:
+        x: { type: number }
+        y: { type: number }
+        button: { type: string, enum: [left, right, middle], default: left }
+        click_count: { type: integer, minimum: 1, maximum: 3, default: 1 }
+        target_width: { type: number, exclusiveMinimum: 0 }
+        viewport_offset_x: { type: number }
+        viewport_offset_y: { type: number }
+        dpr: { type: number, exclusiveMinimum: 0 }
+
+    InputDragRequest:
+      type: object
+      required: [from_x, from_y, to_x, to_y]
+      properties:
+        from_x: { type: number }
+        from_y: { type: number }
+        to_x: { type: number }
+        to_y: { type: number }
+        button: { type: string, enum: [left, right, middle], default: left }
+        viewport_offset_x: { type: number }
+        viewport_offset_y: { type: number }
+        dpr: { type: number, exclusiveMinimum: 0 }
+
+    InputTypeRequest:
+      type: object
+      required: [text]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 65536 }
+
+    InputKeyRequest:
+      type: object
+      required: [key]
+      properties:
+        key: { type: string, minLength: 1 }
+        modifiers:
+          type: array
+          maxItems: 8
+          items: { type: string, minLength: 1 }
+
+    InputScrollRequest:
+      type: object
+      required: [x, y, dx, dy]
+      properties:
+        x: { type: number }
+        y: { type: number }
+        dx: { type: number }
+        dy: { type: number }
+        viewport_offset_x: { type: number }
+        viewport_offset_y: { type: number }
+        dpr: { type: number, exclusiveMinimum: 0 }
+
+    InputActionResponse:
+      type: object
+      required: [ok, profile_id, action, backend]
+      additionalProperties: true
+      properties:
+        ok: { type: boolean, example: true }
+        profile_id: { type: string }
+        action: { type: string, enum: [move, click, drag, type, key, scroll] }
+        backend: { type: string, enum: [win32, linux, unsupported] }
+
+    BusRpcRequest:
+      type: object
+      required: [method]
+      properties:
+        method: { type: string, minLength: 1, example: "dom.rect" }
+        params:
+          description: Method-specific JSON parameters (defaults to `{}`).
+          default: {}
+        tab_id: { type: string, nullable: true }
+        timeout_ms:
+          type: integer
+          minimum: 1
+          maximum: 60000
+          default: 10000
+          description: Clamped server-side to `[1, 60000]` ms (default 10000).
+
+    BusRpcResponse:
+      type: object
+      required: [ok, result]
+      properties:
+        ok: { type: boolean, enum: [true] }
+        result:
+          description: Arbitrary JSON result returned by the browser member.
+
+    BusRpcError:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, example: "BUS_RPC_UNSUPPORTED" }
+        message: { type: string }
+
+    BusRpcErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { type: boolean, enum: [false] }
+        error: { $ref: "#/components/schemas/BusRpcError" }

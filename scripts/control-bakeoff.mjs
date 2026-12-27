@@ -18,34 +18,231 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
-let _nodeSdkPromise = null;
-async function loadNodeSdk() {
-  if (!_nodeSdkPromise) {
-    _nodeSdkPromise = import("../sdks/node/dist/index.js").catch((err) => {
-      _nodeSdkPromise = null;
-      throw new Error(
-        `Unable to load ../sdks/node/dist/index.js (${err?.message || err}). Run: npm --prefix sdks/node run build`,
-      );
-    });
-  }
-  return _nodeSdkPromise;
-}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, "..");
 
-export const DEFAULT_SHARDX_BIN =
-  process.env.SHARDX_BIN ||
-  "C:\\Users\\Tranv\\Downloads\\ShardBrowser-Full-win-x64\\runtime\\ShardX-Windows\\chrome.exe";
-export const DEFAULT_STOCK_CHROME_BIN =
-  process.env.STOCK_CHROME_BIN ||
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+function resolveWorktreeMainRepoRoot(repoRoot) {
+  const dotGit = join(repoRoot, ".git");
+  try {
+    if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return null;
+    const raw = readFileSync(dotGit, "utf8");
+    const match = raw.match(/^\s*gitdir:\s*(.+?)\s*$/m);
+    if (!match) return null;
+    const gitDir = resolve(repoRoot, match[1]);
+    const normalized = gitDir.replace(/\\/g, "/");
+    const wtIdx = normalized.lastIndexOf("/.git/worktrees/");
+    if (wtIdx <= 0) return null;
+    return resolve(gitDir.slice(0, wtIdx));
+  } catch {
+    return null;
+  }
+}
+
+let _nodeSdkPromise = null;
+async function loadNodeSdk() {
+  if (!_nodeSdkPromise) {
+    _nodeSdkPromise = (async () => {
+      const candidates = [];
+      if (process.env.SHARDX_NODE_SDK && process.env.SHARDX_NODE_SDK.trim()) {
+        candidates.push(resolve(process.env.SHARDX_NODE_SDK.trim()));
+      }
+      candidates.push(join(REPO_ROOT, "sdks", "node", "dist", "index.js"));
+      const mainRoot = resolveWorktreeMainRepoRoot(REPO_ROOT);
+      if (mainRoot && mainRoot !== REPO_ROOT) {
+        candidates.push(join(mainRoot, "sdks", "node", "dist", "index.js"));
+      }
+      let lastErr = null;
+      for (const candidate of candidates) {
+        if (!existsSync(candidate)) continue;
+        try {
+          return await import(pathToFileURL(candidate).href);
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      try {
+        return await import("../sdks/node/dist/index.js");
+      } catch (err) {
+        lastErr = lastErr || err;
+        _nodeSdkPromise = null;
+        throw new Error(
+          `Unable to load ../sdks/node/dist/index.js (${lastErr?.message || lastErr}). Run: npm --prefix sdks/node run build`,
+        );
+      }
+    })();
+  }
+  return _nodeSdkPromise;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Platform Portable Binary Discovery
+// ---------------------------------------------------------------------------
+
+/**
+ * Return ordered candidate paths for the ShardX engine binary on a given OS.
+ * @param {{ env?: Record<string, string | undefined>, platform?: string, homeDir?: string }} [opts]
+ * @returns {string[]}
+ */
+export function getShardxCandidates(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const home = opts.homeDir ?? homedir();
+  const candidates = [];
+
+  if (env.SHARDX_BIN && env.SHARDX_BIN.trim()) {
+    candidates.push(env.SHARDX_BIN.trim());
+  }
+
+  if (platform === "win32") {
+    const userProfile = env.USERPROFILE || home;
+    const localAppData = env.LOCALAPPDATA || win32Path.join(userProfile, "AppData", "Local");
+    const appData = env.APPDATA || win32Path.join(userProfile, "AppData", "Roaming");
+    candidates.push(
+      win32Path.join(localAppData, "shardx-launcher", "runtime", "ShardX-Windows", "chrome.exe"),
+      win32Path.join(appData, "shardx-launcher", "runtime", "ShardX-Windows", "chrome.exe"),
+      win32Path.join(localAppData, "shardx-sdk", "ShardX-Windows", "chrome.exe"),
+      win32Path.join(userProfile, "Downloads", "ShardBrowser-Full-win-x64", "runtime", "ShardX-Windows", "chrome.exe"),
+      win32Path.join(userProfile, "Downloads", "ShardX-Windows", "chrome.exe"),
+    );
+  } else if (platform === "darwin") {
+    const userHome = env.HOME || home;
+    candidates.push(
+      posixPath.join(
+        userHome,
+        "Library",
+        "Application Support",
+        "shardx-launcher",
+        "runtime",
+        "ShardX-Mac-arm64",
+        "ShardX.app",
+        "Contents",
+        "MacOS",
+        "ShardX",
+      ),
+      posixPath.join(
+        userHome,
+        "Library",
+        "Application Support",
+        "shardx-sdk",
+        "ShardX-Mac-arm64",
+        "ShardX.app",
+        "Contents",
+        "MacOS",
+        "ShardX",
+      ),
+    );
+  } else {
+    const userHome = env.HOME || home;
+    const xdgData = env.XDG_DATA_HOME || posixPath.join(userHome, ".local", "share");
+    const xdgConfig = env.XDG_CONFIG_HOME || posixPath.join(userHome, ".config");
+    const xdgCache = env.XDG_CACHE_HOME || posixPath.join(userHome, ".cache");
+    candidates.push(
+      posixPath.join(xdgData, "shardx-launcher", "runtime", "ShardX-Linux", "chrome"),
+      posixPath.join(userHome, ".local", "share", "shardx-launcher", "runtime", "ShardX-Linux", "chrome"),
+      posixPath.join(xdgConfig, "shardx-launcher", "runtime", "ShardX-Linux", "chrome"),
+      posixPath.join(xdgCache, "shardx-sdk", "ShardX-Linux", "chrome"),
+    );
+  }
+
+  return [...new Set(candidates)];
+}
+
+/**
+ * Auto-discover the ShardX binary across env override and standard OS locations.
+ * Honors explicit `SHARDX_BIN` immediately; otherwise returns the first existing
+ * candidate path, falling back to the primary platform runtime path.
+ * @param {{ env?: Record<string, string | undefined>, platform?: string, homeDir?: string, exists?: (p: string) => boolean }} [opts]
+ * @returns {string}
+ */
+export function discoverShardxBinary(opts = {}) {
+  const env = opts.env ?? process.env;
+  if (env.SHARDX_BIN && env.SHARDX_BIN.trim()) {
+    return env.SHARDX_BIN.trim();
+  }
+  const exists = opts.exists ?? existsSync;
+  const candidates = getShardxCandidates(opts);
+  for (const candidate of candidates) {
+    try {
+      if (exists(candidate)) return candidate;
+    } catch {
+      // ignore fs permission errors during discovery
+    }
+  }
+  return candidates[0] ?? "";
+}
+
+/**
+ * Return ordered candidate paths for Stock Google Chrome / Chromium on a given OS.
+ * @param {{ env?: Record<string, string | undefined>, platform?: string, homeDir?: string }} [opts]
+ * @returns {string[]}
+ */
+export function getStockChromeCandidates(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const home = opts.homeDir ?? homedir();
+  const candidates = [];
+
+  if (env.STOCK_CHROME_BIN && env.STOCK_CHROME_BIN.trim()) {
+    candidates.push(env.STOCK_CHROME_BIN.trim());
+  }
+
+  if (platform === "win32") {
+    const programFiles = env.PROGRAMFILES || "C:\\Program Files";
+    const programFilesX86 = env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+    const userProfile = env.USERPROFILE || home;
+    const localAppData = env.LOCALAPPDATA || win32Path.join(userProfile, "AppData", "Local");
+    candidates.push(
+      win32Path.join(programFiles, "Google", "Chrome", "Application", "chrome.exe"),
+      win32Path.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+      win32Path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe"),
+    );
+  } else if (platform === "darwin") {
+    candidates.push(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      posixPath.join(env.HOME || home, "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome"),
+    );
+  } else {
+    candidates.push(
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+    );
+  }
+
+  return [...new Set(candidates)];
+}
+
+/**
+ * Auto-discover the Stock Chrome binary across env override and standard OS locations.
+ * @param {{ env?: Record<string, string | undefined>, platform?: string, homeDir?: string, exists?: (p: string) => boolean }} [opts]
+ * @returns {string}
+ */
+export function discoverStockChromeBinary(opts = {}) {
+  const env = opts.env ?? process.env;
+  if (env.STOCK_CHROME_BIN && env.STOCK_CHROME_BIN.trim()) {
+    return env.STOCK_CHROME_BIN.trim();
+  }
+  const exists = opts.exists ?? existsSync;
+  const candidates = getStockChromeCandidates(opts);
+  for (const candidate of candidates) {
+    try {
+      if (exists(candidate)) return candidate;
+    } catch {
+      // ignore fs permission errors during discovery
+    }
+  }
+  return candidates[0] ?? "";
+}
+
+export const DEFAULT_SHARDX_BIN = discoverShardxBinary();
+export const DEFAULT_STOCK_CHROME_BIN = discoverStockChromeBinary();
 
 const TEST_PHRASE = "hello shardx";
 
@@ -191,8 +388,202 @@ export class KalmanPredictor {
   }
 }
 
+function round1(n) {
+  return Number.isFinite(n) ? Math.round(n * 10) / 10 : 0;
+}
+
 function round3(n) {
-  return Math.round(n * 1000) / 1000;
+  return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : 0;
+}
+
+function round4(n) {
+  return Number.isFinite(n) ? Math.round(n * 10000) / 10000 : 0;
+}
+
+function clamp(v, lo, hi) {
+  return Math.min(Math.max(v, lo), hi);
+}
+
+function meanOf(arr) {
+  if (!arr.length) return 0;
+  return arr.reduce((a, b) => a + b, 0) / arr.length;
+}
+
+function stdOf(arr, m = meanOf(arr)) {
+  if (!arr.length) return 0;
+  const v = arr.reduce((acc, x) => acc + (x - m) * (x - m), 0) / arr.length;
+  return Math.sqrt(Math.max(0, v));
+}
+
+function shannonEntropyBits(counts) {
+  let total = 0;
+  for (const c of counts) {
+    if (c > 0) total += c;
+  }
+  if (total <= 0) return 0;
+  let h = 0;
+  for (const c of counts) {
+    if (c <= 0) continue;
+    const p = c / total;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
+/**
+ * Expand high-resolution `coalesced` sub-samples (when present) and split
+ * pointer samples into contiguous strokes separated by idle pauses.
+ *
+ * @param {Array<{ x: number, y: number, t: number, coalesced?: Array<{ x: number, y: number, t: number }> }>} pointerMoves
+ * @param {{ pauseThresholdMs?: number, minPoints?: number, minChordPx?: number, minDurationMs?: number, expandCoalesced?: boolean }} [opts]
+ */
+export function segmentPointerStrokes(pointerMoves, opts = {}) {
+  const pauseThresholdMs = opts.pauseThresholdMs ?? 80;
+  const minPoints = opts.minPoints ?? 4;
+  const minChordPx = opts.minChordPx ?? 10;
+  const minDurationMs = opts.minDurationMs ?? 0;
+  const expandCoalesced = opts.expandCoalesced ?? true;
+
+  const raw = Array.isArray(pointerMoves) ? pointerMoves : [];
+  const points = [];
+
+  for (const m of raw) {
+    if (!m || typeof m !== "object") continue;
+    if (expandCoalesced && Array.isArray(m.coalesced) && m.coalesced.length > 0) {
+      const sub = m.coalesced
+        .map((c) => ({ x: Number(c?.x), y: Number(c?.y), t: Number(c?.t) }))
+        .filter((c) => Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.t))
+        .sort((a, b) => a.t - b.t);
+      if (sub.length > 0) {
+        for (const c of sub) points.push(c);
+        continue;
+      }
+    }
+    const x = Number(m.x ?? m.clientX);
+    const y = Number(m.y ?? m.clientY);
+    const t = Number(m.t ?? m.timeStamp);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(t)) {
+      points.push({ x, y, t });
+    }
+  }
+
+  if (points.length === 0) return [];
+
+  // Deduplicate identical timestamps / ignore out-of-order regressions within stream
+  const clean = [points[0]];
+  for (let i = 1; i < points.length; i += 1) {
+    const pt = points[i];
+    const prev = clean[clean.length - 1];
+    if (pt.t < prev.t) continue;
+    if (pt.t - prev.t <= 1e-6) {
+      clean[clean.length - 1] = pt;
+    } else {
+      clean.push(pt);
+    }
+  }
+
+  const strokes = [];
+  let cur = [clean[0]];
+  for (let i = 1; i < clean.length; i += 1) {
+    const dt = clean[i].t - clean[i - 1].t;
+    if (dt > pauseThresholdMs) {
+      strokes.push(cur);
+      cur = [clean[i]];
+    } else {
+      cur.push(clean[i]);
+    }
+  }
+  if (cur.length > 0) strokes.push(cur);
+
+  return strokes.filter((s) => {
+    if (s.length < minPoints) return false;
+    const dur = s[s.length - 1].t - s[0].t;
+    if (dur <= 0 || dur < minDurationMs) return false;
+    const chord = Math.hypot(s[s.length - 1].x - s[0].x, s[s.length - 1].y - s[0].y);
+    return chord >= minChordPx;
+  });
+}
+
+function smoothSeries(vals) {
+  const n = vals.length;
+  if (n < 3) return [...vals];
+  if (n >= 7) {
+    const out = new Array(n);
+    for (let i = 0; i < n; i += 1) {
+      const v0 = vals[Math.max(0, i - 2)];
+      const v1 = vals[Math.max(0, i - 1)];
+      const v2 = vals[i];
+      const v3 = vals[Math.min(n - 1, i + 1)];
+      const v4 = vals[Math.min(n - 1, i + 2)];
+      out[i] = 0.1 * v0 + 0.2 * v1 + 0.4 * v2 + 0.2 * v3 + 0.1 * v4;
+    }
+    return out;
+  }
+  const out = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const prev = vals[Math.max(0, i - 1)];
+    const curr = vals[i];
+    const next = vals[Math.min(n - 1, i + 1)];
+    out[i] = 0.25 * prev + 0.5 * curr + 0.25 * next;
+  }
+  return out;
+}
+
+function detrendQuadratic(ys) {
+  const n = ys.length;
+  if (n < 3) return ys.map(() => 0);
+  // Least-squares fit y(u) = c0 + c1*u + c2*u^2 on u in [0, 1]
+  let s0 = 0; let s1 = 0; let s2 = 0; let s3 = 0; let s4 = 0;
+  let b0 = 0; let b1 = 0; let b2 = 0;
+  for (let i = 0; i < n; i += 1) {
+    const u = i / (n - 1);
+    const u2 = u * u;
+    const y = ys[i];
+    s0 += 1;
+    s1 += u;
+    s2 += u2;
+    s3 += u2 * u;
+    s4 += u2 * u2;
+    b0 += y;
+    b1 += u * y;
+    b2 += u2 * y;
+  }
+  // Solve 3x3 symmetric normal equations via Gaussian elimination with pivoting
+  const A = [
+    [s0, s1, s2, b0],
+    [s1, s2, s3, b1],
+    [s2, s3, s4, b2],
+  ];
+  for (let col = 0; col < 3; col += 1) {
+    let pivotRow = col;
+    for (let r = col + 1; r < 3; r += 1) {
+      if (Math.abs(A[r][col]) > Math.abs(A[pivotRow][col])) pivotRow = r;
+    }
+    if (Math.abs(A[pivotRow][col]) < 1e-12) {
+      const m = meanOf(ys);
+      return ys.map((y) => y - m);
+    }
+    if (pivotRow !== col) {
+      const tmp = A[col];
+      A[col] = A[pivotRow];
+      A[pivotRow] = tmp;
+    }
+    const pivot = A[col][col];
+    for (let r = col + 1; r < 3; r += 1) {
+      const f = A[r][col] / pivot;
+      for (let c = col; c < 4; c += 1) A[r][c] -= f * A[col][c];
+    }
+  }
+  const c2 = A[2][3] / A[2][2];
+  const c1 = (A[1][3] - A[1][2] * c2) / A[1][1];
+  const c0 = (A[0][3] - A[0][1] * c1 - A[0][2] * c2) / A[0][0];
+
+  const residuals = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const u = i / (n - 1);
+    residuals[i] = ys[i] - (c0 + c1 * u + c2 * u * u);
+  }
+  return residuals;
 }
 
 /**
@@ -571,6 +962,1060 @@ export function evaluateKeyboard(events) {
 }
 
 /**
+ * Evaluate pointer velocity profile across strokes:
+ * - `peakVelocityTimeRatio`: normalized time of peak speed (human Sigma-Lognormal ~0.25-0.48;
+ *   symmetric cubic/sine splines or flat constant-velocity bots center around ~0.50).
+ * - `jerkSmoothness` & `logDimensionlessJerk`: Hogan-Sternad dimensionless jerk smoothness.
+ * - `constantVelocityStreakRatio`: longest consecutive run of constant-speed segments / total pairs.
+ *
+ * @param {Array<{ x: number, y: number, t: number, coalesced?: Array<{ x: number, y: number, t: number }> }>} pointerMoves
+ */
+export function evaluateVelocityProfile(pointerMoves) {
+  const strokes = segmentPointerStrokes(pointerMoves, { minPoints: 4, minChordPx: 10 });
+  if (strokes.length === 0) {
+    return {
+      strokeCount: 0,
+      peakVelocityTimeRatio: 0,
+      peakToMeanRatio: 0,
+      constantVelocityStreakRatio: 1,
+      dimensionlessJerk: 0,
+      logDimensionlessJerk: 0,
+      jerkSmoothness: 0,
+      isHumanLikePeak: false,
+      anomaly: true,
+      reason: "no_strokes",
+    };
+  }
+
+  const peakRatios = [];
+  const peakToMeans = [];
+  const constStreaks = [];
+  const djs = [];
+  const smoothnesses = [];
+
+  for (const stroke of strokes) {
+    const t0 = stroke[0].t;
+    const duration = stroke[stroke.length - 1].t - t0;
+    if (duration <= 0) continue;
+
+    const speeds = [];
+    const tMids = [];
+    const dtSecs = [];
+    // Accumulate micro-intervals (< 2ms, e.g. sub-ms coalesced bursts) before differentiating
+    // so speed and jerk are evaluated at physiological temporal granularity.
+    let segStartIdx = 0;
+    for (let i = 1; i < stroke.length; i += 1) {
+      const dtMs = stroke[i].t - stroke[segStartIdx].t;
+      if (dtMs < 2.0 && i < stroke.length - 1) continue;
+      if (dtMs <= 0.05) {
+        segStartIdx = i;
+        continue;
+      }
+      const ds = Math.hypot(stroke[i].x - stroke[segStartIdx].x, stroke[i].y - stroke[segStartIdx].y);
+      speeds.push((ds / dtMs) * 1000);
+      tMids.push((stroke[i].t + stroke[segStartIdx].t) * 0.5);
+      dtSecs.push(dtMs / 1000);
+      segStartIdx = i;
+    }
+    if (speeds.length < 3) continue;
+
+    // Constant-velocity streak ratio on raw moving segments
+    const movingSpeeds = speeds.filter((v) => v > 1);
+    let maxConstRun = 0;
+    let curRun = 0;
+    for (let i = 1; i < movingSpeeds.length; i += 1) {
+      const prev = movingSpeeds[i - 1];
+      const curr = movingSpeeds[i];
+      const tol = Math.max(1e-6, 0.025 * Math.max(prev, curr));
+      if (Math.abs(curr - prev) <= tol) {
+        curRun += 1;
+        if (curRun > maxConstRun) maxConstRun = curRun;
+      } else {
+        curRun = 0;
+      }
+    }
+    const streakRatio = movingSpeeds.length >= 2 ? maxConstRun / (movingSpeeds.length - 1) : 1;
+    constStreaks.push(streakRatio);
+
+    const smoothV = smoothSeries(speeds);
+    const vMax = Math.max(...smoothV);
+    const vMean = meanOf(smoothV);
+    const p2m = vMean > 1e-6 ? vMax / vMean : 0;
+    peakToMeans.push(p2m);
+
+    // Average normalized time across the peak plateau (>= 97% of vMax),
+    // which naturally places flat constant-velocity profiles at ~0.50.
+    let peakTSum = 0;
+    let peakCount = 0;
+    for (let i = 0; i < smoothV.length; i += 1) {
+      if (vMax > 0 && smoothV[i] >= vMax * 0.97) {
+        peakTSum += (tMids[i] - t0) / duration;
+        peakCount += 1;
+      }
+    }
+    const peakRatio = peakCount > 0 ? peakTSum / peakCount : 0.5;
+    peakRatios.push(peakRatio);
+
+    // Dimensionless jerk on smoothed velocity profile
+    const accels = [];
+    const accelTimes = [];
+    for (let i = 1; i < smoothV.length; i += 1) {
+      const dt = Math.max(1e-4, (tMids[i] - tMids[i - 1]) / 1000);
+      accels.push((smoothV[i] - smoothV[i - 1]) / dt);
+      accelTimes.push((tMids[i] + tMids[i - 1]) * 0.5);
+    }
+    let isj = 0;
+    for (let i = 1; i < accels.length; i += 1) {
+      const dt = Math.max(1e-4, (accelTimes[i] - accelTimes[i - 1]) / 1000);
+      const jerk = (accels[i] - accels[i - 1]) / dt;
+      isj += jerk * jerk * dt;
+    }
+    const durSec = duration / 1000;
+    const dj = vMax > 1e-6 ? ((durSec ** 3) / (vMax * vMax)) * isj : 0;
+    djs.push(dj);
+
+    // Zero jerk = flat/linear robotic sweep; very high DJ = erratic teleport/jitter.
+    let smoothness = 0;
+    if (dj >= 1.0) {
+      const ldlj = -Math.log(dj);
+      smoothness = clamp(1 - Math.max(0, -ldlj - 4.5) / 14, 0, 1);
+    }
+    smoothnesses.push(smoothness);
+  }
+
+  if (peakRatios.length === 0) {
+    return {
+      strokeCount: 0,
+      peakVelocityTimeRatio: 0,
+      peakToMeanRatio: 0,
+      constantVelocityStreakRatio: 1,
+      dimensionlessJerk: 0,
+      logDimensionlessJerk: 0,
+      jerkSmoothness: 0,
+      isHumanLikePeak: false,
+      anomaly: true,
+      reason: "insufficient_velocity_samples",
+    };
+  }
+
+  const peakVelocityTimeRatio = meanOf(peakRatios);
+  const peakToMeanRatio = meanOf(peakToMeans);
+  const constantVelocityStreakRatio = meanOf(constStreaks);
+  const dimensionlessJerk = meanOf(djs);
+  const logDimensionlessJerk = dimensionlessJerk > 1e-9 ? -Math.log(dimensionlessJerk) : 0;
+  const jerkSmoothness = meanOf(smoothnesses);
+  const isHumanLikePeak =
+    peakVelocityTimeRatio >= 0.22 &&
+    peakVelocityTimeRatio <= 0.485 &&
+    peakToMeanRatio >= 1.2;
+
+  let reason = null;
+  if (constantVelocityStreakRatio >= 0.55) reason = "constant_velocity_bot";
+  else if (peakToMeanRatio < 1.15) reason = "flat_velocity_profile";
+  else if (peakVelocityTimeRatio < 0.18 || peakVelocityTimeRatio > 0.495) reason = "symmetric_or_late_peak";
+  else if (dimensionlessJerk < 1.0) reason = "zero_jerk_linear_bot";
+  else if (jerkSmoothness < 0.15) reason = "excessive_jerk";
+
+  return {
+    strokeCount: peakRatios.length,
+    peakVelocityTimeRatio: round3(peakVelocityTimeRatio),
+    peakToMeanRatio: round3(peakToMeanRatio),
+    constantVelocityStreakRatio: round3(constantVelocityStreakRatio),
+    dimensionlessJerk: round3(dimensionlessJerk),
+    logDimensionlessJerk: round3(logDimensionlessJerk),
+    jerkSmoothness: round3(jerkSmoothness),
+    isHumanLikePeak,
+    anomaly: reason !== null,
+    reason,
+  };
+}
+
+/**
+ * Evaluate pointer path geometry across strokes:
+ * - `straightnessEfficiency`: actual arc length / chord length (>1.005 for real curved
+ *   human strokes vs 1.000 for straight-line bots).
+ * - `curvatureSignChanges`, `curvatureSignChangeRate`, and `curvatureEntropy` (Shannon bits)
+ *   computed over discrete turning angles along moving steps.
+ *
+ * @param {Array<{ x: number, y: number, t: number, coalesced?: Array<{ x: number, y: number, t: number }> }>} pointerMoves
+ */
+export function evaluatePathGeometry(pointerMoves) {
+  const strokes = segmentPointerStrokes(pointerMoves, { minPoints: 4, minChordPx: 15 });
+  if (strokes.length === 0) {
+    return {
+      strokeCount: 0,
+      straightnessEfficiency: 1,
+      straightnessRatio: 1,
+      maxLateralDeviationPx: 0,
+      curvatureSignChanges: 0,
+      curvatureSignChangeRate: 0,
+      curvatureEntropy: 0,
+      isStraightLineBot: true,
+      anomaly: true,
+      reason: "no_strokes",
+    };
+  }
+
+  const efficiencies = [];
+  const maxLats = [];
+  const signChangeRates = [];
+  let totalSignChanges = 0;
+  const entropies = [];
+
+  // 11 symmetric turning-angle bins (radians) distinguishing straight lines from curved paths
+  const binEdges = [-0.6, -0.35, -0.15, -0.05, -0.005, 0.005, 0.05, 0.15, 0.35, 0.6];
+  const binIndex = (angle) => {
+    for (let b = 0; b < binEdges.length; b += 1) {
+      if (angle < binEdges[b]) return b;
+    }
+    return binEdges.length;
+  };
+
+  for (const stroke of strokes) {
+    const p0 = stroke[0];
+    const pN = stroke[stroke.length - 1];
+    const chord = Math.hypot(pN.x - p0.x, pN.y - p0.y);
+    if (chord < 15) continue;
+
+    let arc = 0;
+    const ux = (pN.x - p0.x) / chord;
+    const uy = (pN.y - p0.y) / chord;
+    const px = -uy;
+    const py = ux;
+
+    let maxLat = 0;
+    const stepVecs = [];
+    for (let i = 1; i < stroke.length; i += 1) {
+      const dx = stroke[i].x - stroke[i - 1].x;
+      const dy = stroke[i].y - stroke[i - 1].y;
+      const ds = Math.hypot(dx, dy);
+      arc += ds;
+      if (ds >= 0.25) stepVecs.push({ dx, dy });
+
+      const lat = Math.abs((stroke[i].x - p0.x) * px + (stroke[i].y - p0.y) * py);
+      if (lat > maxLat) maxLat = lat;
+    }
+
+    efficiencies.push(arc / chord);
+    maxLats.push(maxLat);
+
+    const angles = [];
+    for (let i = 1; i < stepVecs.length; i += 1) {
+      const a = stepVecs[i - 1];
+      const b = stepVecs[i];
+      const cross = a.dx * b.dy - a.dy * b.dx;
+      const dot = a.dx * b.dx + a.dy * b.dy;
+      angles.push(Math.atan2(cross, dot));
+    }
+
+    let signChanges = 0;
+    let prevSign = 0;
+    const binCounts = new Array(binEdges.length + 1).fill(0);
+    for (const ang of angles) {
+      binCounts[binIndex(ang)] += 1;
+      const s = Math.abs(ang) < 1e-4 ? 0 : ang > 0 ? 1 : -1;
+      if (s !== 0) {
+        if (prevSign !== 0 && s !== prevSign) signChanges += 1;
+        prevSign = s;
+      }
+    }
+    totalSignChanges += signChanges;
+    signChangeRates.push(angles.length >= 2 ? signChanges / (angles.length - 1) : 0);
+    entropies.push(shannonEntropyBits(binCounts));
+  }
+
+  if (efficiencies.length === 0) {
+    return {
+      strokeCount: 0,
+      straightnessEfficiency: 1,
+      straightnessRatio: 1,
+      maxLateralDeviationPx: 0,
+      curvatureSignChanges: 0,
+      curvatureSignChangeRate: 0,
+      curvatureEntropy: 0,
+      isStraightLineBot: true,
+      anomaly: true,
+      reason: "no_strokes",
+    };
+  }
+
+  const straightnessEfficiency = meanOf(efficiencies);
+  const maxLateralDeviationPx = meanOf(maxLats);
+  const curvatureSignChangeRate = meanOf(signChangeRates);
+  const curvatureEntropy = meanOf(entropies);
+  const isStraightLineBot = straightnessEfficiency <= 1.003 && maxLateralDeviationPx < 1.5;
+
+  let reason = null;
+  if (isStraightLineBot) reason = "straight_line_bot";
+  else if (straightnessEfficiency <= 1.005) reason = "low_path_curvature";
+  else if (curvatureEntropy < 0.25) reason = "zero_curvature_entropy";
+
+  return {
+    strokeCount: efficiencies.length,
+    straightnessEfficiency: round4(straightnessEfficiency),
+    straightnessRatio: round4(straightnessEfficiency),
+    maxLateralDeviationPx: round3(maxLateralDeviationPx),
+    curvatureSignChanges: totalSignChanges,
+    curvatureSignChangeRate: round3(curvatureSignChangeRate),
+    curvatureEntropy: round3(curvatureEntropy),
+    isStraightLineBot,
+    anomaly: reason !== null,
+    reason,
+  };
+}
+
+/**
+ * Evaluate physiological hand tremor in the 8-14 Hz band via discrete DFT on
+ * quadratically detrended lateral residuals for strokes >= 150ms.
+ *
+ * @param {Array<{ x: number, y: number, t: number, coalesced?: Array<{ x: number, y: number, t: number }> }>} pointerMoves
+ */
+export function evaluateTremorBand(pointerMoves) {
+  const strokes = segmentPointerStrokes(pointerMoves, {
+    minPoints: 8,
+    minChordPx: 15,
+    minDurationMs: 150,
+  });
+
+  if (strokes.length === 0) {
+    return {
+      eligibleStrokeCount: 0,
+      tremorEnergyRatio: 0,
+      dominantFreqHz: 0,
+      residualRmsPx: 0,
+      hasPhysiologicalTremor: false,
+      anomaly: true,
+      reason: "no_eligible_strokes_ge_150ms",
+    };
+  }
+
+  const energyRatios = [];
+  const domFreqs = [];
+  const rmsList = [];
+
+  for (const stroke of strokes) {
+    const p0 = stroke[0];
+    const pN = stroke[stroke.length - 1];
+    const t0 = p0.t;
+    const durationMs = pN.t - t0;
+    const chord = Math.hypot(pN.x - p0.x, pN.y - p0.y);
+    if (durationMs < 150 || chord < 15) continue;
+
+    const ux = (pN.x - p0.x) / chord;
+    const uy = (pN.y - p0.y) / chord;
+    const px = -uy;
+    const py = ux;
+
+    const ts = stroke.map((p) => p.t - t0);
+    const lats = stroke.map((p) => (p.x - p0.x) * px + (p.y - p0.y) * py);
+
+    const rawDts = [];
+    for (let i = 1; i < ts.length; i += 1) {
+      const d = ts[i] - ts[i - 1];
+      if (d > 0.1) rawDts.push(d);
+    }
+    rawDts.sort((a, b) => a - b);
+    const medianDt = rawDts.length > 0 ? rawDts[Math.floor(rawDts.length / 2)] : 8;
+    // Uniform resampling step: 4..10ms (100..250 Hz -> Nyquist 50..125 Hz >> 14 Hz)
+    const dtMs = clamp(Math.round(medianDt), 4, 10);
+    const fs = 1000 / dtMs;
+    const nSamples = Math.min(400, Math.floor(durationMs / dtMs) + 1);
+    if (nSamples < 16) continue;
+
+    // Linear interpolation onto uniform time grid
+    const uniformLat = new Array(nSamples);
+    let cursor = 0;
+    for (let i = 0; i < nSamples; i += 1) {
+      const targetT = Math.min(durationMs, i * dtMs);
+      while (cursor + 1 < ts.length - 1 && ts[cursor + 1] < targetT) {
+        cursor += 1;
+      }
+      const tA = ts[cursor];
+      const tB = ts[cursor + 1] ?? tA;
+      const span = tB - tA;
+      if (span <= 1e-6) {
+        uniformLat[i] = lats[cursor];
+      } else {
+        const alpha = clamp((targetT - tA) / span, 0, 1);
+        uniformLat[i] = lats[cursor] + alpha * (lats[cursor + 1] - lats[cursor]);
+      }
+    }
+
+    // Quadratically detrend macroscopic bow so low-frequency arc doesn't drown 8-14 Hz tremor
+    const residual = detrendQuadratic(uniformLat);
+    const rms = Math.sqrt(meanOf(residual.map((r) => r * r)));
+    rmsList.push(rms);
+
+    if (rms < 1e-4) {
+      energyRatios.push(0);
+      domFreqs.push(0);
+      continue;
+    }
+
+    // Hann window + zero-pad to ~1 Hz bin resolution for clean 8-14 Hz spectral estimation
+    const nFft = Math.max(nSamples, Math.min(512, Math.round(fs)));
+    const windowed = new Array(nFft).fill(0);
+    for (let i = 0; i < nSamples; i += 1) {
+      const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (nSamples - 1)));
+      windowed[i] = residual[i] * w;
+    }
+
+    const half = Math.floor(nFft / 2);
+    let tremorEnergy = 0;
+    let totalAcEnergy = 0;
+    let bestPower = -1;
+    let bestFreq = 0;
+
+    for (let k = 1; k <= half; k += 1) {
+      const freq = (k * fs) / nFft;
+      if (freq > fs / 2) break;
+      let re = 0;
+      let im = 0;
+      const omega = (-2 * Math.PI * k) / nFft;
+      for (let n = 0; n < nSamples; n += 1) {
+        const ang = omega * n;
+        re += windowed[n] * Math.cos(ang);
+        im += windowed[n] * Math.sin(ang);
+      }
+      const power = re * re + im * im;
+      if (freq >= 1.0 && freq <= Math.min(45.0, fs / 2)) {
+        totalAcEnergy += power;
+        if (power > bestPower) {
+          bestPower = power;
+          bestFreq = freq;
+        }
+      }
+      if (freq >= 8.0 && freq <= 14.0) {
+        tremorEnergy += power;
+      }
+    }
+
+    energyRatios.push(totalAcEnergy > 1e-12 ? tremorEnergy / totalAcEnergy : 0);
+    domFreqs.push(bestFreq);
+  }
+
+  if (energyRatios.length === 0) {
+    return {
+      eligibleStrokeCount: 0,
+      tremorEnergyRatio: 0,
+      dominantFreqHz: 0,
+      residualRmsPx: 0,
+      hasPhysiologicalTremor: false,
+      anomaly: true,
+      reason: "no_eligible_strokes_ge_150ms",
+    };
+  }
+
+  const tremorEnergyRatio = meanOf(energyRatios);
+  const dominantFreqHz = meanOf(domFreqs);
+  const residualRmsPx = meanOf(rmsList);
+  const hasPhysiologicalTremor = residualRmsPx >= 0.06 && tremorEnergyRatio >= 0.14;
+
+  let reason = null;
+  if (residualRmsPx < 0.05) reason = "zero_lateral_residual";
+  else if (tremorEnergyRatio < 0.14) reason = "weak_tremor_band_energy";
+
+  return {
+    eligibleStrokeCount: energyRatios.length,
+    tremorEnergyRatio: round3(tremorEnergyRatio),
+    dominantFreqHz: round3(dominantFreqHz),
+    residualRmsPx: round3(residualRmsPx),
+    hasPhysiologicalTremor,
+    anomaly: reason !== null,
+    reason,
+  };
+}
+
+/**
+ * Evaluate rich keystroke dynamics across `keydown`/`keyup` events:
+ * - Hold duration mean/std (human ~50-130ms, non-zero variance)
+ * - Inter-keystroke interval (IKI) & flight mean/std/skewness
+ * - Shannon entropy of 15ms-binned IKIs (catches fixed-sleep typing bots)
+ * - `keydown`/`keyup` pairing integrity + `code`/`keyCode` completeness + `isTrusted`
+ *
+ * @param {Array<{ type: string, t?: number, key?: string, code?: string, keyCode?: number, repeat?: boolean, isTrusted?: boolean }>} keyEvents
+ */
+export function evaluateKeystrokeDynamics(keyEvents) {
+  const raw = Array.isArray(keyEvents) ? keyEvents : [];
+  const keys = raw.filter((e) => e && (e.type === "keydown" || e.type === "keyup"));
+
+  if (keys.length === 0) {
+    return {
+      totalKeyEvents: 0,
+      keydownCount: 0,
+      keyupCount: 0,
+      pairedCount: 0,
+      unmatchedKeydowns: 0,
+      unmatchedKeyups: 0,
+      pairingIntegrityRatio: 0,
+      codeCompleteness: 0,
+      keyCodeCompleteness: 0,
+      trustedRatio: 0,
+      holdCount: 0,
+      holdMeanMs: 0,
+      holdStdMs: 0,
+      holdMinMs: 0,
+      holdMaxMs: 0,
+      ikiCount: 0,
+      ikiMeanMs: 0,
+      ikiStdMs: 0,
+      ikiSkewness: 0,
+      ikiEntropyBits: 0,
+      flightMeanMs: 0,
+      flightStdMs: 0,
+      rolloverCount: 0,
+      anomaly: true,
+      reasons: ["no_key_events"],
+      reason: "no_key_events",
+    };
+  }
+
+  let keydownCount = 0;
+  let keyupCount = 0;
+  let codePresent = 0;
+  let keyCodePresent = 0;
+  let trustedCount = 0;
+
+  const openByKey = new Map();
+  const keydownTimes = [];
+  const holdDurations = [];
+  const flightTimes = [];
+  let lastKeyupTime = null;
+  let pairedCount = 0;
+  let unmatchedKeyups = 0;
+  let rolloverCount = 0;
+
+  for (const ev of keys) {
+    if (typeof ev.code === "string" && ev.code.trim() !== "") codePresent += 1;
+    if (typeof ev.keyCode === "number" && Number.isFinite(ev.keyCode) && ev.keyCode > 0) keyCodePresent += 1;
+    if (ev.isTrusted !== false) trustedCount += 1;
+
+    const t = Number(ev.t ?? ev.timeStamp);
+    const keyId = (typeof ev.code === "string" && ev.code.trim()) ||
+      (typeof ev.key === "string" && ev.key) ||
+      (typeof ev.keyCode === "number" ? `kc:${ev.keyCode}` : "unknown");
+
+    if (ev.type === "keydown") {
+      if (ev.repeat === true) continue;
+      keydownCount += 1;
+      if (Number.isFinite(t)) {
+        keydownTimes.push(t);
+        if (lastKeyupTime !== null) {
+          const flight = t - lastKeyupTime;
+          if (flight < 5000) {
+            flightTimes.push(flight);
+            if (flight < 0) rolloverCount += 1;
+          }
+        }
+        // Also detect rollover if another key is still held down
+        if (openByKey.size > 0) {
+          let hasOtherOpen = false;
+          for (const [k, q] of openByKey.entries()) {
+            if (k !== keyId && q.length > 0) {
+              hasOtherOpen = true;
+              break;
+            }
+          }
+          if (hasOtherOpen && lastKeyupTime === null) rolloverCount += 1;
+        }
+        if (!openByKey.has(keyId)) openByKey.set(keyId, []);
+        openByKey.get(keyId).push(t);
+      }
+    } else if (ev.type === "keyup") {
+      keyupCount += 1;
+      const queue = openByKey.get(keyId);
+      if (queue && queue.length > 0) {
+        const downT = queue.shift();
+        pairedCount += 1;
+        if (Number.isFinite(t) && Number.isFinite(downT)) {
+          const hold = t - downT;
+          if (hold >= 0 && hold < 5000) holdDurations.push(hold);
+          lastKeyupTime = t;
+        }
+      } else {
+        unmatchedKeyups += 1;
+        if (Number.isFinite(t)) lastKeyupTime = t;
+      }
+    }
+  }
+
+  let unmatchedKeydowns = 0;
+  for (const q of openByKey.values()) unmatchedKeydowns += q.length;
+
+  const denomPairs = Math.max(keydownCount, keyupCount);
+  const pairingIntegrityRatio = denomPairs > 0 ? pairedCount / denomPairs : 0;
+  const codeCompleteness = codePresent / keys.length;
+  const keyCodeCompleteness = keyCodePresent / keys.length;
+  const trustedRatio = trustedCount / keys.length;
+
+  const holdMeanMs = meanOf(holdDurations);
+  const holdStdMs = stdOf(holdDurations, holdMeanMs);
+  const holdMinMs = holdDurations.length > 0 ? Math.min(...holdDurations) : 0;
+  const holdMaxMs = holdDurations.length > 0 ? Math.max(...holdDurations) : 0;
+
+  const ikis = [];
+  for (let i = 1; i < keydownTimes.length; i += 1) {
+    const dt = keydownTimes[i] - keydownTimes[i - 1];
+    if (Number.isFinite(dt) && dt >= 0 && dt < 5000) ikis.push(dt);
+  }
+
+  const ikiMeanMs = meanOf(ikis);
+  const ikiStdMs = stdOf(ikis, ikiMeanMs);
+  let ikiSkewness = 0;
+  if (ikis.length >= 3 && ikiStdMs > 1e-6) {
+    const m3 = ikis.reduce((acc, v) => acc + ((v - ikiMeanMs) ** 3), 0) / ikis.length;
+    ikiSkewness = m3 / (ikiStdMs ** 3);
+  }
+
+  // Shannon entropy of 15ms-binned IKIs catches fixed-sleep typing bots cleanly
+  const ikiBins = new Map();
+  for (const dt of ikis) {
+    const bin = Math.floor(dt / 15);
+    ikiBins.set(bin, (ikiBins.get(bin) ?? 0) + 1);
+  }
+  const ikiEntropyBits = shannonEntropyBits([...ikiBins.values()]);
+
+  const flightMeanMs = meanOf(flightTimes);
+  const flightStdMs = stdOf(flightTimes, flightMeanMs);
+
+  const reasons = [];
+  if (codeCompleteness < 1.0) reasons.push("missing_key_code");
+  if (keyCodeCompleteness < 1.0) reasons.push("missing_legacy_keycode");
+  if (pairingIntegrityRatio < 0.9) reasons.push("broken_key_pairing");
+  if (trustedRatio < 1.0) reasons.push("untrusted_key_events");
+  if (holdDurations.length >= 2 && (holdMeanMs < 15 || holdMeanMs > 400)) {
+    reasons.push("unnatural_hold_duration");
+  }
+  if (holdDurations.length >= 4 && holdStdMs < 2.0) {
+    reasons.push("zero_variance_hold");
+  }
+  if (ikis.length >= 4 && (ikiStdMs < 3.0 || ikiEntropyBits < 1.0)) {
+    reasons.push("robotic_fixed_iki");
+  }
+
+  return {
+    totalKeyEvents: keys.length,
+    keydownCount,
+    keyupCount,
+    pairedCount,
+    unmatchedKeydowns,
+    unmatchedKeyups,
+    pairingIntegrityRatio: round3(pairingIntegrityRatio),
+    codeCompleteness: round3(codeCompleteness),
+    keyCodeCompleteness: round3(keyCodeCompleteness),
+    trustedRatio: round3(trustedRatio),
+    holdCount: holdDurations.length,
+    holdMeanMs: round3(holdMeanMs),
+    holdStdMs: round3(holdStdMs),
+    holdMinMs: round3(holdMinMs),
+    holdMaxMs: round3(holdMaxMs),
+    ikiCount: ikis.length,
+    ikiMeanMs: round3(ikiMeanMs),
+    ikiStdMs: round3(ikiStdMs),
+    ikiSkewness: round3(ikiSkewness),
+    ikiEntropyBits: round3(ikiEntropyBits),
+    flightMeanMs: round3(flightMeanMs),
+    flightStdMs: round3(flightStdMs),
+    rolloverCount,
+    anomaly: reasons.length > 0,
+    reasons,
+    reason: reasons[0] ?? null,
+  };
+}
+
+/**
+ * Evaluate mouse-wheel scroll dynamics:
+ * - Discrete detent magnitudes (±100 or ±120 px/delta, or ±3 lines in deltaMode=1)
+ * - Non-uniform inter-event cadence (catches robotic fixed-interval scroll loops)
+ * - `isTrusted === true`
+ *
+ * @param {Array<{ type?: string, t?: number, deltaX?: number, deltaY?: number, deltaMode?: number, isTrusted?: boolean }>} wheelEvents
+ */
+export function evaluateScrollDynamics(wheelEvents) {
+  const raw = Array.isArray(wheelEvents) ? wheelEvents : [];
+  const wheels = raw.filter(
+    (e) => e && (e.type === "wheel" || (e.type === undefined && (e.deltaY !== undefined || e.deltaX !== undefined))),
+  );
+
+  if (wheels.length === 0) {
+    return {
+      wheelCount: 0,
+      discreteDetentCount: 0,
+      discreteDetentRatio: 0,
+      uniqueMagnitudes: [],
+      meanMagnitude: 0,
+      trustedCount: 0,
+      trustedRatio: 0,
+      dtCount: 0,
+      meanDtMs: 0,
+      stdDtMs: 0,
+      cvDt: 0,
+      uniformCadence: false,
+      anomaly: true,
+      reasons: ["no_wheel_events"],
+      reason: "no_wheel_events",
+    };
+  }
+
+  let discreteDetentCount = 0;
+  let trustedCount = 0;
+  const magnitudes = [];
+
+  for (const ev of wheels) {
+    const dx = Math.abs(Number(ev.deltaX) || 0);
+    const dy = Math.abs(Number(ev.deltaY) || 0);
+    const mag = Math.max(dx, dy);
+    magnitudes.push(round3(mag));
+    const deltaMode = Number(ev.deltaMode) || 0;
+    const isDiscretePx = Math.abs(mag - 100) <= 2 || Math.abs(mag - 120) <= 2;
+    const isDiscreteLine = deltaMode === 1 && Math.abs(mag - 3) <= 0.5;
+    if (isDiscretePx || isDiscreteLine) discreteDetentCount += 1;
+    if (ev.isTrusted === true) trustedCount += 1;
+  }
+
+  const dts = [];
+  for (let i = 1; i < wheels.length; i += 1) {
+    const dt = Number(wheels[i].t ?? wheels[i].timeStamp) - Number(wheels[i - 1].t ?? wheels[i - 1].timeStamp);
+    if (Number.isFinite(dt) && dt >= 0 && dt < 2000) dts.push(dt);
+  }
+
+  const meanDtMs = meanOf(dts);
+  const stdDtMs = stdOf(dts, meanDtMs);
+  const cvDt = meanDtMs > 1e-6 ? stdDtMs / meanDtMs : 0;
+  const hasZeroDtBurst = dts.some((d) => d <= 1.0);
+  const uniformCadence = dts.length >= 2 && (stdDtMs < 2.5 || cvDt < 0.04);
+
+  const discreteDetentRatio = discreteDetentCount / wheels.length;
+  const trustedRatio = trustedCount / wheels.length;
+
+  const reasons = [];
+  if (trustedRatio < 1.0) reasons.push("untrusted_wheel_event");
+  if (discreteDetentRatio < 1.0) reasons.push("non_detent_scroll_magnitude");
+  if (hasZeroDtBurst) reasons.push("zero_dt_scroll_burst");
+  else if (uniformCadence) reasons.push("uniform_scroll_cadence");
+
+  return {
+    wheelCount: wheels.length,
+    discreteDetentCount,
+    discreteDetentRatio: round3(discreteDetentRatio),
+    uniqueMagnitudes: [...new Set(magnitudes)].sort((a, b) => a - b),
+    meanMagnitude: round3(meanOf(magnitudes)),
+    trustedCount,
+    trustedRatio: round3(trustedRatio),
+    dtCount: dts.length,
+    meanDtMs: round3(meanDtMs),
+    stdDtMs: round3(stdDtMs),
+    cvDt: round3(cvDt),
+    uniformCadence,
+    anomaly: reasons.length > 0,
+    reasons,
+    reason: reasons[0] ?? null,
+  };
+}
+
+/**
+ * Compute Composite Human-Likeness Score (0-100) + explicit red-flag breakdown
+ * synthesizing all legacy + next-gen adversarial behavioral signals.
+ *
+ * @param {object} metrics
+ */
+export function computeHumanLikenessScore(metrics) {
+  const redFlags = [];
+  const breakdown = {};
+  const addFlag = (code, severity, detail) => {
+    redFlags.push({ code, severity, detail });
+  };
+
+  // 1. Runtime & DOM Stealth (15 pts)
+  let runtimePts = 0;
+  if (!metrics.cdpRt?.detected) {
+    runtimePts += 10;
+  } else {
+    addFlag("cdp_runtime_leak", "critical", "cdp.rt V8 Error.stack/console.debug getter triggered");
+  }
+  const domRatio = Number(metrics.domTimingRatio ?? 1);
+  if (domRatio <= 1.5) {
+    runtimePts += 5;
+  } else if (domRatio <= 2.2) {
+    runtimePts += 3;
+    addFlag("dom_timing_elevated", "low", `domTiming ${domRatio}x vs baseline`);
+  } else {
+    addFlag("dom_timing_overhead", "medium", `domTiming ${domRatio}x vs baseline`);
+  }
+  breakdown.runtimeStealth = round1(runtimePts);
+
+  // 2. Click Entry Integrity (20 pts: mv.mz 8 + pd.mv 7 + pressure 5)
+  let clickPts = 0;
+  const mvMz = metrics.mvMz;
+  if (mvMz && mvMz.totalClicks > 0) {
+    if (mvMz.mvMzCount === 0) {
+      clickPts += 8;
+    } else {
+      clickPts += 8 * Math.max(0, 1 - mvMz.mvMzRatio);
+      addFlag("zero_move_click", "critical", `mv.mz=${mvMz.mvMzCount}/${mvMz.totalClicks}`);
+    }
+  } else {
+    addFlag("no_clicks_recorded", "medium", "mv.mz totalClicks=0");
+  }
+
+  const pdMv = metrics.pdMv;
+  if (pdMv && pdMv.pointerDownCount > 0) {
+    if (pdMv.pdMvViolations === 0) {
+      clickPts += 7;
+    } else {
+      clickPts += 7 * Math.max(0, 1 - pdMv.pdMvRatio);
+      addFlag("pointerdown_without_entry", "critical", `pd.mv=${pdMv.pdMvViolations}/${pdMv.pointerDownCount}`);
+    }
+  }
+
+  const pressure = metrics.pressure;
+  if (pressure && pressure.pointerDownCount > 0) {
+    if (!pressure.pressureAnomaly) {
+      clickPts += 5;
+    } else {
+      addFlag("invalid_pointer_pressure", "high", `pointerdown pressure===0.5 ratio=${pressure.pointerDownHalfRatio}`);
+    }
+  }
+  breakdown.clickIntegrity = round1(clickPts);
+
+  // 3. Pointer Transport & Predictability (15 pts: dv.ci 6 + coN 2 + prN 7)
+  let transportPts = 0;
+  const cadence = metrics.cadence;
+  if (cadence && !cadence.dvCi?.anomaly) {
+    transportPts += 6;
+  } else {
+    addFlag("pointer_cadence_anomaly", "high", `dv.ci=${cadence?.dvCi?.reason ?? "missing"}`);
+  }
+  if (cadence && cadence.coN?.mean >= 1.0) {
+    transportPts += 2;
+  } else if (cadence && cadence.coN?.max >= 1) {
+    transportPts += 1;
+  } else {
+    addFlag("no_coalesced_events", "medium", `coN mean=${cadence?.coN?.mean ?? 0}`);
+  }
+  const kalman = metrics.kalman;
+  if (kalman && !kalman.prNAnomaly) {
+    transportPts += 7;
+  } else {
+    addFlag("kalman_residual_anomaly", "high", `prN=${kalman?.reason ?? "missing"} (max=${kalman?.maxInnovationPx ?? 0}px)`);
+  }
+  breakdown.pointerTransport = round1(transportPts);
+
+  // 4. Pointer Velocity Profile (15 pts)
+  let velPts = 0;
+  const vel = metrics.velocityProfile;
+  if (vel && vel.strokeCount > 0) {
+    if (vel.constantVelocityStreakRatio < 0.55 && vel.peakToMeanRatio >= 1.15 && vel.dimensionlessJerk >= 1.0) {
+      velPts += 8 * clamp(vel.jerkSmoothness / 0.45, 0.4, 1);
+    } else {
+      addFlag("robotic_velocity_profile", "high", `vel=${vel.reason} (streak=${vel.constantVelocityStreakRatio}, p2m=${vel.peakToMeanRatio})`);
+    }
+    if (vel.peakVelocityTimeRatio >= 0.20 && vel.peakVelocityTimeRatio <= 0.485) {
+      velPts += 7;
+    } else if (vel.peakVelocityTimeRatio >= 0.15 && vel.peakVelocityTimeRatio <= 0.54) {
+      velPts += 3.5;
+      addFlag("non_lognormal_peak_ratio", "medium", `peakVelocityTimeRatio=${vel.peakVelocityTimeRatio}`);
+    } else {
+      addFlag("non_lognormal_peak_ratio", "high", `peakVelocityTimeRatio=${vel.peakVelocityTimeRatio}`);
+    }
+  } else {
+    addFlag("missing_velocity_strokes", "high", "no multi-sample pointer strokes");
+  }
+  breakdown.velocityProfile = round1(velPts);
+
+  // 5. Pointer Path Geometry (10 pts)
+  let pathPts = 0;
+  const path = metrics.pathGeometry;
+  if (path && path.strokeCount > 0) {
+    if (path.straightnessEfficiency > 1.005) {
+      pathPts += 6;
+    } else if (path.straightnessEfficiency > 1.002) {
+      pathPts += 3;
+      addFlag("low_path_curvature", "medium", `straightnessEfficiency=${path.straightnessEfficiency}`);
+    } else {
+      addFlag("straight_line_path", "high", `straightnessEfficiency=${path.straightnessEfficiency}`);
+    }
+    if (path.curvatureEntropy >= 0.5) {
+      pathPts += 4;
+    } else if (path.curvatureEntropy >= 0.2) {
+      pathPts += 2;
+      addFlag("low_curvature_entropy", "low", `curvatureEntropy=${path.curvatureEntropy} bits`);
+    } else {
+      addFlag("zero_curvature_entropy", "medium", `curvatureEntropy=${path.curvatureEntropy} bits`);
+    }
+  } else {
+    addFlag("missing_path_strokes", "high", "no strokes >= 15px");
+  }
+  breakdown.pathGeometry = round1(pathPts);
+
+  // 6. Physiological Tremor Band 8-14 Hz (5 pts)
+  let tremorPts = 0;
+  const tremor = metrics.tremorBand;
+  if (tremor && tremor.eligibleStrokeCount > 0) {
+    if (tremor.hasPhysiologicalTremor) {
+      tremorPts += 5;
+    } else if (tremor.residualRmsPx >= 0.05 && tremor.tremorEnergyRatio >= 0.08) {
+      tremorPts += 2.5;
+      addFlag("weak_tremor_band", "low", `8-14Hz ratio=${tremor.tremorEnergyRatio}, rms=${tremor.residualRmsPx}px`);
+    } else {
+      addFlag("missing_tremor_band", "medium", `${tremor.reason} (ratio=${tremor.tremorEnergyRatio}, rms=${tremor.residualRmsPx}px)`);
+    }
+  } else {
+    addFlag("no_tremor_eligible_strokes", "low", "no strokes >= 150ms");
+  }
+  breakdown.tremorBand = round1(tremorPts);
+
+  // 7. Keystroke Dynamics (12 pts)
+  let keyPts = 0;
+  const kd = metrics.keystrokeDynamics;
+  const kb = metrics.keyboard;
+  if (kd && kd.totalKeyEvents > 0) {
+    let integrity = 6;
+    if (kd.codeCompleteness < 1.0) {
+      integrity -= 2.5;
+      addFlag("missing_keyboard_code", "critical", `codeCompleteness=${kd.codeCompleteness}`);
+    }
+    if (kd.keyCodeCompleteness < 1.0) {
+      integrity -= 1.5;
+      addFlag("missing_legacy_keycode", "high", `keyCodeCompleteness=${kd.keyCodeCompleteness}`);
+    }
+    if (kb && kb.itNoKeyCount > 0) {
+      integrity -= 1.5;
+      addFlag("input_without_keydown", "critical", `itNoKey=${kb.itNoKeyCount}/${kb.inputEventCount}`);
+    }
+    if (kd.pairingIntegrityRatio < 0.9) {
+      integrity -= 1.5;
+      addFlag("broken_key_pairing", "high", `pairingIntegrity=${kd.pairingIntegrityRatio}`);
+    }
+    if (kd.trustedRatio < 1.0) {
+      integrity -= 2.0;
+      addFlag("untrusted_key_events", "critical", `trustedRatio=${kd.trustedRatio}`);
+    }
+    keyPts += Math.max(0, integrity);
+
+    const holdOk =
+      kd.holdCount > 0 &&
+      kd.holdMeanMs >= 25 &&
+      kd.holdMeanMs <= 250 &&
+      (kd.holdCount < 4 || kd.holdStdMs >= 2.0);
+    if (holdOk) {
+      keyPts += 3;
+    } else {
+      addFlag("robotic_key_hold", "high", `hold=${kd.holdMeanMs}±${kd.holdStdMs}ms (n=${kd.holdCount})`);
+    }
+
+    const ikiOk = kd.ikiCount < 4 || (kd.ikiStdMs >= 3.0 && kd.ikiEntropyBits >= 1.0);
+    if (kd.ikiCount > 0 && ikiOk) {
+      keyPts += 3;
+    } else if (kd.ikiCount === 0 && kd.holdCount === 1) {
+      keyPts += 1.5;
+    } else {
+      addFlag("robotic_fixed_iki", "high", `iki=${kd.ikiMeanMs}±${kd.ikiStdMs}ms, H=${kd.ikiEntropyBits} bits`);
+    }
+  } else {
+    addFlag("no_keystroke_events", "high", "0 keyboard events captured");
+  }
+  breakdown.keystrokeDynamics = round1(keyPts);
+
+  // 8. Scroll Dynamics (8 pts)
+  let scrollPts = 0;
+  const scroll = metrics.scrollDynamics;
+  if (scroll && scroll.wheelCount > 0) {
+    if (scroll.discreteDetentRatio >= 0.95) {
+      scrollPts += 3;
+    } else {
+      addFlag("non_detent_scroll", "medium", `discreteDetentRatio=${scroll.discreteDetentRatio} (mags=${scroll.uniqueMagnitudes.join(",")})`);
+    }
+    if (scroll.trustedRatio === 1.0) {
+      scrollPts += 2;
+    } else {
+      addFlag("untrusted_wheel_event", "critical", `wheel trustedRatio=${scroll.trustedRatio}`);
+    }
+    if (!scroll.uniformCadence && scroll.dtCount >= 2 && !scroll.reasons.includes("zero_dt_scroll_burst")) {
+      scrollPts += 3;
+    } else if (scroll.wheelCount >= 1 && scroll.dtCount < 2 && !scroll.reasons.includes("zero_dt_scroll_burst")) {
+      scrollPts += 1.5;
+    } else {
+      addFlag("uniform_scroll_cadence", "medium", `wheel dt=${scroll.meanDtMs}±${scroll.stdDtMs}ms (cv=${scroll.cvDt})`);
+    }
+  } else {
+    addFlag("no_scroll_events", "medium", "0 wheel events captured");
+  }
+  breakdown.scrollDynamics = round1(scrollPts);
+
+  const totalScore = round1(
+    clamp(
+      runtimePts + clickPts + transportPts + velPts + pathPts + tremorPts + keyPts + scrollPts,
+      0,
+      100,
+    ),
+  );
+
+  let grade = "BOT";
+  if (totalScore >= 88 && !redFlags.some((f) => f.severity === "critical")) grade = "HUMAN_LIKE";
+  else if (totalScore >= 70 && !redFlags.some((f) => f.severity === "critical")) grade = "BORDERLINE";
+  else if (totalScore >= 50) grade = "SUSPICIOUS";
+
+  return {
+    score: totalScore,
+    maxScore: 100,
+    grade,
+    breakdown,
+    redFlags,
+    redFlagCount: redFlags.length,
+    criticalFlagCount: redFlags.filter((f) => f.severity === "critical").length,
+  };
+}
+
+/**
+ * Compare every evaluated arm against the Stock Chrome baseline arm,
+ * attaching `baselineComparison` delta & extra red flags to each entry.
+ *
+ * @param {Array<{ arm: string, label: string, metrics?: object, error?: string }>} results
+ * @param {string} [baselineArm="stock_chrome"]
+ */
+export function compareAgainstBaseline(results, baselineArm = "stock_chrome") {
+  const baseline = results.find((r) => r.arm === baselineArm && !r.error && r.metrics);
+  if (!baseline) {
+    return results.map((r) => ({ ...r, baselineComparison: null }));
+  }
+  const bm = baseline.metrics;
+  const baseFlags = new Set((bm.humanLikeness?.redFlags ?? []).map((f) => f.code));
+  const baseScore = bm.humanLikeness?.score ?? 0;
+
+  return results.map((r) => {
+    if (r.error || !r.metrics) return { ...r, baselineComparison: null };
+    const m = r.metrics;
+    const armFlags = m.humanLikeness?.redFlags ?? [];
+    const extraRedFlags = armFlags.filter((f) => !baseFlags.has(f.code));
+    const scoreDelta = round1((m.humanLikeness?.score ?? 0) - baseScore);
+    const domRatio = bm.domTimingMs > 0 ? round3(m.domTimingMs / bm.domTimingMs) : 1;
+
+    return {
+      ...r,
+      baselineComparison: {
+        baselineArm,
+        baselineScore: baseScore,
+        scoreDelta,
+        domTimingRatio: domRatio,
+        extraRedFlags,
+        extraRedFlagCount: extraRedFlags.length,
+        signalDeltas: {
+          peakVelocityTimeRatio: round3((m.velocityProfile?.peakVelocityTimeRatio ?? 0) - (bm.velocityProfile?.peakVelocityTimeRatio ?? 0)),
+          straightnessEfficiency: round4((m.pathGeometry?.straightnessEfficiency ?? 1) - (bm.pathGeometry?.straightnessEfficiency ?? 1)),
+          tremorEnergyRatio: round3((m.tremorBand?.tremorEnergyRatio ?? 0) - (bm.tremorBand?.tremorEnergyRatio ?? 0)),
+          ikiEntropyBits: round3((m.keystrokeDynamics?.ikiEntropyBits ?? 0) - (bm.keystrokeDynamics?.ikiEntropyBits ?? 0)),
+          holdMeanMs: round3((m.keystrokeDynamics?.holdMeanMs ?? 0) - (bm.keystrokeDynamics?.holdMeanMs ?? 0)),
+          discreteDetentRatio: round3((m.scrollDynamics?.discreteDetentRatio ?? 0) - (bm.scrollDynamics?.discreteDetentRatio ?? 0)),
+          coNMean: round3((m.cadence?.coN?.mean ?? 0) - (bm.cadence?.coN?.mean ?? 0)),
+          prN: round3((m.kalman?.prN ?? 0) - (bm.kalman?.prN ?? 0)),
+        },
+      },
+    };
+  });
+}
+
+/**
  * Compute normalized `fl` feature/leak vector `[domTimingPct, cdpRtScore, inputAnomalyCount]`.
  * Reference format `fl==[260,200,0]` corresponds to `[2.6x domTiming, cdp.rt detected, 0 input anomalies]`.
  */
@@ -592,11 +2037,13 @@ export function computeFeatureVector(metrics, baselineDomTimingMs = 0) {
 }
 
 /**
- * Aggregate raw page telemetry payload into all bakeoff metrics.
+ * Aggregate raw page telemetry payload into all legacy + next-gen bakeoff metrics.
  */
 export function evaluateTelemetry(rawReport, baselineDomTimingMs = 0) {
   const events = Array.isArray(rawReport?.events) ? rawReport.events : [];
   const pointerMoves = events.filter((e) => e.type === "pointermove");
+  const keyEvents = events.filter((e) => e.type === "keydown" || e.type === "keyup");
+  const wheelEvents = events.filter((e) => e.type === "wheel");
   const targetBoxes = rawReport?.targetBoxes ?? {};
 
   const mvMz = evaluateMvMz(events);
@@ -605,6 +2052,11 @@ export function evaluateTelemetry(rawReport, baselineDomTimingMs = 0) {
   const pressure = evaluatePressure(events);
   const pdMv = evaluatePdMv(events, targetBoxes);
   const keyboard = evaluateKeyboard(events);
+  const velocityProfile = evaluateVelocityProfile(pointerMoves);
+  const pathGeometry = evaluatePathGeometry(pointerMoves);
+  const tremorBand = evaluateTremorBand(pointerMoves);
+  const keystrokeDynamics = evaluateKeystrokeDynamics(keyEvents);
+  const scrollDynamics = evaluateScrollDynamics(wheelEvents);
   const cdpRt = {
     detected: Boolean(rawReport?.cdpRt?.detected),
     stackGetterTriggered: Boolean(rawReport?.cdpRt?.stackGetterTriggered),
@@ -620,16 +2072,22 @@ export function evaluateTelemetry(rawReport, baselineDomTimingMs = 0) {
     pressure,
     pdMv,
     keyboard,
+    velocityProfile,
+    pathGeometry,
+    tremorBand,
+    keystrokeDynamics,
+    scrollDynamics,
     cdpRt,
     domTimingMs,
     domTimingRatio,
     buttonClicks: Number(rawReport?.buttonClicks ?? 0),
     inputValue: String(rawReport?.inputValue ?? ""),
     scrollTop: Number(rawReport?.scrollTop ?? 0),
-    wheelCount: events.filter((e) => e.type === "wheel").length,
+    wheelCount: wheelEvents.length,
   };
 
   metrics.fl = computeFeatureVector(metrics, baselineDomTimingMs);
+  metrics.humanLikeness = computeHumanLikenessScore(metrics);
   return metrics;
 }
 
@@ -638,8 +2096,9 @@ export function evaluateTelemetry(rawReport, baselineDomTimingMs = 0) {
 // ---------------------------------------------------------------------------
 
 /**
- * Deterministic 250 Hz (`4ms`) Fitts-law + minimum-jerk/lognormal-like trajectory
- * producing integer relative `(dx, dy)` steps whose sum equals `(round(endX - startX), round(endY - startY))`.
+ * Deterministic 250 Hz (`4ms`) Fitts-law + Sigma-Lognormal trajectory with
+ * physiological lateral bow and 8-14 Hz micro-tremor, producing integer relative
+ * `(dx, dy)` steps whose sum equals `(round(endX - startX), round(endY - startY))`.
  */
 export function generateSigmaLognormalSteps(startX, startY, endX, endY, targetWidth = 100) {
   const totalDx = Math.round(endX - startX);
@@ -648,15 +2107,19 @@ export function generateSigmaLognormalSteps(startX, startY, endX, endY, targetWi
   if (dist < 1) return [];
 
   const w = Math.max(8, Number(targetWidth) || 100);
-  const durationMs = Math.min(1200, Math.max(120, 110 + 135 * Math.log2(dist / w + 1)));
-  const steps = Math.max(8, Math.round(durationMs / 4));
+  const durationMs = Math.min(1200, Math.max(180, 150 + 160 * Math.log2(dist / w + 1)));
+  const steps = Math.max(16, Math.round(durationMs / 4));
 
-  // Perpendicular unit vector for subtle physiological arc (asymmetrical bow)
+  // Perpendicular unit vector for subtle physiological arc + 8-14 Hz micro-tremor
   const ux = totalDx / dist;
   const uy = totalDy / dist;
   const px = -uy;
   const py = ux;
-  const arcAmp = Math.min(18, Math.max(-18, ((dist % 17) - 8) * 0.65 + (dist > 160 ? 5 : 2)));
+  const arcSign = (Math.abs(totalDx + totalDy) % 2 === 0) ? 1 : -1;
+  const arcAmp = arcSign * clamp(dist * 0.045, 5, 18);
+  const tremorAmp = dist >= 25 ? 0.85 : 0;
+  const tremorFreqHz = 10.5;
+  const tremorPhase = ((Math.abs(totalDx * 7 + totalDy * 13) % 360) * Math.PI) / 180;
 
   const out = [];
   let accX = 0;
@@ -664,13 +2127,18 @@ export function generateSigmaLognormalSteps(startX, startY, endX, endY, targetWi
 
   for (let i = 1; i <= steps; i += 1) {
     const u = i / steps;
-    // Asymmetric lognormal-like progress warp: slightly faster acceleration, longer deceleration tail
-    const warped = Math.pow(u, 0.88);
-    const s = 10 * Math.pow(warped, 3) - 15 * Math.pow(warped, 4) + 6 * Math.pow(warped, 5);
-    const bow = Math.sin(Math.PI * u) * arcAmp;
+    // Asymmetric Sigma-Lognormal-like warp: smooth ramp, early peak (~0.38-0.42), longer deceleration tail
+    const warped = Math.pow(u, 0.80);
+    const s = i === steps
+      ? 1
+      : 10 * Math.pow(warped, 3) - 15 * Math.pow(warped, 4) + 6 * Math.pow(warped, 5);
+    const env = Math.sin(Math.PI * u);
+    const tSec = i * 0.004;
+    const tremor = i === steps ? 0 : Math.sin(2 * Math.PI * tremorFreqHz * tSec + tremorPhase) * tremorAmp * env;
+    const lateral = i === steps ? 0 : env * arcAmp + tremor;
 
-    const targetX = totalDx * s + px * bow;
-    const targetY = totalDy * s + py * bow;
+    const targetX = totalDx * s + px * lateral;
+    const targetY = totalDy * s + py * lateral;
 
     const ix = i === steps ? totalDx - accX : Math.round(targetX - accX);
     const iy = i === steps ? totalDy - accY : Math.round(targetY - accY);
@@ -690,17 +2158,20 @@ export function generateSigmaLognormalSteps(startX, startY, endX, endY, targetWi
 export function formatMarkdownTable(results) {
   const headers = [
     "Arm",
-    "Target Verified",
+    "Verified",
+    "Score",
+    "Δ Base",
     "mv.mz",
-    "coN (mean/max)",
-    "dv.ci (mean/std ms)",
-    "prN (kalman)",
-    "pressure===0.5",
-    "pd.mv",
-    "nocode",
-    "itNoKey",
+    "coN",
+    "dv.ci (ms)",
+    "prN",
+    "velPeak",
+    "pathEff",
+    "tremor(8-14Hz)",
+    "key(hold/H)",
+    "scroll",
     "cdp.rt",
-    "domTiming (ms)",
+    "domTiming",
     "fl",
   ];
 
@@ -709,7 +2180,7 @@ export function formatMarkdownTable(results) {
       return [
         r.label,
         `ERR: ${r.error}`,
-        "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-",
+        "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-", "-",
       ];
     }
     const m = r.metrics;
@@ -717,19 +2188,41 @@ export function formatMarkdownTable(results) {
       m.buttonClicks >= 1 && m.inputValue === TEST_PHRASE && m.scrollTop > 0
         ? "PASS"
         : `PARTIAL(btn=${m.buttonClicks},in=${JSON.stringify(m.inputValue)},scr=${Math.round(m.scrollTop)})`;
+    const score = m.humanLikeness ? `${m.humanLikeness.score}/100 (${m.humanLikeness.grade})` : "-";
+    const delta = r.baselineComparison
+      ? `${r.baselineComparison.scoreDelta >= 0 ? "+" : ""}${r.baselineComparison.scoreDelta}`
+      : "-";
+    const vel = m.velocityProfile
+      ? `${m.velocityProfile.peakVelocityTimeRatio}${m.velocityProfile.anomaly ? " !" : ""}`
+      : "-";
+    const path = m.pathGeometry
+      ? `${m.pathGeometry.straightnessEfficiency} (H=${m.pathGeometry.curvatureEntropy})`
+      : "-";
+    const tremor = m.tremorBand
+      ? `${m.tremorBand.tremorEnergyRatio} (${m.tremorBand.dominantFreqHz}Hz)`
+      : "-";
+    const keyDyn = m.keystrokeDynamics
+      ? `${m.keystrokeDynamics.holdMeanMs}±${m.keystrokeDynamics.holdStdMs}ms / H=${m.keystrokeDynamics.ikiEntropyBits}`
+      : "-";
+    const scroll = m.scrollDynamics
+      ? `det=${m.scrollDynamics.discreteDetentRatio} n=${m.scrollDynamics.wheelCount}${m.scrollDynamics.anomaly ? " !" : ""}`
+      : "-";
     return [
       r.label,
       verified,
-      `${m.mvMz.mvMzCount}/${m.mvMz.totalClicks} (${m.mvMz.mvMzRatio})`,
+      score,
+      delta,
+      `${m.mvMz.mvMzCount}/${m.mvMz.totalClicks}`,
       `${m.cadence.coN.mean}/${m.cadence.coN.max}`,
       `${m.cadence.dvCi.meanDtMs}/${m.cadence.dvCi.stdDtMs}${m.cadence.dvCi.anomaly ? " !" : ""}`,
-      `${m.kalman.prN} (max=${m.kalman.maxInnovationPx}px${m.kalman.prNAnomaly ? " !" : ""})`,
-      `${m.pressure.pointerDownHalfCount}/${m.pressure.pointerDownCount} (${m.pressure.pointerDownHalfRatio})`,
-      `${m.pdMv.pdMvViolations}/${m.pdMv.pointerDownCount}`,
-      `${m.keyboard.nocodeCount}/${m.keyboard.keyEventCount}`,
-      `${m.keyboard.itNoKeyCount}/${m.keyboard.inputEventCount}`,
+      `${m.kalman.prN}${m.kalman.prNAnomaly ? " !" : ""}`,
+      vel,
+      path,
+      tremor,
+      keyDyn,
+      scroll,
       m.cdpRt.detected ? "DETECTED" : "clean",
-      `${m.domTimingMs} (${m.domTimingRatio}x)`,
+      `${m.domTimingMs}ms (${m.domTimingRatio}x)`,
       `[${m.fl.join(",")}]`,
     ];
   });
@@ -739,6 +2232,31 @@ export function formatMarkdownTable(results) {
   return [fmtRow(headers), fmtRow(sep), ...rows.map(fmtRow)].join("\n");
 }
 
+export function formatRedFlagBreakdown(results) {
+  const lines = [];
+  for (const r of results) {
+    if (r.error) {
+      lines.push(`- **${r.label}**: ERROR (${r.error})`);
+      continue;
+    }
+    const hl = r.metrics?.humanLikeness;
+    const cmp = r.baselineComparison;
+    const scoreStr = hl ? `${hl.score}/100 [${hl.grade}]` : "n/a";
+    const deltaStr = cmp
+      ? ` (Δ vs ${cmp.baselineArm}: ${cmp.scoreDelta >= 0 ? "+" : ""}${cmp.scoreDelta} pts, +${cmp.extraRedFlagCount} extra flags)`
+      : "";
+    if (!hl || hl.redFlags.length === 0) {
+      lines.push(`- **${r.label}** — **${scoreStr}**${deltaStr}: 0 red flags (clean across all behavioral & runtime detectors).`);
+    } else {
+      const flagList = hl.redFlags
+        .map((f) => `\`[${f.severity}] ${f.code}\` (${f.detail})`)
+        .join("; ");
+      lines.push(`- **${r.label}** — **${scoreStr}**${deltaStr}: ${hl.redFlags.length} red flag(s): ${flagList}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 export function buildRecommendation(results) {
   const byId = Object.fromEntries(results.map((r) => [r.arm, r]));
   const lines = [];
@@ -746,45 +2264,51 @@ export function buildRecommendation(results) {
   const a2 = byId.stealth_motion?.metrics;
   const b = byId.raw_cdp_input?.metrics;
   const c = byId.zero_cdp_win32?.metrics;
+  const d = byId.launcher_os_input?.metrics;
 
   if (a1) {
     lines.push(
-      `- **A1 (runner_bug)** exposes the pre-fix \`runner.rs\` defect: repeated \`Motion.createPointer(x,y)\` teleports yield \`mv.mz=${a1.mvMz.mvMzCount}/${a1.mvMz.totalClicks}\`, \`pd.mv=${a1.pdMv.pdMvViolations}\`, \`fl=[${a1.fl.join(",")}]\`.`,
+      `- **A1 (runner_bug)** exposes the pre-fix \`runner.rs\` defect: repeated \`Motion.createPointer(x,y)\` teleports yield \`score=${a1.humanLikeness?.score}/100\`, \`mv.mz=${a1.mvMz.mvMzCount}/${a1.mvMz.totalClicks}\`, \`pd.mv=${a1.pdMv.pdMvViolations}\`, \`fl=[${a1.fl.join(",")}]\`.`,
     );
   }
   if (a2) {
     lines.push(
-      `- **A2 (stealth_motion)** keeps \`cdp.rt=${a2.cdpRt.detected ? "DETECTED" : "clean"}\` and \`domTiming=${a2.domTimingMs}ms (${a2.domTimingRatio}x)\` via \`StealthCdp\` + single off-target \`createPointer\`, giving \`mv.mz=${a2.mvMz.mvMzCount}/${a2.mvMz.totalClicks}\`, \`pd.mv=${a2.pdMv.pdMvViolations}\`, \`fl=[${a2.fl.join(",")}]\`.`,
+      `- **A2 (stealth_motion)** keeps \`cdp.rt=${a2.cdpRt.detected ? "DETECTED" : "clean"}\` and \`domTiming=${a2.domTimingMs}ms (${a2.domTimingRatio}x)\` via \`StealthCdp\` + single off-target \`createPointer\`, giving \`score=${a2.humanLikeness?.score}/100\`, \`mv.mz=${a2.mvMz.mvMzCount}/${a2.mvMz.totalClicks}\`, \`velPeak=${a2.velocityProfile?.peakVelocityTimeRatio}\`, \`pathEff=${a2.pathGeometry?.straightnessEfficiency}\`, \`fl=[${a2.fl.join(",")}]\`.`,
     );
   }
   if (b) {
     lines.push(
-      `- **B (raw_cdp_input)** uses raw \`Input.dispatch*\`: \`mv.mz=${b.mvMz.mvMzCount}/${b.mvMz.totalClicks}\`, \`pd.mv=${b.pdMv.pdMvViolations}\`, \`nocode=${b.keyboard.nocodeCount}\`, \`fl=[${b.fl.join(",")}]\`.`,
+      `- **B (raw_cdp_input)** uses raw \`Input.dispatch*\`: \`score=${b.humanLikeness?.score}/100\`, \`mv.mz=${b.mvMz.mvMzCount}/${b.mvMz.totalClicks}\`, \`pd.mv=${b.pdMv.pdMvViolations}\`, \`nocode=${b.keyboard.nocodeCount}\`, \`ikiH=${b.keystrokeDynamics?.ikiEntropyBits}\`, \`fl=[${b.fl.join(",")}]\`.`,
     );
   }
   if (c) {
     lines.push(
-      `- **C (zero_cdp_win32)** eliminates CDP entirely (\`--remote-debugging-port\` and \`--shardx-automation\` omitted): \`cdp.rt=${c.cdpRt.detected ? "DETECTED" : "clean"}\`, \`domTiming=${c.domTimingMs}ms (${c.domTimingRatio}x)\`, \`mv.mz=${c.mvMz.mvMzCount}/${c.mvMz.totalClicks}\`, \`coN.mean=${c.cadence.coN.mean}\`, \`nocode=${c.keyboard.nocodeCount}\`, \`fl=[${c.fl.join(",")}]\`.`,
+      `- **C (zero_cdp_win32)** eliminates CDP entirely (\`--remote-debugging-port\` and \`--shardx-automation\` omitted): \`score=${c.humanLikeness?.score}/100\`, \`cdp.rt=${c.cdpRt.detected ? "DETECTED" : "clean"}\`, \`domTiming=${c.domTimingMs}ms (${c.domTimingRatio}x)\`, \`mv.mz=${c.mvMz.mvMzCount}/${c.mvMz.totalClicks}\`, \`velPeak=${c.velocityProfile?.peakVelocityTimeRatio}\`, \`pathEff=${c.pathGeometry?.straightnessEfficiency}\`, \`tremor=${c.tremorBand?.tremorEnergyRatio}\`, \`fl=[${c.fl.join(",")}]\`.`,
+    );
+  }
+  if (d) {
+    lines.push(
+      `- **D (launcher_os_input)** drives the live Launcher Rust \`os_input\` HTTP API (\`/profiles/:id/input/*\`): \`score=${d.humanLikeness?.score}/100\`, \`cdp.rt=${d.cdpRt.detected ? "DETECTED" : "clean"}\`, \`mv.mz=${d.mvMz.mvMzCount}/${d.mvMz.totalClicks}\`, \`velPeak=${d.velocityProfile?.peakVelocityTimeRatio}\`, \`pathEff=${d.pathGeometry?.straightnessEfficiency}\`, \`tremor=${d.tremorBand?.tremorEnergyRatio}\`, \`fl=[${d.fl.join(",")}]\`.`,
     );
   }
 
-  // Pick empirically lowest-leak ShardX arm (lowest anomaly count fl[2], tie-breaker clean cdp.rt, lowest domTimingRatio, highest coN.mean)
-  const shardArms = [byId.zero_cdp_win32, byId.stealth_motion, byId.raw_cdp_input, byId.runner_bug]
+  // Pick empirically highest human-likeness ShardX arm (tie-breaker lowest fl[2], clean cdp.rt, lowest domTimingRatio)
+  const shardArms = [byId.launcher_os_input, byId.zero_cdp_win32, byId.stealth_motion, byId.raw_cdp_input, byId.runner_bug]
     .filter((r) => r && !r.error && r.metrics);
   shardArms.sort((x, y) => {
+    const sx = (y.metrics.humanLikeness?.score ?? 0) - (x.metrics.humanLikeness?.score ?? 0);
+    if (Math.abs(sx) > 0.5) return sx;
     const ax = x.metrics.fl[2] - y.metrics.fl[2];
     if (ax !== 0) return ax;
     const cx = x.metrics.fl[1] - y.metrics.fl[1];
     if (cx !== 0) return cx;
-    const dx = x.metrics.domTimingRatio - y.metrics.domTimingRatio;
-    if (Math.abs(dx) > 0.05) return dx;
-    return y.metrics.cadence.coN.mean - x.metrics.cadence.coN.mean;
+    return x.metrics.domTimingRatio - y.metrics.domTimingRatio;
   });
 
   if (shardArms.length > 0) {
     const best = shardArms[0];
     lines.push(
-      `- **Recommendation**: Adopt **${best.label}** as primary desktop interactive driver (\`fl=[${best.metrics.fl.join(",")}]\`) — Tier 1 (\`os_input\` Win32 250 Hz relative \`SendInput\` + \`KEYEVENTF_SCANCODE\`) for zero-CDP Windows desktop sessions, paired with **A2 (stealth_motion)** for headless / cross-OS / background CDP sessions and Tier 2 (\`sync_bus\` v2) for zero-CDP DOM/navigation orchestration.`,
+      `- **Recommendation**: Adopt **${best.label}** as primary desktop interactive driver (\`score=${best.metrics.humanLikeness?.score}/100\`, \`fl=[${best.metrics.fl.join(",")}]\`) — Tier 1 (\`os_input\` Win32 250 Hz relative \`SendInput\` + \`KEYEVENTF_SCANCODE\`) for zero-CDP Windows desktop sessions, paired with **A2 (stealth_motion)** for headless / cross-OS / background CDP sessions and Tier 2 (\`sync_bus\` v2) for zero-CDP DOM/navigation orchestration.`,
     );
   }
   return lines.join("\n");
@@ -919,6 +2443,8 @@ function buildTestHtml(runId) {
         t: e.timeStamp,
         x: e.clientX,
         y: e.clientY,
+        movementX: typeof e.movementX === "number" ? e.movementX : 0,
+        movementY: typeof e.movementY === "number" ? e.movementY : 0,
         targetId: targetIdOf(e.target),
         isTrusted: e.isTrusted,
       };
@@ -929,6 +2455,13 @@ function buildTestHtml(runId) {
         if (type === "pointermove" && typeof e.getCoalescedEvents === "function") {
           const coal = e.getCoalescedEvents();
           rec.coalescedCount = coal.length;
+          if (coal.length > 0) {
+            rec.coalesced = coal.map((c) => ({
+              t: Math.round(c.timeStamp * 100) / 100,
+              x: Math.round(c.clientX * 100) / 100,
+              y: Math.round(c.clientY * 100) / 100,
+            }));
+          }
         }
       }
       events.push(rec);
@@ -962,7 +2495,7 @@ function buildTestHtml(runId) {
     });
   }, { capture: true, passive: true });
 
-  scr.addEventListener("wheel", (e) => {
+  document.addEventListener("wheel", (e) => {
     events.push({
       type: "wheel",
       t: e.timeStamp,
@@ -972,7 +2505,7 @@ function buildTestHtml(runId) {
       deltaY: e.deltaY,
       deltaMode: e.deltaMode,
       isTrusted: e.isTrusted,
-      targetId: "scroller",
+      targetId: targetIdOf(e.target),
     });
   }, { capture: true, passive: true });
 
@@ -1117,7 +2650,13 @@ function startLocalhostServer() {
         server,
         baseUrl: `http://127.0.0.1:${addr.port}`,
         getRun,
-        close: () => new Promise((r) => server.close(() => r())),
+        close: () =>
+          new Promise((r) => {
+            if (typeof server.closeAllConnections === "function") {
+              server.closeAllConnections();
+            }
+            server.close(() => r());
+          }),
       });
     });
   });
@@ -1292,25 +2831,36 @@ public static class Win32Driver {
     }
 
     public static int[] MoveClosedLoop(int targetX, int targetY, int[] dxs, int[] dys, int intervalMs) {
+        int n = dxs.Length;
+        int[] remX = new int[n];
+        int[] remY = new int[n];
+        int sx = 0, sy = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            sx += dxs[i];
+            sy += dys[i];
+            remX[i] = sx;
+            remY[i] = sy;
+        }
+
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        for (int i = 0; i < dxs.Length; i++) {
+        for (int i = 0; i < n; i++) {
             int stepDx = dxs[i];
             int stepDy = dys[i];
-            // Smooth closed-loop drift feedback across the second half of the trajectory
-            if (i > dxs.Length / 2) {
+            // Damped proportional closed-loop drift correction (mirrors os_input/win32.rs::damped_drift_step)
+            if (n >= 6 && i >= n / 3) {
                 POINT cur;
                 GetCursorPos(out cur);
-                int remSteps = dxs.Length - i;
-                int plannedRemX = 0, plannedRemY = 0;
-                for (int j = i; j < dxs.Length; j++) {
-                    plannedRemX += dxs[j];
-                    plannedRemY += dys[j];
-                }
-                int driftX = (targetX - cur.X) - plannedRemX;
-                int driftY = (targetY - cur.Y) - plannedRemY;
-                stepDx += (int)Math.Round((double)driftX / Math.Max(2, remSteps));
-                stepDy += (int)Math.Round((double)driftY / Math.Max(2, remSteps));
+                int remSteps = Math.Max(1, n - i);
+                int driftX = (targetX - cur.X) - remX[i];
+                int driftY = (targetY - cur.Y) - remY[i];
+                double divisor = Math.Min(4.0, (double)remSteps);
+                int corrX = Math.Max(-4, Math.Min(4, (int)Math.Round(driftX * 0.35 / divisor)));
+                int corrY = Math.Max(-4, Math.Min(4, (int)Math.Round(driftY * 0.35 / divisor)));
+                stepDx += corrX;
+                stepDy += corrY;
             }
+            stepDx = Math.Max(-24, Math.Min(24, stepDx));
+            stepDy = Math.Max(-24, Math.Min(24, stepDy));
             SendMouseMoveRel(stepDx, stepDy);
             long nextMs = (long)(i + 1) * intervalMs;
             while (sw.ElapsedMilliseconds < nextMs) {
@@ -1319,17 +2869,17 @@ public static class Win32Driver {
                 else Thread.SpinWait(50);
             }
         }
-        // Gentle closed-loop micro-settle if mouse acceleration left >1px residual
-        for (int k = 0; k < 6; k++) {
+        // Damped micro-settle if mouse acceleration left >1px residual (<= 5px per 4ms tick)
+        for (int k = 0; k < 10; k++) {
             POINT cur;
             GetCursorPos(out cur);
             int errX = targetX - cur.X;
             int errY = targetY - cur.Y;
             if (Math.Abs(errX) <= 1 && Math.Abs(errY) <= 1) break;
-            int mx = Math.Max(-8, Math.Min(8, (int)Math.Round(errX * 0.55)));
-            int my = Math.Max(-8, Math.Min(8, (int)Math.Round(errY * 0.55)));
-            if (mx == 0 && errX != 0) mx = Math.Sign(errX);
-            if (my == 0 && errY != 0) my = Math.Sign(errY);
+            int mx = Math.Max(-5, Math.Min(5, (int)Math.Round(errX * 0.35)));
+            int my = Math.Max(-5, Math.Min(5, (int)Math.Round(errY * 0.35)));
+            if (mx == 0 && Math.Abs(errX) > 1) mx = Math.Sign(errX);
+            if (my == 0 && Math.Abs(errY) > 1) my = Math.Sign(errY);
             SendMouseMoveRel(mx, my);
             Thread.Sleep(4);
         }
@@ -1350,14 +2900,20 @@ public static class Win32Driver {
         SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
     }
 
-    public static void WheelTicks(int ticks, int deltaPerTick) {
+    public static void WheelTicks(int ticks, int deltaPerTick, int[] delaysMs) {
+        int[] fallbackDelays = new int[] { 46, 73, 52, 91, 61, 84 };
         for (int i = 0; i < ticks; i++) {
             INPUT[] w = new INPUT[1];
             w[0].type = INPUT_MOUSE;
             w[0].U.mi.dwFlags = MOUSEEVENTF_WHEEL;
             w[0].U.mi.mouseData = unchecked((uint)deltaPerTick);
             SendInput(1, w, Marshal.SizeOf(typeof(INPUT)));
-            Thread.Sleep(42);
+            if (i + 1 < ticks) {
+                int pause = (delaysMs != null && i < delaysMs.Length && delaysMs[i] > 0)
+                    ? delaysMs[i]
+                    : fallbackDelays[i % fallbackDelays.Length];
+                Thread.Sleep(pause);
+            }
         }
     }
 
@@ -1379,6 +2935,8 @@ public static class Win32Driver {
 
     public static void TypeText(string text) {
         ushort shiftScan = (ushort)MapVirtualKeyW(0x10, MAPVK_VK_TO_VSC);
+        int[] holdProfile = new int[] { 68, 84, 59, 96, 73, 112, 64, 91, 77, 105, 62, 88 };
+        int[] flightProfile = new int[] { 54, 79, 46, 118, 63, 148, 51, 89, 71, 134, 58, 95 };
         for (int i = 0; i < text.Length; i++) {
             char ch = text[i];
             short vkInfo = VkKeyScanW(ch);
@@ -1389,16 +2947,20 @@ public static class Win32Driver {
             bool ext = IsExtendedVk(vk);
             if (needShift) {
                 SendScanKey(shiftScan, false, false);
-                Thread.Sleep(18);
+                Thread.Sleep(20 + (i % 9));
             }
             SendScanKey(scan, ext, false);
-            Thread.Sleep(48 + ((i * 13) % 24));
+            int holdMs = holdProfile[i % holdProfile.Length] + ((ch * 7 + i * 5) % 15);
+            Thread.Sleep(holdMs);
             SendScanKey(scan, ext, true);
             if (needShift) {
-                Thread.Sleep(16);
+                Thread.Sleep(15 + (i % 7));
                 SendScanKey(shiftScan, false, true);
             }
-            Thread.Sleep(38 + ((i * 19) % 35));
+            if (i + 1 < text.Length) {
+                int flightMs = flightProfile[i % flightProfile.Length] + (ch == ' ' ? 38 : 0);
+                Thread.Sleep(flightMs);
+            }
         }
     }
 }
@@ -1449,13 +3011,15 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
                 [Console]::Out.WriteLine('{"ok":true}')
             }
             "wheel" {
-                [Win32Driver]::WheelTicks([int]$cmd.ticks, [int]$cmd.delta)
+                $delays = if ($cmd.PSObject.Properties.Name -contains "delaysMs" -and $cmd.delaysMs) { [int[]]$cmd.delaysMs } else { $null }
+                [Win32Driver]::WheelTicks([int]$cmd.ticks, [int]$cmd.delta, $delays)
                 [Console]::Out.WriteLine('{"ok":true}')
             }
             "quit" {
                 [Win32Driver]::Shutdown()
                 [Console]::Out.WriteLine('{"ok":true}')
-                break
+                [Console]::Out.Flush()
+                exit 0
             }
             default {
                 throw "Unknown op: $($cmd.op)"
@@ -1539,8 +3103,13 @@ class Win32Worker {
 
   async close() {
     if (this.closed) return;
-    try { await this.call({ op: "quit" }); } catch {}
-    try { this.proc.kill(); } catch {}
+    try {
+      await Promise.race([this.call({ op: "quit" }), sleep(1500)]);
+    } catch {}
+    try { this.proc.stdin?.end(); } catch {}
+    if (this.proc?.pid) killProcessTree(this.proc.pid);
+    try { this.proc.kill("SIGKILL"); } catch {}
+    this.closed = true;
   }
 }
 
@@ -1783,10 +3352,15 @@ async function runWin32Arm({ arm, label, binPath, isShardX, urlBase, serverCtx, 
       y: Math.round(viewportTop + cssY * scaleY),
     });
 
-    // Ensure starting cursor is off-target (>= 40px from #btn)
+    // Ensure starting cursor is inside the viewport and off-target (>= 50px from #btn)
     const btnScreen = toScreen(coords.targets.btn.cx, coords.targets.btn.cy);
     let cur = await win32.call({ op: "cursor" });
-    if (Math.hypot(btnScreen.x - cur.x, btnScreen.y - cur.y) < 50) {
+    const inViewport =
+      cur.x >= viewportLeft + 10 &&
+      cur.x <= viewportLeft + coords.innerWidth * scaleX - 10 &&
+      cur.y >= viewportTop + 10 &&
+      cur.y <= viewportTop + coords.innerHeight * scaleY - 10;
+    if (!inViewport || Math.hypot(btnScreen.x - cur.x, btnScreen.y - cur.y) < 50) {
       const off = offTargetOrigin(coords);
       const offScreen = toScreen(off.ox, off.oy);
       const initSteps = generateSigmaLognormalSteps(cur.x, cur.y, offScreen.x, offScreen.y, 80);
@@ -1799,6 +3373,7 @@ async function runWin32Arm({ arm, label, binPath, isShardX, urlBase, serverCtx, 
           dys: initSteps.map((s) => s.dy),
           intervalMs: 4,
         });
+        await sleep(100);
       }
     }
 
@@ -1830,10 +3405,10 @@ async function runWin32Arm({ arm, label, binPath, isShardX, urlBase, serverCtx, 
     await win32.call({ op: "type", text: TEST_PHRASE });
     await sleep(90);
 
-    // 3. Move + Wheel #scroller (discrete +-120 ticks)
+    // 3. Move + Wheel #scroller (discrete +-120 ticks with non-uniform human cadence)
     await moveToCss(coords.targets.scroller);
     await sleep(50);
-    await win32.call({ op: "wheel", ticks: 2, delta: -120 });
+    await win32.call({ op: "wheel", ticks: 4, delta: -120, delaysMs: [52, 81, 46, 94] });
 
     await sleep(220);
     runState.resolveDone();
@@ -1914,16 +3489,212 @@ async function driveArmB(cdp, coords) {
 }
 
 // ---------------------------------------------------------------------------
+// Arm D: Live Launcher HTTP API (`os_input` engine over localhost HTTP)
+// ---------------------------------------------------------------------------
+
+/**
+ * Create a lightweight HTTP client for the ShardBrowser Launcher local API
+ * (`GET /profiles/:id/control`, `POST /profiles/:id/input/{move,click,type,key,scroll}`,
+ * `POST /profiles/:id/bus/rpc`, `POST /profiles/:id/start`).
+ *
+ * @param {{ apiUrl: string, apiToken?: string, fetchImpl?: typeof fetch }} opts
+ */
+export function createLauncherApiClient({ apiUrl, apiToken = "", fetchImpl = fetch }) {
+  const base = String(apiUrl || "").replace(/\/+$/, "");
+  if (!base) throw new Error("createLauncherApiClient requires a non-empty apiUrl");
+
+  const request = async (method, path, body) => {
+    const headers = { accept: "application/json" };
+    if (apiToken) headers.authorization = `Bearer ${apiToken}`;
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["content-type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    const res = await fetchImpl(`${base}${path}`, init);
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = text;
+    }
+    if (!res.ok) {
+      const detail =
+        typeof parsed === "object" && parsed !== null
+          ? parsed?.error?.message || parsed?.error || JSON.stringify(parsed)
+          : String(parsed || res.statusText);
+      throw new Error(`Launcher API ${method} ${path} failed (${res.status}): ${detail}`);
+    }
+    return parsed;
+  };
+
+  const enc = (id) => encodeURIComponent(id);
+  return {
+    baseUrl: base,
+    getControl: (profileId) => request("GET", `/profiles/${enc(profileId)}/control`),
+    startProfile: (profileId, body = {}) => request("POST", `/profiles/${enc(profileId)}/start`, body),
+    busRpc: (profileId, body) => request("POST", `/profiles/${enc(profileId)}/bus/rpc`, body),
+    inputMove: (profileId, body) => request("POST", `/profiles/${enc(profileId)}/input/move`, body),
+    inputClick: (profileId, body) => request("POST", `/profiles/${enc(profileId)}/input/click`, body),
+    inputType: (profileId, body) => request("POST", `/profiles/${enc(profileId)}/input/type`, body),
+    inputKey: (profileId, body) => request("POST", `/profiles/${enc(profileId)}/input/key`, body),
+    inputScroll: (profileId, body) => request("POST", `/profiles/${enc(profileId)}/input/scroll`, body),
+  };
+}
+
+/**
+ * Drive the localhost bakeoff trap page exclusively through the Launcher
+ * HTTP API `/profiles/:id/input/{move,click,type,scroll}` endpoints.
+ */
+export async function driveLauncherOsInput(client, profileId, coords, opts = {}) {
+  const pause = opts.sleepFn ?? sleep;
+  const dpr = Number(coords?.devicePixelRatio) > 0 ? Number(coords.devicePixelRatio) : 1;
+  const viewport_offset_x = Number.isFinite(opts.viewportOffsetX)
+    ? opts.viewportOffsetX
+    : Math.max(0, Math.round(((coords?.outerWidth || coords?.innerWidth || 0) - (coords?.innerWidth || 0)) / 2)) * dpr;
+  const viewport_offset_y = Number.isFinite(opts.viewportOffsetY)
+    ? opts.viewportOffsetY
+    : Math.max(0, Math.round((coords?.outerHeight || coords?.innerHeight || 0) - (coords?.innerHeight || 0))) * dpr;
+  const geom = { viewport_offset_x, viewport_offset_y, dpr };
+
+  // 0. Start off-target so the first click glides over a genuine trajectory
+  const { ox, oy } = offTargetOrigin(coords);
+  await client.inputMove(profileId, { x: ox, y: oy, target_width: 80, ...geom });
+  await pause(45);
+
+  // 1. Move + Click #btn
+  const btn = coords.targets.btn;
+  await client.inputMove(profileId, { x: btn.cx, y: btn.cy, target_width: btn.width, ...geom });
+  await client.inputClick(profileId, {
+    x: btn.cx,
+    y: btn.cy,
+    button: "left",
+    click_count: 1,
+    target_width: btn.width,
+    ...geom,
+  });
+  await pause(90);
+
+  // 2. Move + Click #input + Type phrase
+  const inp = coords.targets.input;
+  await client.inputMove(profileId, { x: inp.cx, y: inp.cy, target_width: inp.width, ...geom });
+  await client.inputClick(profileId, {
+    x: inp.cx,
+    y: inp.cy,
+    button: "left",
+    click_count: 1,
+    target_width: inp.width,
+    ...geom,
+  });
+  await pause(80);
+  await client.inputType(profileId, { text: TEST_PHRASE });
+  await pause(90);
+
+  // 3. Move to #scroller + 4 discrete single-detent scroll ticks with varied cadence
+  const scr = coords.targets.scroller;
+  await client.inputMove(profileId, { x: scr.cx, y: scr.cy, target_width: scr.width, ...geom });
+  await pause(55);
+  const wheelDelays = [52, 79, 47];
+  for (let i = 0; i < 4; i += 1) {
+    await client.inputScroll(profileId, {
+      x: scr.cx,
+      y: scr.cy,
+      dx: 0,
+      dy: 120,
+      ...geom,
+    });
+    if (i < wheelDelays.length) await pause(wheelDelays[i]);
+  }
+}
+
+async function runLauncherOsInputArm({ apiUrl, apiToken, profileId, urlBase, serverCtx }) {
+  if (!apiUrl || !profileId) {
+    throw new Error(
+      "missing_launcher_api_config (pass --api-url, --api-token, --profile-id or set SHARDX_API_URL, SHARDX_API_TOKEN, SHARDX_PROFILE_ID)",
+    );
+  }
+  const client = createLauncherApiClient({ apiUrl, apiToken });
+  const runId = `launcher_os_input-${Date.now()}`;
+  const runState = serverCtx.getRun(runId);
+  const targetUrl = `${urlBase}/?run=${encodeURIComponent(runId)}`;
+
+  let control = await client.getControl(profileId);
+  if (!control?.running) {
+    await client.startProfile(profileId, { zero_cdp: true, control_mode: "os_input" });
+    await sleep(1200);
+    control = await client.getControl(profileId);
+  }
+  if (control?.os_input_available === false) {
+    throw new Error(`os_input unavailable on Launcher host (backend=${control?.os_input_backend ?? "unknown"})`);
+  }
+
+  // Navigate to localhost trap page via Zero-CDP Bus v2 first, else StealthCdp one-shot, else OS address bar
+  if (control?.bus_rpc_v2) {
+    await client.busRpc(profileId, {
+      method: "nav.goto",
+      params: { url: targetUrl },
+      timeout_ms: 15000,
+    });
+  } else if (control?.cdp_ws_url) {
+    const { StealthCdp } = await loadNodeSdk();
+    const cdp = await StealthCdp.connect(control.cdp_ws_url, { timeoutMs: 15000 });
+    try {
+      await cdp.navigate(targetUrl);
+    } finally {
+      try { await cdp.close(); } catch {}
+    }
+  } else {
+    await client.inputKey(profileId, { key: "l", modifiers: ["Control"] });
+    await sleep(90);
+    await client.inputType(profileId, { text: targetUrl });
+    await sleep(60);
+    await client.inputKey(profileId, { key: "Enter", modifiers: [] });
+  }
+
+  const coords = await Promise.race([
+    runState.coordsPromise,
+    sleep(20000).then(() => { throw new Error("launcher_os_input: timed out waiting for /coords"); }),
+  ]);
+
+  await driveLauncherOsInput(client, profileId, coords);
+  await sleep(220);
+  runState.resolveDone();
+
+  const report = await Promise.race([
+    runState.reportPromise,
+    sleep(10000).then(() => { throw new Error("launcher_os_input: timed out waiting for /report"); }),
+  ]);
+  return {
+    arm: "launcher_os_input",
+    label: "D: launcher_os_input",
+    report,
+    controlInfo: control,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // CLI Runner
 // ---------------------------------------------------------------------------
 
-function parseArgs(argv) {
+function normalizeArmToken(tok) {
+  const s = String(tok || "").trim().toLowerCase();
+  if (s === "d" || s === "os_input" || s === "launcher-os-input" || s === "launcher_os_input") {
+    return "launcher_os_input";
+  }
+  return s;
+}
+
+export function parseArgs(argv) {
   const opts = {
     help: false,
     shardx: DEFAULT_SHARDX_BIN,
     stockChrome: DEFAULT_STOCK_CHROME_BIN,
     jsonOut: null,
     arms: ["stock", "a1", "a2", "b", "c"],
+    apiUrl: process.env.SHARDX_API_URL || "",
+    apiToken: process.env.SHARDX_API_TOKEN || "",
+    profileId: process.env.SHARDX_PROFILE_ID || "",
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -1931,8 +3702,11 @@ function parseArgs(argv) {
     else if (a === "--shardx" && argv[i + 1]) opts.shardx = argv[++i];
     else if (a === "--stock-chrome" && argv[i + 1]) opts.stockChrome = argv[++i];
     else if (a === "--json" && argv[i + 1]) opts.jsonOut = argv[++i];
+    else if (a === "--api-url" && argv[i + 1]) opts.apiUrl = argv[++i];
+    else if (a === "--api-token" && argv[i + 1]) opts.apiToken = argv[++i];
+    else if (a === "--profile-id" && argv[i + 1]) opts.profileId = argv[++i];
     else if (a === "--arms" && argv[i + 1]) {
-      opts.arms = argv[++i].split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+      opts.arms = argv[++i].split(",").map(normalizeArmToken).filter(Boolean);
     }
   }
   return opts;
@@ -1942,9 +3716,12 @@ function printHelp() {
   console.log(`Usage: node scripts/control-bakeoff.mjs [options]
 
 Options:
-  --shardx <path>        Path to ShardX binary (default: SHARDX_BIN or installed ShardX)
-  --stock-chrome <path>  Path to Stock Chrome binary (default: STOCK_CHROME_BIN or installed Chrome)
-  --arms <list>          Comma-separated arms: stock,a1,a2,b,c (default: all)
+  --shardx <path>        Path to ShardX binary (default: SHARDX_BIN or auto-discovered)
+  --stock-chrome <path>  Path to Stock Chrome binary (default: STOCK_CHROME_BIN or auto-discovered)
+  --arms <list>          Comma-separated arms: stock,a1,a2,b,c,launcher_os_input (default: stock,a1,a2,b,c)
+  --api-url <url>        Launcher HTTP API base URL for launcher_os_input (or SHARDX_API_URL)
+  --api-token <token>    Launcher Bearer JWT token for launcher_os_input (or SHARDX_API_TOKEN)
+  --profile-id <id>      Launcher profile ID for launcher_os_input (or SHARDX_PROFILE_ID)
   --json <out.json>      Write structured JSON report to <out.json>
   -h, --help             Show this help message
 `);
@@ -1995,6 +3772,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
       key: "stock",
       arm: "stock_chrome",
       label: "Stock Chrome (Win32)",
+      requiresBinary: "stock",
       run: () => runWin32Arm({
         arm: "stock_chrome",
         label: "Stock Chrome (Win32)",
@@ -2011,6 +3789,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
       key: "a1",
       arm: "runner_bug",
       label: "A1: runner_bug",
+      requiresBinary: "shardx",
       run: () => runCdpArm({
         arm: "runner_bug",
         label: "A1: runner_bug",
@@ -2027,6 +3806,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
       key: "a2",
       arm: "stealth_motion",
       label: "A2: stealth_motion",
+      requiresBinary: "shardx",
       run: () => runCdpArm({
         arm: "stealth_motion",
         label: "A2: stealth_motion",
@@ -2043,6 +3823,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
       key: "b",
       arm: "raw_cdp_input",
       label: "B: raw_cdp_input",
+      requiresBinary: "shardx",
       run: () => runCdpArm({
         arm: "raw_cdp_input",
         label: "B: raw_cdp_input",
@@ -2059,6 +3840,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
       key: "c",
       arm: "zero_cdp_win32",
       label: "C: zero_cdp_win32",
+      requiresBinary: "shardx",
       run: () => runWin32Arm({
         arm: "zero_cdp_win32",
         label: "C: zero_cdp_win32",
@@ -2071,13 +3853,26 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
         win32,
       }),
     },
+    {
+      key: "launcher_os_input",
+      arm: "launcher_os_input",
+      label: "D: launcher_os_input",
+      requiresBinary: null,
+      run: () => runLauncherOsInputArm({
+        apiUrl: opts.apiUrl,
+        apiToken: opts.apiToken,
+        profileId: opts.profileId,
+        urlBase: serverCtx.baseUrl,
+        serverCtx,
+      }),
+    },
   ];
 
   try {
     for (const spec of specs) {
       if (!opts.arms.includes(spec.key)) continue;
-      if ((spec.key === "stock" && !existsSync(opts.stockChrome)) ||
-          (spec.key !== "stock" && !existsSync(opts.shardx))) {
+      if ((spec.requiresBinary === "stock" && !existsSync(opts.stockChrome)) ||
+          (spec.requiresBinary === "shardx" && !existsSync(opts.shardx))) {
         rawResults.push({ arm: spec.arm, label: spec.label, error: "binary_not_found" });
         continue;
       }
@@ -2092,7 +3887,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
     const stockReport = rawResults.find((r) => r.arm === "stock_chrome" && r.report)?.report;
     const baselineDomTimingMs = Number(stockReport?.domTimingMs ?? 0);
 
-    const evaluated = rawResults.map((r) => {
+    const evaluatedRaw = rawResults.map((r) => {
       if (r.error) return r;
       return {
         arm: r.arm,
@@ -2100,12 +3895,16 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
         metrics: evaluateTelemetry(r.report, baselineDomTimingMs),
       };
     });
+    const evaluated = compareAgainstBaseline(evaluatedRaw, "stock_chrome");
 
     const markdown = formatMarkdownTable(evaluated);
+    const redFlagsMd = formatRedFlagBreakdown(evaluated);
     const recommendation = buildRecommendation(evaluated);
 
     console.log("\n### Localhost Control Bakeoff Results\n");
     console.log(markdown);
+    console.log("\n### Red-Flag Breakdown vs Stock Chrome Baseline\n");
+    console.log(redFlagsMd);
     console.log("\n### Empirical Findings & Recommendation\n");
     console.log(recommendation);
 
@@ -2117,6 +3916,7 @@ export async function runBakeoff(argv = process.argv.slice(2)) {
         stockChromeBin: opts.stockChrome,
         baselineDomTimingMs,
         results: evaluated,
+        redFlagBreakdown: redFlagsMd,
         recommendation,
       };
       writeFileSync(resolve(opts.jsonOut), JSON.stringify(payload, null, 2));

@@ -225,6 +225,11 @@ export class ShardX {
     session: BrowserSession;
     close: () => Promise<void>;
   }> {
+    if (opts.zeroCdp) {
+      throw new Error(
+        "ShardX.session() requires CDP; for Zero-CDP launch use sdk.launch(profile, { zeroCdp: true, busPort, ... }) with OsInputClient or BusClient",
+      );
+    }
     const sess = await this.launch(profile, { ...opts, cdp: true });
     if (!sess.cdpUrl) {
       await sess.stop();
@@ -332,3 +337,39 @@ export { Motion } from "./motion.js";
 export type { CdpTransport, MouseButton, PointerPosition, ScreenAngle, OrientationResult } from "./motion.js";
 export { StealthCdp } from "./stealthCdp.js";
 export type { WaitForLoadOptions } from "./stealthCdp.js";
+export {
+  OsInputClient,
+  OsInputError,
+  DEFAULT_LAUNCHER_API_URL,
+  DEFAULT_OS_INPUT_TIMEOUT_MS,
+  DEFAULT_BUS_RPC_TIMEOUT_MS,
+  MAX_BUS_RPC_TIMEOUT_MS,
+} from "./osInput.js";
+export type {
+  ControlMode,
+  OsInputButton,
+  OsInputClientOptions,
+  ProfileControlStatus,
+  OsMoveOptions,
+  OsClickOptions,
+  OsDragOptions,
+  OsKeyOptions,
+  OsScrollOptions,
+  BusRpcCallOptions,
+} from "./osInput.js";
+export {
+  BusClient,
+  BusRpcError,
+  BUS_PROTOCOL_VERSION,
+  BUS_CAPABILITY_RPC_V2,
+  normalizeRpcId,
+  isV2RpcPacket,
+  isBusActionPacket,
+  helloSupportsRpc,
+} from "./busClient.js";
+export type {
+  BusWindowBox,
+  BusHello,
+  BusClientOptions,
+  BusRpcOptions,
+} from "./busClient.js";

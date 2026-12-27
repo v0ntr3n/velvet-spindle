@@ -80,9 +80,16 @@ MCP_HTTP_PORT=40326 MCP_HTTP_TOKEN=… SHARDX_API=http://127.0.0.1:40325 SHARDX_
   reports it; a page measures it by timing `requestAnimationFrame`, so leaving
   it out is not neutral: the engine then claims 60, what most machines report,
   rather than the host's own screen.
-- `start_profile(id, headless?)` → returns the CDP endpoint. The call waits up
-  to 30s for it; if it still has none, `cdp` is null and `cdp_error` says why.
+- `start_profile(id, headless?, lean?, cdp?, zero_cdp?, control_mode?, password?)` →
+  returns the CDP endpoint (or `cdp: null` when `zero_cdp: true` / `cdp: false`).
+  `control_mode` accepts `"auto"`, `"os_input"`, or `"motion_cdp"`. The call waits up
+  to 30s for CDP when enabled; if it still has none, `cdp` is null and `cdp_error` says why.
   `stop_profile(id)`, `list_running`
+- **Zero-CDP control plane, native OS-Input & Control Bus v2**:
+  - `profile_control_status(profile_id)` (`GET /profiles/:id/control`) — inspect running state, CDP status, Bus v2 RPC capability, OS-Input backend, and recommended control mode.
+  - `os_move`, `os_click`, `os_drag`, `os_type`, `os_key`, `os_scroll` (`POST /profiles/:id/input/*`) — native OS-level input driven by the Launcher without CDP.
+  - `bus_rpc(profile_id, method, params?, tab_id?, timeout_ms?)` (`POST /profiles/:id/bus/rpc`) — call Control Bus v2 RPC methods (`nav.*`, `dom.*`, `page.*`, `tab.*`) without CDP.
+  - Smart Zero-CDP routing: when a profile is started with `zero_cdp: true` or `control_mode: "os_input"`, calling `human_move` / `human_click` with coordinates (`x`, `y`) or `human_type` automatically routes to the Launcher's native OS-Input HTTP API without opening a CDP websocket.
 - `list_proxies`, `add_proxy`, `delete_proxy`
 - `list_extensions`, `add_extension(url | path)`, `delete_extension` — a Web
   Store link or a bare extension id is enough; the launcher downloads the
