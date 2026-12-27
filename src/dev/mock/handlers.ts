@@ -22,6 +22,7 @@ import { NOT_IN_TEAM, profileFromFingerprint, settle, spaceStateOf, teamInUse, t
 import { SYNC_REFUSALS } from "../../entities/sync/model/types";
 import { TEAM_REFUSALS } from "../../shared/api/teamRefusals";
 import { PROXY_TLS_ASK } from "../../shared/api/proxyTls";
+import { buildMockControlCapabilities, normalizeControlMode, type ControlCapabilities } from "../../shared/api/controlMode";
 import type { ProxyEntry, ProxyTestSnapshot } from "../../entities/proxy/model/types";
 import type { FingerprintEntry } from "../../entities/fingerprint/model/types";
 import type { Project, RunState, RunSummary, ModuleInfo, Schedule } from "../../entities/automation/model/types";
@@ -536,7 +537,18 @@ export const handlers: Record<string, Handler> = {
     // As the backend (lib.rs:1804-1808): an incoming signing key wins; a
     // missing or empty one keeps the key on disk.
     const keep = ctx.state.settings.api_secret;
-    ctx.state.settings = { ...ctx.state.settings, ...value, api_secret: value.api_secret || keep };
+    const nextControlMode =
+      value.default_control_mode === undefined
+        ? ctx.state.settings.default_control_mode
+        : value.default_control_mode === null
+          ? null
+          : normalizeControlMode(value.default_control_mode, "auto");
+    ctx.state.settings = {
+      ...ctx.state.settings,
+      ...value,
+      default_control_mode: nextControlMode,
+      api_secret: value.api_secret || keep,
+    };
     ctx.state.api = { ...ctx.state.api, enabled: !!value.api_enabled, port: value.api_port ?? ctx.state.api.port, base_url: `http://127.0.0.1:${value.api_port ?? ctx.state.api.port}` };
     ctx.save();
     return null;
@@ -1373,6 +1385,34 @@ export const handlers: Record<string, Handler> = {
   automation_export: ({ projectId }, { state }) => { const p = state.automation.find((x) => x.id === projectId); if (!p) throw `project ${projectId} not found`; return { format: 1, exported_at: Math.floor(Date.now() / 1000), project: p, modules: [], needs: p.blocks.filter((b) => b.secrets.length).map((b) => ({ block_id: b.id, label: b.label, params: b.secrets })) }; },
   automation_import: ({ bundle }, ctx) => { const p: Project = JSON.parse(JSON.stringify(bundle.project)); p.id = `proj-${newId().slice(0, 6)}`; ctx.state.automation.push(teamNew(ctx.state, p)); ctx.save(); return p; },
   automation_display: () => ({ server: hostPlatform() === "macOS" ? "quartz" : "x11", limited: false, note: "", browser_placement: true, panels: true }),
+  // ---- Zero-CDP control plane (control.rs / lib.rs) -----------------------------
+  get_control_capabilities: ({ profileId }, { state }) => {
+    const id = String(profileId ?? "");
+    const p = state.profiles[id];
+    const platform = String(p?.navigator?.platform ?? "");
+    const isMobile = /arm|android|iphone|ipad/i.test(platform);
+    const base = buildMockControlCapabilities({
+      profileId: id,
+      running: state.running[id],
+      hostPlatform: hostPlatform(),
+      isMobile,
+    });
+    const overrides = (window as { __shardxMockControlCapabilities?: Record<string, Partial<ControlCapabilities>> }).__shardxMockControlCapabilities;
+    return overrides?.[id] ? { ...base, ...overrides[id] } : base;
+  },
+  bus_rpc_call: ({ profileId, method, params, tabId, timeoutMs }, { state }) => {
+    const id = String(profileId ?? "");
+    const m = String(method ?? "").trim();
+    if (!m) throw "bus_rpc_call: method is required";
+    if (!state.running[id]) throw `profile ${id} is not running`;
+    const override = (window as { __shardxMockBusRpc?: (req: Record<string, unknown>) => unknown }).__shardxMockBusRpc;
+    if (override) return override({ profileId: id, method: m, params, tabId, timeoutMs });
+    if (m === "dom.rect") return { x: 240, y: 180, width: 120, height: 36, visible: true };
+    if (m === "dom.query") return { found: true, tag: "button", text: "Continue" };
+    if (m === "nav.goto") return { ok: true, url: String((params as Record<string, unknown> | undefined)?.url ?? "about:blank") };
+    if (m === "page.info") return { url: "https://example.com/", title: "Example Domain" };
+    return { ok: true, method: m, params: params ?? {} };
+  },
 
   // ---- Tauri plugins ------------------------------------------------------------
   "plugin:app|version": () => "2.0.3",

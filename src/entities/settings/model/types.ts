@@ -1,6 +1,12 @@
+import type { ControlMode } from "../../../shared/api/controlMode";
+
+export type { ControlMode };
+
 export type Settings = {
   browser_path: string | null;
   theme: string;
+  /** Default automation input mode: "auto", "os_input", or "motion_cdp". */
+  default_control_mode?: ControlMode | null;
   geo_checker?: string | null;
   /** #157: an own geo service (http/https), asked before the built-in ones. */
   geo_custom_url?: string | null;

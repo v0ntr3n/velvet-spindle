@@ -1,9 +1,11 @@
 import { fmtDay } from "../../../shared/lib/utils";
 import { fmtBytesParts, fmtCount } from "../../../shared/lib/format";
+import { controlStatusKind } from "../../../shared/api/control";
 import { useT } from "../../../shared/i18n";
+import { ControlStatusBadge, useControlCapabilities } from "../../../shared/ui/ControlStatusBadge";
 import { PropertyRow } from "../../../shared/ui/peek";
 import { StatValue } from "../../../shared/ui/Stat";
-import type { ProfileMeta } from "../../../entities/profile";
+import { useProfile, type ProfileMeta } from "../../../entities/profile";
 
 /// A runtime as a stat: whole hours ("212" h) from an hour up, minutes under
 /// it. Not fmtDuration's "8 d 20 h": a stat keeps its number and its one unit
@@ -22,6 +24,9 @@ function runtime(ms: number, t: ReturnType<typeof useT>): { value: string; unit:
 /// last ran as label and value rows.
 export function ActivityLine({ profile }: { profile: ProfileMeta }) {
   const t = useT();
+  const isRunning = useProfile((s) => s.running[profile.id] !== undefined);
+  const controlCaps = useControlCapabilities(profile.id, isRunning);
+  const showControl = controlStatusKind(controlCaps) !== "offline";
   const created = profile.created_at ? fmtDay(profile.created_at) : "";
   const value = "flex h-[28px] min-w-0 items-center truncate px-1.5 text-ui";
   const time = runtime(profile.total_runtime_ms, t);
@@ -60,6 +65,15 @@ export function ActivityLine({ profile }: { profile: ProfileMeta }) {
             ? <span className={`${value} text-text-strong-950`}>{fmtDay(profile.last_launched_at)}</span>
             : <span className={`${value} text-text-soft-400`}>{t("peek.never")}</span>}
         </PropertyRow>
+        {showControl && (
+          <PropertyRow id="control" label={t("peek.activityControl")}>
+            {() => (
+              <span className="flex h-[28px] min-w-0 items-center px-1.5">
+                <ControlStatusBadge caps={controlCaps} />
+              </span>
+            )}
+          </PropertyRow>
+        )}
       </div>
     </div>
   );
