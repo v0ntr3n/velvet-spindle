@@ -22,11 +22,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: aarch64-apple-darwin
-            label: mac-arm64
-            engine_zip: ShardX-Mac-arm64.zip
-            engine_bin: ShardX-Mac-arm64/ShardX.app/Contents/MacOS/ShardX
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: win-x64
@@ -95,8 +90,8 @@ jobs:
         if: runner.os == 'Linux'
         run: npx tauri build --config tauri.unsigned.json --target ${{ matrix.target }} --bundles deb
 
-      - name: Build unsigned macOS / Windows Tauri launcher
-        if: runner.os != 'Linux'
+      - name: Build unsigned Windows Tauri launcher
+        if: runner.os == 'Windows'
         run: npx tauri build --config tauri.unsigned.json --target ${{ matrix.target }}
 
       - name: Clean temporary Tauri config override
@@ -120,7 +115,6 @@ jobs:
       - name: Stage launchers and all-in-one browser bundle
         shell: bash
         env:
-          COPYFILE_DISABLE: 1
           TARGET: ${{ matrix.target }}
           LABEL: ${{ matrix.label }}
           ENGINE_ZIP: ${{ matrix.engine_zip }}
@@ -284,21 +278,6 @@ jobs:
               "$SEVENZ" a -tzip -mx=5 "$(cygpath -w "$STAGE_DIR/${BUNDLE_NAME}.zip")" "$BUNDLE_NAME" > /dev/null
             )
 
-          elif [ "$RUNNER_OS_NAME" = "macOS" ]; then
-            find "$REL/bundle/dmg" -type f -name '*.dmg' -exec cp -v {} "$STAGE_DIR/" \;
-
-            APP_SRC="$REL/bundle/macos/ShardBrowser Launcher.app"
-            if [ ! -d "$APP_SRC" ]; then
-              echo "Expected macOS app bundle not found at $APP_SRC" >&2
-              ls -la "$REL/bundle/macos" >&2
-              exit 1
-            fi
-            tar -czf "$STAGE_DIR/ShardBrowser-Launcher-${LABEL}.app.tar.gz" \
-              -C "$REL/bundle/macos" "ShardBrowser Launcher.app"
-
-            cp -a "$APP_SRC" "$FULL_DIR/"
-            tar -czf "$STAGE_DIR/${BUNDLE_NAME}.tar.gz" -C "$FULL_ROOT" "$BUNDLE_NAME"
-
           else
             BIN="$REL/${PKG}"
             if [ ! -f "$BIN" ]; then
@@ -349,7 +328,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for archive in ShardX-Windows.zip ShardX-Mac-arm64.zip ShardX-Linux.zip; do
+          for archive in ShardX-Windows.zip ShardX-Linux.zip; do
             echo "Fetching ${archive}..."
             curl -fsSL --retry 3 --retry-delay 5 -o "dist/${archive}" "${PUB_BASE}/${archive}"
           done
@@ -398,24 +377,22 @@ jobs:
           ### Option 1 — All-in-One Ready-to-Run Bundles (Launcher + Browser Engine + ${FP_COUNT} Verified Fingerprints)
           Extract and launch immediately — auto-detects the bundled \`runtime/\` folder and seeds fingerprints locally with **zero first-launch download**:
           * **Windows x64**: \`ShardBrowser-Full-win-x64.zip\` → unzip and run \`ShardBrowser-Launcher.exe\` *(SmartScreen: More info → Run anyway)*
-          * **macOS Apple Silicon (arm64)**: \`ShardBrowser-Full-mac-arm64.tar.gz\` → extract, clear unsigned quarantine with \`xattr -cr "ShardBrowser Launcher.app" runtime\`, then open \`ShardBrowser Launcher.app\`
           * **Linux x64**: \`ShardBrowser-Full-linux-x64.tar.gz\` → extract and run \`./shardbrowser-launcher\`
 
           ### Option 2 — Standalone Launcher Installers & SDK
           * **Windows x64**: \`.msi\`, \`-setup.exe\` (NSIS), or portable \`ShardBrowser-Launcher-portable-win-x64.exe\`
-          * **macOS arm64**: \`.dmg\` or \`ShardBrowser-Launcher-mac-arm64.app.tar.gz\` *(unsigned — run \`xattr -cr "/Applications/ShardBrowser Launcher.app"\` after copying to Applications)*
           * **Linux x64**: \`.deb\` (\`sudo apt install ./ShardBrowser.Launcher_${VER}_amd64.deb\`), \`shardbrowser-launcher-linux-x64.tar.gz\`, and \`shardx-node-sdk.tar.gz\`
 
           ### Option 3 — Standalone Browser Engine Archives (ShardX ${CR_VER})
           For offline/manual installation alongside a standalone installer (unpack into your platform \`shardx-launcher/runtime/\` dir or point \`SHARDX_RUNTIME_DIR\` to it):
-          * \`ShardX-Windows.zip\`, \`ShardX-Mac-arm64.zip\`, \`ShardX-Linux.zip\`, and \`ShardX-Fingerprints.zip\`
+          * \`ShardX-Windows.zip\`, \`ShardX-Linux.zip\`, and \`ShardX-Fingerprints.zip\`
           EOF
 
       - name: Publish rolling prerelease (ci-latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ci-latest
-          name: CI Full Build (Win / macOS / Linux + Browser Engine)
+          name: CI Full Build (Win / Linux + Browser Engine)
           body_path: release-notes.md
           prerelease: true
           make_latest: false
