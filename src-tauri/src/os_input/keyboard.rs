@@ -1,4 +1,5 @@
-//! Dhakal bigram/rollover keyboard timing model and Set-1 scancode lookup.
+//! Dhakal bigram/rollover keyboard timing model, per-session WPM persona,
+//! word-boundary & Shift preparation pauses, key-chord planner, and Set-1 scancode lookup.
 //!
 //! Pure Rust, cross-platform, deterministic when seeded.
 
@@ -19,6 +20,18 @@ pub struct KeyAction {
     pub extended: bool,
 }
 
+/// Minimum and maximum human Dhakal key hold (dwell) duration in milliseconds.
+pub const MIN_KEY_DWELL_MS: u64 = 45;
+pub const MAX_KEY_DWELL_MS: u64 = 110;
+
+/// Minimum and maximum chord modifier lead-in (last modifier down -> main key down).
+pub const CHORD_MOD_LEAD_IN_MIN_MS: u64 = 18;
+pub const CHORD_MOD_LEAD_IN_MAX_MS: u64 = 45;
+
+/// Minimum and maximum chord modifier release trail-out (main key up -> first modifier up).
+pub const CHORD_MOD_TRAIL_OUT_MIN_MS: u64 = 15;
+pub const CHORD_MOD_TRAIL_OUT_MAX_MS: u64 = 38;
+
 #[derive(Clone, Copy)]
 struct SplitMix64(u64);
 
@@ -35,6 +48,15 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
+    fn next_f64(&mut self) -> f64 {
+        let top53 = self.next_u64() >> 11;
+        (top53 as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn range_f64(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next_f64()
+    }
+
     fn range_u64(&mut self, lo: u64, hi: u64) -> u64 {
         if hi <= lo {
             return lo;
@@ -45,6 +67,15 @@ impl SplitMix64 {
     fn chance(&mut self, pct: u64) -> bool {
         (self.next_u64() % 100) < pct
     }
+}
+
+/// Deterministic per-session WPM persona multiplier in `0.85..=1.18`.
+///
+/// Higher values represent a slightly faster typist (shorter IKI/dwell within
+/// human Dhakal bounds); lower values represent a slightly more deliberate typist.
+pub fn session_wpm_multiplier(seed: u64) -> f64 {
+    let mut rng = SplitMix64::new(seed ^ 0x94D0_49BB_1331_11EB);
+    rng.range_f64(0.85, 1.18).clamp(0.85, 1.18)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,16 +100,30 @@ fn classify_char(ch: char) -> Hand {
     }
 }
 
-/// Normalize modifier aliases (`ctrl`, `control`, `shift`, `alt`, `meta`, `win`, `cmd`, `accel`).
+fn is_word_boundary_trigger(prev: char, cur: char) -> bool {
+    let prev_delim = matches!(
+        prev,
+        ' ' | '\n' | '\r' | '\t' | '.' | ',' | '!' | '?' | ';' | ':'
+    );
+    prev_delim && !cur.is_whitespace()
+}
+
+fn scale_ms(raw_ms: u64, wpm_mult: f64, lo: u64, hi: u64) -> u64 {
+    ((raw_ms as f64) / wpm_mult).round().clamp(lo as f64, hi as f64) as u64
+}
+
+/// Normalize modifier aliases (`ctrl`, `control`, `shift`, `alt`, `meta`, `win`, `super`, `cmd`, `accel`).
 pub fn normalize_modifier_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "control" | "ctrl" | "leftcontrol" | "lcontrol" => Some("Control"),
-        "rightcontrol" | "rcontrol" | "rctrl" => Some("ControlRight"),
-        "shift" | "leftshift" | "lshift" => Some("Shift"),
-        "rightshift" | "rshift" => Some("ShiftRight"),
-        "alt" | "option" | "leftalt" | "lalt" | "menu" => Some("Alt"),
-        "rightalt" | "ralt" | "altgraph" => Some("AltRight"),
-        "meta" | "win" | "windows" | "super" | "command" | "cmd" | "os" => Some("Meta"),
+        "control" | "ctrl" | "leftcontrol" | "lcontrol" | "controlleft" => Some("Control"),
+        "rightcontrol" | "rcontrol" | "rctrl" | "controlright" => Some("ControlRight"),
+        "shift" | "leftshift" | "lshift" | "shiftleft" => Some("Shift"),
+        "rightshift" | "rshift" | "shiftright" => Some("ShiftRight"),
+        "alt" | "option" | "leftalt" | "lalt" | "altleft" | "menu" => Some("Alt"),
+        "rightalt" | "ralt" | "altright" | "altgraph" => Some("AltRight"),
+        "meta" | "metaleft" | "win" | "lwin" | "windows" | "super" | "command" | "cmd" | "os" => {
+            Some("Meta")
+        }
         "metaright" | "rwin" => Some("MetaRight"),
         "accel" | "primary" => {
             if cfg!(target_os = "macos") {
@@ -293,16 +338,20 @@ fn emit_chronological(mut events: Vec<TimedEvent>) -> Vec<KeyAction> {
 /// Plans a Dhakal bigram/rollover [`KeyAction`] stream for `text`.
 ///
 /// Models:
+/// - Per-session WPM persona multiplier (`0.85..=1.18x`) derived from `seed`,
 /// - Hand/character-class bigram inter-key interval (alternating hands faster than
 ///   same-hand, repeats and punctuation slower),
-/// - Dwell time in `45..=110 ms`,
-/// - Occasional keystroke rollover (`5..=25 ms` overlap) when adjacent keys differ
-///   and share the same Shift state,
+/// - Subtle word-boundary preparation pauses and shifted-character reach pauses,
+/// - Human dwell time strictly clamped to `45..=110 ms`,
+/// - Occasional keystroke rollover (`5..=25 ms` overlap) on intra-word bigrams
+///   sharing the same Shift state,
 /// - Balanced Shift press/release wrapping shifted characters.
 pub fn plan_type_text(text: &str, seed: u64) -> Vec<KeyAction> {
     if text.is_empty() {
         return Vec::new();
     }
+    let wpm_mult = session_wpm_multiplier(seed);
+    let dwell_scale = wpm_mult.sqrt();
     let mut rng = SplitMix64::new(seed);
     let mut events: Vec<TimedEvent> = Vec::with_capacity(text.len() * 3);
     let mut seq = 0usize;
@@ -331,31 +380,48 @@ pub fn plan_type_text(text: &str, seed: u64) -> Vec<KeyAction> {
         };
         let (scancode, extended, needs_shift) = lookup_scancode(&spec).unwrap_or((0, false, false));
 
+        let word_boundary = prev_char.is_some_and(|p| is_word_boundary_trigger(p, ch));
+        let shift_changed = needs_shift != prev_shift;
+
         // Close previous key's Shift cleanly if Shift state changes, preventing
         // rollover from bleeding Shift into the next unshifted character.
-        let shift_changed = needs_shift != prev_shift;
         if let Some(p_up) = prev_up_ms {
             if shift_changed {
                 let base_start = cur_down_ms.max(p_up);
                 if prev_shift {
-                    let shift_up_at = base_start + rng.range_u64(10, 22);
+                    let shift_up_at = base_start + rng.range_u64(12, 26);
                     push_ev(shift_up_at, KeySpec::Named("Shift".into()), true, 0x2A, false);
-                    cur_down_ms = shift_up_at + rng.range_u64(14, 30);
+                    let post_pause = scale_ms(rng.range_u64(16, 34), wpm_mult, 14, 42);
+                    let wb_extra = if word_boundary {
+                        scale_ms(rng.range_u64(16, 38), wpm_mult, 12, 46)
+                    } else {
+                        0
+                    };
+                    cur_down_ms = shift_up_at + post_pause + wb_extra;
                 } else {
-                    cur_down_ms = base_start + rng.range_u64(12, 26);
+                    // Subtle shifted-char preparation pause (pinky reach to Shift).
+                    let shift_prep = scale_ms(rng.range_u64(18, 42), wpm_mult, 15, 50);
+                    let wb_extra = if word_boundary {
+                        scale_ms(rng.range_u64(18, 44), wpm_mult, 14, 52)
+                    } else {
+                        0
+                    };
+                    cur_down_ms = base_start + shift_prep + wb_extra;
                 }
             }
         }
 
         if needs_shift && !prev_shift {
             push_ev(cur_down_ms, KeySpec::Named("Shift".into()), false, 0x2A, false);
-            cur_down_ms += rng.range_u64(16, 34);
+            // Shift lead-in before hitting the shifted key.
+            cur_down_ms += scale_ms(rng.range_u64(18, 38), wpm_mult, 16, 44);
         } else if let (Some(p_ch), Some(p_up)) = (prev_char, prev_up_ms) {
             if !shift_changed {
                 let h0 = classify_char(p_ch);
                 let h1 = classify_char(ch);
                 let same_key = p_ch == ch;
                 let can_rollover = !same_key
+                    && !word_boundary
                     && ch != '\n'
                     && ch != '\r'
                     && ch != '\t'
@@ -379,7 +445,7 @@ pub fn plan_type_text(text: &str, seed: u64) -> Vec<KeyAction> {
                     let overlap = rng.range_u64(5, 25);
                     cur_down_ms = p_up.saturating_sub(overlap);
                 } else {
-                    let iki = if same_key {
+                    let raw_iki = if same_key {
                         rng.range_u64(120, 180)
                     } else if (h0 == Hand::Left && h1 == Hand::Right)
                         || (h0 == Hand::Right && h1 == Hand::Left)
@@ -392,12 +458,24 @@ pub fn plan_type_text(text: &str, seed: u64) -> Vec<KeyAction> {
                     } else {
                         rng.range_u64(92, 148)
                     };
+                    let wb_pause = if word_boundary {
+                        rng.range_u64(22, 54)
+                    } else {
+                        0
+                    };
+                    let (iki_lo, iki_hi) = if word_boundary {
+                        (90, 275)
+                    } else {
+                        (55, 215)
+                    };
+                    let iki = scale_ms(raw_iki + wb_pause, wpm_mult, iki_lo, iki_hi);
                     cur_down_ms = (cur_down_ms + iki).max(p_up + 4);
                 }
             }
         }
 
-        let dwell = rng.range_u64(45, 110);
+        let raw_dwell = rng.range_u64(48, 106);
+        let dwell = scale_ms(raw_dwell, dwell_scale, MIN_KEY_DWELL_MS, MAX_KEY_DWELL_MS);
         let up_ms = cur_down_ms + dwell;
         push_ev(cur_down_ms, spec.clone(), false, scancode, extended);
         push_ev(up_ms, spec, true, scancode, extended);
@@ -408,20 +486,24 @@ pub fn plan_type_text(text: &str, seed: u64) -> Vec<KeyAction> {
     }
 
     if prev_shift {
-        let shift_up_at = prev_up_ms.unwrap_or(cur_down_ms) + rng.range_u64(12, 24);
+        let shift_up_at = prev_up_ms.unwrap_or(cur_down_ms) + rng.range_u64(14, 28);
         push_ev(shift_up_at, KeySpec::Named("Shift".into()), true, 0x2A, false);
     }
 
     emit_chronological(events)
 }
 
-/// Plans a balanced [`KeyAction`] sequence for a single key press with optional modifiers.
-pub fn plan_press_key(key: &str, modifiers: &[String], seed: u64) -> Vec<KeyAction> {
+/// Plans a balanced [`KeyAction`] sequence for a key chord (one or more modifiers
+/// held around a main key) with realistic modifier lead-in (`18..=45 ms`) and
+/// LIFO release trail-out (`15..=38 ms`).
+///
+/// Supports `Control`/`Ctrl`, `Shift`, `Alt`, `Meta`/`Win`/`Super` (and left/right aliases).
+pub fn plan_key_chord(key: &str, modifiers: &[String], seed: u64) -> Vec<KeyAction> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let mut rng = SplitMix64::new(seed);
+    let mut rng = SplitMix64::new(seed ^ 0xBF58_476D_1CE4_E5B9);
     let mut events: Vec<TimedEvent> = Vec::with_capacity((modifiers.len() + 2) * 2);
     let mut seq = 0usize;
     let mut push_ev = |at_ms: u64, k: KeySpec, is_up: bool, scancode: u16, extended: bool| {
@@ -461,18 +543,74 @@ pub fn plan_press_key(key: &str, modifiers: &[String], seed: u64) -> Vec<KeyActi
     }
 
     let mut t = 0u64;
-    for (name, sc, ext) in &active_mods {
+    let mod_count = active_mods.len();
+    for (idx, (name, sc, ext)) in active_mods.iter().enumerate() {
         push_ev(t, KeySpec::Named(name.clone()), false, *sc, *ext);
-        t += rng.range_u64(12, 26);
+        if idx + 1 < mod_count {
+            t += rng.range_u64(14, 28);
+        } else {
+            // Realistic modifier lead-in before main key press (18..=45 ms).
+            t += rng.range_u64(CHORD_MOD_LEAD_IN_MIN_MS, CHORD_MOD_LEAD_IN_MAX_MS);
+        }
+    }
+
+    push_ev(t, main_spec.clone(), false, main_sc, main_ext);
+    t += rng.range_u64(48, 102);
+    push_ev(t, main_spec, true, main_sc, main_ext);
+
+    for (name, sc, ext) in active_mods.into_iter().rev() {
+        // Realistic modifier release trail-out after main key up (15..=38 ms).
+        t += rng.range_u64(CHORD_MOD_TRAIL_OUT_MIN_MS, CHORD_MOD_TRAIL_OUT_MAX_MS);
+        push_ev(t, KeySpec::Named(name), true, sc, ext);
+    }
+
+    emit_chronological(events)
+}
+
+/// Plans a balanced [`KeyAction`] sequence for a single key press with optional modifiers.
+pub fn plan_press_key(key: &str, modifiers: &[String], seed: u64) -> Vec<KeyAction> {
+    if !modifiers.is_empty() {
+        return plan_key_chord(key, modifiers, seed);
+    }
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut rng = SplitMix64::new(seed);
+    let mut events: Vec<TimedEvent> = Vec::with_capacity(4);
+    let mut seq = 0usize;
+    let mut push_ev = |at_ms: u64, k: KeySpec, is_up: bool, scancode: u16, extended: bool| {
+        seq += 1;
+        events.push(TimedEvent {
+            at_ms,
+            seq,
+            key: k,
+            is_up,
+            scancode,
+            extended,
+        });
+    };
+
+    let main_spec = if trimmed.chars().count() == 1 {
+        KeySpec::Char(trimmed.chars().next().unwrap())
+    } else {
+        KeySpec::Named(trimmed.to_string())
+    };
+    let (main_sc, main_ext, auto_shift) = lookup_scancode(&main_spec).unwrap_or((0, false, false));
+
+    let mut t = 0u64;
+    if auto_shift {
+        push_ev(t, KeySpec::Named("Shift".to_string()), false, 0x2A, false);
+        t += rng.range_u64(CHORD_MOD_LEAD_IN_MIN_MS, CHORD_MOD_LEAD_IN_MAX_MS);
     }
 
     push_ev(t, main_spec.clone(), false, main_sc, main_ext);
     t += rng.range_u64(48, 95);
     push_ev(t, main_spec, true, main_sc, main_ext);
 
-    for (name, sc, ext) in active_mods.into_iter().rev() {
-        t += rng.range_u64(12, 26);
-        push_ev(t, KeySpec::Named(name), true, sc, ext);
+    if auto_shift {
+        t += rng.range_u64(CHORD_MOD_TRAIL_OUT_MIN_MS, CHORD_MOD_TRAIL_OUT_MAX_MS);
+        push_ev(t, KeySpec::Named("Shift".to_string()), true, 0x2A, false);
     }
 
     emit_chronological(events)
@@ -502,8 +640,8 @@ mod tests {
                 if matches!(a.key, KeySpec::Char(_)) {
                     let dwell = t - down_t;
                     assert!(
-                        (45..=110).contains(&dwell),
-                        "char {:?} dwell {dwell}ms outside 45..=110ms",
+                        (MIN_KEY_DWELL_MS..=MAX_KEY_DWELL_MS).contains(&dwell),
+                        "char {:?} dwell {dwell}ms outside {MIN_KEY_DWELL_MS}..={MAX_KEY_DWELL_MS}ms",
                         a.key
                     );
                 }
@@ -519,7 +657,6 @@ mod tests {
         assert!(!actions.is_empty());
         assert_balanced_and_valid(&actions);
 
-        // Distinct inter-key down deltas exist (bigram timing variance, not constant).
         let mut down_times = Vec::new();
         let mut t = 0u64;
         for a in &actions {
@@ -534,7 +671,6 @@ mod tests {
 
     #[test]
     fn alternating_hand_text_exhibits_rollover_within_5_to_25ms() {
-        // Long alternating-hand phrase so rollover triggers reliably across seeds.
         let phrase = "the quick brown fox jumps over the lazy dog and types fast";
         let mut saw_rollover = false;
         for seed in 1..=20 {
@@ -546,7 +682,10 @@ mod tests {
                 t += a.delay_ms;
                 if !a.is_up {
                     if let KeySpec::Char(_) = a.key {
-                        if active.iter().any(|(k, _)| matches!(k, KeySpec::Char(_)) && k != &a.key) {
+                        if active
+                            .iter()
+                            .any(|(k, _)| matches!(k, KeySpec::Char(_)) && k != &a.key)
+                        {
                             saw_rollover = true;
                         }
                     }
@@ -575,10 +714,75 @@ mod tests {
             assert_eq!(actions.len(), (mods.len() + 1) * 2);
             let main_down = actions
                 .iter()
-                .find(|a| !a.is_up && !matches!(a.key, KeySpec::Named(ref n) if matches!(n.as_str(), "Control" | "Shift" | "Alt" | "Meta")))
+                .find(|a| {
+                    !a.is_up
+                        && !matches!(
+                            a.key,
+                            KeySpec::Named(ref n)
+                                if matches!(n.as_str(), "Control" | "Shift" | "Alt" | "Meta")
+                        )
+                })
                 .unwrap();
             assert_eq!(main_down.scancode, expected_sc, "key={key}");
             assert_eq!(main_down.extended, expected_ext, "key={key}");
         }
+    }
+
+    #[test]
+    fn plan_key_chord_supports_modifier_aliases_and_lead_trail_timing() {
+        let cases = [
+            ("c", vec!["Ctrl".into()]),
+            ("v", vec!["Control".into(), "Shift".into()]),
+            ("Tab", vec!["Alt".into()]),
+            ("r", vec!["Win".into()]),
+            ("l", vec!["Super".into()]),
+            ("Delete", vec!["Ctrl".into(), "Alt".into()]),
+        ];
+        for (idx, (key, mods)) in cases.iter().enumerate() {
+            let actions = plan_key_chord(key, mods, 100 + idx as u64);
+            assert_balanced_and_valid(&actions);
+            assert_eq!(actions.len(), (mods.len() + 1) * 2);
+
+            let mod_count = mods.len();
+            // All modifiers down first.
+            for a in &actions[..mod_count] {
+                assert!(!a.is_up);
+            }
+            // Main key down with 18..=45ms lead-in from last modifier down.
+            let main_down = &actions[mod_count];
+            assert!(!main_down.is_up);
+            assert!(
+                (CHORD_MOD_LEAD_IN_MIN_MS..=CHORD_MOD_LEAD_IN_MAX_MS).contains(&main_down.delay_ms),
+                "lead-in {}ms out of 18..=45ms",
+                main_down.delay_ms
+            );
+            // Main key up immediately follows.
+            let main_up = &actions[mod_count + 1];
+            assert!(main_up.is_up);
+            assert_eq!(main_up.key, main_down.key);
+            // First modifier release trail-out in 15..=38ms, LIFO order.
+            for (rev_i, a) in actions[mod_count + 2..].iter().enumerate() {
+                assert!(a.is_up);
+                assert!(
+                    (CHORD_MOD_TRAIL_OUT_MIN_MS..=CHORD_MOD_TRAIL_OUT_MAX_MS).contains(&a.delay_ms),
+                    "trail-out {}ms out of 15..=38ms",
+                    a.delay_ms
+                );
+                assert_eq!(a.key, actions[mod_count - 1 - rev_i].key);
+            }
+        }
+    }
+
+    #[test]
+    fn session_wpm_multiplier_stays_in_0_85_to_1_18_and_varies() {
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for seed in 1..=64 {
+            let m = session_wpm_multiplier(seed);
+            assert!((0.85..=1.18).contains(&m), "seed {seed} gave {m}");
+            min_v = min_v.min(m);
+            max_v = max_v.max(m);
+        }
+        assert!(max_v - min_v > 0.20, "expected WPM persona spread, got {min_v:.3}..{max_v:.3}");
     }
 }
