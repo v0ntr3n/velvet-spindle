@@ -913,6 +913,7 @@ pub fn pointer_pos(profile_id: &str) -> Option<(f64, f64)> {
 }
 
 /// Ensures the per-session `Motion` pointer exists (initialized off-target from `(x, y)`).
+#[cfg(test)]
 pub async fn ensure_pointer(profile_id: &str, x: f64, y: f64) -> Result<(f64, f64)> {
     let s = get(profile_id).ok_or_else(|| anyhow!("not attached"))?;
     let _ptr = s.pointer_lock.lock().await;

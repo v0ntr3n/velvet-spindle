@@ -290,6 +290,41 @@ fn may_debug(id: &str) -> bool {
     })
 }
 
+/// Whether the caller may drive Zero-CDP OS input or Control Bus v2 RPC for `id`
+/// in the active space (in a team: profile visible + `Cookies` grant; in personal
+/// space: refuses `elsewhere` browsers left open from another space).
+pub fn may_control(id: &str) -> bool {
+    if team_now().is_some() {
+        profile::in_active_space(id) && may_debug(id)
+    } else {
+        !(crate::process::Tracker::shared().is_running(id) && !profile::in_active_space(id))
+    }
+}
+
+/// Control pass for Zero-CDP OS input and Control Bus v2 RPC, judged again at each
+/// use: in the active space and with `Cookies` in a team (never an `elsewhere`
+/// browser left running after switching spaces).
+pub fn control_pass(id: &str) -> Result<(), CmdError> {
+    if team_now().is_some() {
+        if !profile::in_active_space(id) {
+            return Err(CmdError::Missing(format!("no profile {id} in this team")));
+        }
+        if !may_debug(id) {
+            return Err(CmdError::Forbidden(error::Need {
+                right: "cookies",
+                on: "profile",
+            }));
+        }
+        return Ok(());
+    }
+    if crate::process::Tracker::shared().is_running(id) && !profile::in_active_space(id) {
+        return Err(CmdError::Missing(format!(
+            "no profile {id} in the space in use"
+        )));
+    }
+    Ok(())
+}
+
 pub mod profile {
     use super::local::profile as local;
     use super::{cache, personal_only, team_now, write, CmdError, Door, Ticket, NOT_IN_TEAM};

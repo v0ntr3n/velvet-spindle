@@ -540,6 +540,7 @@ async fn exists(profile: &str, selector: &str) -> bool {
     center_of(profile, selector).await.is_ok()
 }
 
+#[cfg(test)]
 async fn click_at(profile: &str, x: f64, y: f64, button: &str) -> Result<()> {
     cdp::glide_to(profile, x, y, None).await?;
     let clicks = if button == "double" { 2 } else { 1 };

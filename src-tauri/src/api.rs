@@ -1366,8 +1366,8 @@ fn resolve_os_input_pid(id: &str, os_available: bool) -> Result<u32, ApiError> {
             ),
         ));
     }
-    if let Some(running) = crate::process::Tracker::shared()
-        .running()
+    space::control_pass(id).map_err(|e| refusal(&e))?;
+    if let Some(running) = space::running()
         .into_iter()
         .find(|r| r.profile_id == id)
     {
@@ -1481,8 +1481,8 @@ async fn get_profile_control(Path(id): Path<String>) -> ApiResult {
     let id = validate_profile_id(&id)?;
     let running = space::running_everywhere();
     let known = space::profile::in_active_space(id)
-        || running.iter().any(|r| r.profile_id == id)
-        || crate::bus_now().is_some_and(|b| b.is_connected(id));
+        || running.iter().any(|r| r.profile_id == id && !r.elsewhere)
+        || (space::may_control(id) && crate::bus_now().is_some_and(|b| b.is_connected(id)));
     if !known {
         return Err(refusal(&CmdError::Missing(format!("no profile {id} here"))));
     }
@@ -1514,6 +1514,7 @@ async fn input_move(Path(id): Path<String>, ApiJson(body): ApiJson<InputMoveReq>
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
@@ -1567,6 +1568,7 @@ async fn input_click(Path(id): Path<String>, ApiJson(body): ApiJson<InputClickRe
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
@@ -1614,6 +1616,7 @@ async fn input_drag(Path(id): Path<String>, ApiJson(body): ApiJson<InputDragReq>
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
@@ -1652,6 +1655,7 @@ async fn input_type(Path(id): Path<String>, ApiJson(body): ApiJson<InputTypeReq>
         ));
     }
 
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = crate::os_input::WindowTarget::new(pid, 0.0, 0.0, 1.0);
     let driver = crate::os_input::OsInputDriver::new();
@@ -1700,6 +1704,7 @@ async fn input_key(Path(id): Path<String>, ApiJson(body): ApiJson<InputKeyReq>) 
         modifiers.push(trimmed.to_string());
     }
 
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = crate::os_input::WindowTarget::new(pid, 0.0, 0.0, 1.0);
     let driver = crate::os_input::OsInputDriver::new();
@@ -1742,6 +1747,7 @@ async fn input_scroll(Path(id): Path<String>, ApiJson(body): ApiJson<InputScroll
     let oy = validate_finite_opt("viewport_offset_y", body.viewport_offset_y)?;
     let dpr = validate_positive_opt("dpr", body.dpr)?;
 
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let pid = resolve_os_input_pid(id, crate::os_input::is_available())?;
     let target = build_window_target(id, pid, ox, oy, dpr).await;
     let driver = crate::os_input::OsInputDriver::new();
@@ -1782,6 +1788,7 @@ async fn bus_rpc(Path(id): Path<String>, ApiJson(body): ApiJson<BusRpcReq>) -> A
             "`method` must not be empty",
         ));
     }
+    space::control_pass(id).map_err(|e| refusal(&e))?;
     let timeout_ms = crate::clamp_bus_rpc_timeout_ms(body.timeout_ms);
     let bus = crate::bus_now().ok_or_else(|| {
         rpc_err(
@@ -3755,6 +3762,167 @@ mod tests {
 
             crate::profile_delete("p-1".into(), Some(crate::team::space_epoch())).await.unwrap();
             assert!(!listed(t.admin_call(Method::GET, "/profiles", None).await));
+            drop(t.srv);
+        }
+
+        /// Zero-CDP control plane (`GET /control`, `POST /bus/rpc`, `POST /input/*`,
+        /// and Tauri `bus_rpc_call`/`get_control_capabilities`) enforces Team `Cookies`
+        /// RBAC and never exposes hidden or `Cookies`-denied profiles.
+        #[tokio::test]
+        async fn zero_cdp_control_plane_enforces_team_cookies_rbac_and_isolation() {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+            let start_only = [allow(folder("Ads"), Action::See), allow(folder("Ads"), Action::Start)];
+            let t = Team::new(&start_only).await;
+            t.folder("Ads").await;
+            t.folder("Secret").await;
+            let pid = format!("team-zcdp-{}", uuid::Uuid::new_v4().simple());
+            let hidden_pid = format!("team-hidden-{}", uuid::Uuid::new_v4().simple());
+            t.profile(&pid, "Ads", "VisibleZeroCdp", json!({})).await;
+            t.profile(&hidden_pid, "Secret", "HiddenZeroCdp", json!({})).await;
+            t.enter().await;
+
+            // Connect both profiles to Control Bus v2 (Zero-CDP: no CDP socket attached).
+            let bus = crate::bus().await.unwrap();
+            let s_vis = tokio::net::TcpStream::connect(("127.0.0.1", bus.port)).await.unwrap();
+            let (r_vis, mut w_vis) = s_vis.into_split();
+            let mut r_vis = BufReader::new(r_vis);
+            let hello_vis = json!({
+                "hello": "default",
+                "token": bus.token,
+                "profile": pid,
+                "protocol_version": 2,
+                "capabilities": ["rpc-v2"],
+            });
+            w_vis.write_all(format!("{hello_vis}\n").as_bytes()).await.unwrap();
+
+            let s_hid = tokio::net::TcpStream::connect(("127.0.0.1", bus.port)).await.unwrap();
+            let (_r_hid, mut w_hid) = s_hid.into_split();
+            let hello_hid = json!({
+                "hello": "default",
+                "token": bus.token,
+                "profile": hidden_pid,
+                "protocol_version": 2,
+                "capabilities": ["rpc-v2"],
+            });
+            w_hid.write_all(format!("{hello_hid}\n").as_bytes()).await.unwrap();
+
+            for _ in 0..50 {
+                if bus.supports_rpc(&pid) && bus.supports_rpc(&hidden_pid) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(bus.supports_rpc(&pid));
+            assert!(bus.supports_rpc(&hidden_pid));
+
+            // 1. Hidden profile (no `See`) is invisible (404) even when connected to Bus v2.
+            let (st, _) = t.call("GET", &format!("/profiles/{hidden_pid}/control"), None).await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+            let (st, _) = t
+                .call("POST", &format!("/profiles/{hidden_pid}/bus/rpc"), Some(json!({ "method": "page.info" })))
+                .await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+            let (st, _) = t
+                .call("POST", &format!("/profiles/{hidden_pid}/input/move"), Some(json!({ "x": 10.0, "y": 20.0 })))
+                .await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+
+            // 2. Start-only member (no `Cookies`): Bus v2 RPC and all 6 OS input routes return 403 Forbidden.
+            let (st, got) = t
+                .call("POST", &format!("/profiles/{pid}/bus/rpc"), Some(json!({ "method": "page.cookies" })))
+                .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{got}");
+            assert_eq!((got["code"].as_str(), got["need"].as_str(), got["on"].as_str()), (Some("forbidden"), Some("cookies"), Some("profile")));
+
+            for (action, payload) in [
+                ("move", json!({ "x": 10.0, "y": 20.0 })),
+                ("click", json!({ "x": 10.0, "y": 20.0 })),
+                ("drag", json!({ "from_x": 1.0, "from_y": 2.0, "to_x": 3.0, "to_y": 4.0 })),
+                ("type", json!({ "text": "secret" })),
+                ("key", json!({ "key": "Enter" })),
+                ("scroll", json!({ "x": 10.0, "y": 20.0, "dx": 0.0, "dy": 120.0 })),
+            ] {
+                let (st, got) = t.call("POST", &format!("/profiles/{pid}/input/{action}"), Some(payload)).await;
+                assert_eq!(st, StatusCode::FORBIDDEN, "action={action} got={got}");
+                assert_eq!((got["code"].as_str(), got["need"].as_str()), (Some("forbidden"), Some("cookies")));
+            }
+
+            let ipc_err = crate::bus_rpc_call(pid.clone(), "page.cookies".into(), None, None, Some(2000))
+                .await
+                .unwrap_err();
+            assert!(ipc_err.to_ascii_lowercase().contains("cookie"), "expected cookies refusal, got: {ipc_err}");
+
+            // GET /control and Tauri get_control_capabilities suppress bus/cdp/os_input recommendation without Cookies.
+            let (st, ctrl) = t.call("GET", &format!("/profiles/{pid}/control"), None).await;
+            assert_eq!(st, StatusCode::OK, "{ctrl}");
+            assert_eq!(ctrl["bus_connected"], json!(false));
+            assert_eq!(ctrl["bus_rpc_v2"], json!(false));
+            assert_eq!(ctrl["cdp_enabled"], json!(false));
+            assert_eq!(ctrl["cdp_ws_url"], json!(null));
+            assert_eq!(ctrl["recommended_mode"], json!("motion_cdp"));
+
+            let ipc_caps = crate::get_control_capabilities(pid.clone()).unwrap();
+            assert!(!ipc_caps.bus_connected);
+            assert!(!ipc_caps.bus_rpc_v2);
+            assert!(!ipc_caps.cdp_enabled);
+            assert_eq!(ipc_caps.recommended_mode, "motion_cdp");
+
+            // 3. Grant `Cookies`: Zero-CDP Bus v2 RPC and capabilities succeed without CDP!
+            t.set_grants(&[
+                allow(folder("Ads"), Action::See),
+                allow(folder("Ads"), Action::Start),
+                allow(folder("Ads"), Action::Cookies),
+            ])
+            .await;
+
+            let (st, ctrl_ok) = t.call("GET", &format!("/profiles/{pid}/control"), None).await;
+            assert_eq!(st, StatusCode::OK, "{ctrl_ok}");
+            assert_eq!(ctrl_ok["bus_connected"], json!(true));
+            assert_eq!(ctrl_ok["bus_rpc_v2"], json!(true));
+            assert_eq!(ctrl_ok["cdp_enabled"], json!(false));
+
+            // Live loopback Bus v2 RPC over HTTP succeeds in Zero-CDP mode.
+            let rpc_uri = format!("/profiles/{pid}/bus/rpc");
+            let rpc_fut = t.call("POST", &rpc_uri, Some(json!({ "method": "page.info", "timeout_ms": 5000 })));
+            let responder = async {
+                let mut line = String::new();
+                r_vis.read_line(&mut line).await.unwrap();
+                let wire: Value = serde_json::from_str(line.trim()).unwrap();
+                let reply = json!({ "id": wire["id"], "ok": true, "result": { "url": "https://example.test/" } });
+                w_vis.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            };
+            let ((st, rpc_ok), ()) = tokio::join!(rpc_fut, responder);
+            assert_eq!(st, StatusCode::OK, "{rpc_ok}");
+            assert_eq!(rpc_ok["ok"], json!(true));
+            assert_eq!(rpc_ok["result"]["url"], json!("https://example.test/"));
+
+            // Live loopback Bus v2 RPC via Tauri command also succeeds.
+            let ipc_fut = crate::bus_rpc_call(pid.clone(), "page.info".into(), None, None, Some(5000));
+            let responder2 = async {
+                let mut line = String::new();
+                r_vis.read_line(&mut line).await.unwrap();
+                let wire: Value = serde_json::from_str(line.trim()).unwrap();
+                let reply = json!({ "id": wire["id"], "ok": true, "result": { "title": "OK" } });
+                w_vis.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            };
+            let (ipc_res, ()) = tokio::join!(ipc_fut, responder2);
+            assert_eq!(ipc_res.unwrap()["title"], json!("OK"));
+
+            // Input route passes RBAC (reaches 409 PROFILE_NOT_RUNNING or 501, not 403).
+            let (st, got) = t
+                .call("POST", &format!("/profiles/{pid}/input/move"), Some(json!({ "x": 10.0, "y": 20.0 })))
+                .await;
+            let expected = if crate::os_input::is_available() {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::NOT_IMPLEMENTED
+            };
+            assert_eq!(st, expected, "{got}");
+
+            drop(w_vis);
+            drop(w_hid);
+            drop(r_vis);
             drop(t.srv);
         }
     }

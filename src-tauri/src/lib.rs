@@ -2240,9 +2240,14 @@ pub(crate) fn control_capabilities_for(
         .map(|c| c.web_socket_debugger_url.clone());
     let cdp_enabled = cdp_ws_url.is_some();
 
-    let bus_info = bus_now()
-        .map(|b| b.member_info(profile_id))
-        .unwrap_or_default();
+    let may_ctrl = !running_entry.is_some_and(|r| r.elsewhere) && space::may_control(profile_id);
+    let bus_info = if may_ctrl {
+        bus_now()
+            .map(|b| b.member_info(profile_id))
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let os_input_available = crate::os_input::is_available();
     let os_input_backend = crate::os_input::backend_name().to_string();
     let is_mobile = space::profile::load_raw(profile_id)
@@ -2254,7 +2259,7 @@ pub(crate) fn control_capabilities_for(
         pid.is_some(),
         is_headless,
         is_mobile,
-        os_input_available,
+        os_input_available && may_ctrl,
     )
     .to_string();
 
@@ -2304,6 +2309,7 @@ async fn bus_rpc_call(
     if meth.is_empty() {
         return Err("method must not be empty".into());
     }
+    space::control_pass(pid).map_err(|e| e.to_string())?;
     let bus = bus_now().ok_or_else(|| {
         format!("BUS_RPC_UNSUPPORTED: control bus is not active for profile '{pid}'")
     })?;
@@ -4233,6 +4239,8 @@ mod command_future_tests {
 
     #[test]
     fn get_control_capabilities_reports_expected_fields() {
+        let _serial = crate::migrate::serial();
+        let _root = crate::store::test_root("control-caps").with_config();
         let caps = get_control_capabilities("nonexistent-control-cap-probe".into()).unwrap();
         assert_eq!(caps.profile_id, "nonexistent-control-cap-probe");
         assert!(!caps.running);

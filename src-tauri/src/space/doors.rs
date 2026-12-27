@@ -74,6 +74,8 @@ enum Need {
     Rights(&'static [(When, Right, On)]),
     /// The CDP pass kept with the running profile, judged again at each use (`space::cdp_pass`).
     CdpPass,
+    /// Zero-CDP OS input & Control Bus v2 RPC pass, judged again at each use (`space::control_pass`).
+    ControlPass,
     /// Not offered in a team space.
     Off,
     /// Sent with this launcher's token to the team's server, which judges each request
@@ -176,7 +178,7 @@ const RULES: &[(&str, Need)] = &[
     ("process_list", RUNNING),
     ("process_kill", Nothing),
     ("get_control_capabilities", RUNNING),
-    ("bus_rpc_call", Nothing),
+    ("bus_rpc_call", ControlPass),
     ("team_sessions", Nothing),
     ("sync_status", Nothing),
     ("sync_set_paused", Nothing),
@@ -397,13 +399,13 @@ const RULES: &[(&str, Need)] = &[
     ("POST /profiles/:id/start", START_CDP),
     ("POST /profiles/:id/stop", Nothing),
     ("GET /profiles/:id/control", RUNNING),
-    ("POST /profiles/:id/input/move", Nothing),
-    ("POST /profiles/:id/input/click", Nothing),
-    ("POST /profiles/:id/input/drag", Nothing),
-    ("POST /profiles/:id/input/type", Nothing),
-    ("POST /profiles/:id/input/key", Nothing),
-    ("POST /profiles/:id/input/scroll", Nothing),
-    ("POST /profiles/:id/bus/rpc", Nothing),
+    ("POST /profiles/:id/input/move", ControlPass),
+    ("POST /profiles/:id/input/click", ControlPass),
+    ("POST /profiles/:id/input/drag", ControlPass),
+    ("POST /profiles/:id/input/type", ControlPass),
+    ("POST /profiles/:id/input/key", ControlPass),
+    ("POST /profiles/:id/input/scroll", ControlPass),
+    ("POST /profiles/:id/bus/rpc", ControlPass),
     ("GET /profiles/:id/cookies", COOKIES),
     ("POST /profiles/:id/cookies", COOKIES),
     ("GET /folders", SEE_P),
@@ -786,8 +788,16 @@ fn every_enforced_door_is_ruled_and_reached() {
 const GUARDED: &[(&str, &str, &str)] = &[
     ("process_list", "fn process_list(", "space::running()"),
     ("get_control_capabilities", "fn get_control_capabilities(", "space::running()"),
+    ("bus_rpc_call", "fn bus_rpc_call(", "space::control_pass("),
     ("GET /running", "fn list_running(", "space::running_everywhere()"),
     ("GET /profiles/:id/control", "fn get_profile_control(", "space::running_everywhere()"),
+    ("POST /profiles/:id/input/move", "fn input_move(", "space::control_pass("),
+    ("POST /profiles/:id/input/click", "fn input_click(", "space::control_pass("),
+    ("POST /profiles/:id/input/drag", "fn input_drag(", "space::control_pass("),
+    ("POST /profiles/:id/input/type", "fn input_type(", "space::control_pass("),
+    ("POST /profiles/:id/input/key", "fn input_key(", "space::control_pass("),
+    ("POST /profiles/:id/input/scroll", "fn input_scroll(", "space::control_pass("),
+    ("POST /profiles/:id/bus/rpc", "fn bus_rpc(", "space::control_pass("),
     ("automation_attach", "fn automation_attach(", "space::cdp_pass("),
     ("automation_screencast", "fn automation_screencast(", "space::cdp_pass("),
     ("automation_call", "fn automation_call(", "space::cdp_pass("),
@@ -821,7 +831,7 @@ fn every_door_judged_elsewhere_calls_its_guard() {
     let ruled: BTreeSet<&str> = RULES
         .iter()
         .filter(|(d, n)| match n {
-            CdpPass | NoTeamSessionOpen => true,
+            CdpPass | ControlPass | NoTeamSessionOpen => true,
             Rights(list) => !ENFORCED.contains(d) && list.iter().any(|&(w, _, _)| w == ShowsCdp),
             _ => false,
         })
