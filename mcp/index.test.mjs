@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import {
+  CONTROL_MODES,
   SUPPORTED_PLATFORMS,
   applyNetworkConditions,
   cleanupProfileState,
@@ -25,7 +26,25 @@ import {
   pickOffTarget,
   releaseMotionPointer,
 } from "./motion.js";
-import { apiRequest, resolveApiTimeoutMs } from "./api.js";
+import {
+  apiRequest,
+  buildStartProfileBody,
+  callBusRpc,
+  getProfileControlStatus,
+  osInputClick,
+  osInputDrag,
+  osInputKey,
+  osInputMove,
+  osInputScroll,
+  osInputType,
+  recordProfileControlState,
+  resolveApiTimeoutMs,
+  shouldUseOsInputForProfile,
+  startProfileViaApi,
+  tryRouteHumanClickToOsInput,
+  tryRouteHumanMoveToOsInput,
+  tryRouteHumanTypeToOsInput,
+} from "./api.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -298,6 +317,10 @@ test("cleanupProfileState clears all per-profile caches and listeners on stop_pr
     mocks: new Map([
       ["p1", new Map([["**/api/**", () => {}]])],
       ["p2", new Map([["**/keep/**", () => {}]])],
+    ]),
+    controlState: new Map([
+      ["p1", { zeroCdp: true, controlMode: "os_input" }],
+      ["p2", { zeroCdp: false, controlMode: "auto" }],
     ]),
   };
 
@@ -621,4 +644,301 @@ test("security.js validates IPv6 [::1] Host/Origin, header case/whitespace, Cont
   assert.equal(chunkedTooBig.json?.error, "payload too large");
 
   assert.equal(handled, 1, "rejected oversized/malformed requests must not reach handleRequest");
+});
+
+test("MCP Zero-CDP / OS-Input / Control Bus v2 endpoints, smart routing, and cleanup", async (t) => {
+  assert.deepEqual(CONTROL_MODES, ["auto", "os_input", "motion_cdp"]);
+
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const body = raw ? JSON.parse(raw) : null;
+      seen.push({
+        method: req.method,
+        url: req.url,
+        auth: req.headers.authorization || null,
+        body,
+      });
+
+      if (req.method === "POST" && req.url === "/profiles/p-zero/start") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            profile_id: "p-zero",
+            pid: 4242,
+            headless: false,
+            cdp: null,
+            cdp_error: null,
+            zero_cdp: !!body?.zero_cdp,
+            control_mode: body?.control_mode ?? "auto",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/profiles/p-zero/control") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            profile_id: "p-zero",
+            running: true,
+            pid: 4242,
+            cdp_enabled: false,
+            cdp_ws_url: null,
+            bus_connected: true,
+            bus_rpc_v2: true,
+            os_input_available: true,
+            os_input_backend: "win32",
+            recommended_mode: "os_input",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && req.url.startsWith("/profiles/p-zero/input/")) {
+        const op = req.url.split("/").pop();
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, op, duration_ms: 85 }));
+        return;
+      }
+
+      if (req.method === "POST" && req.url === "/profiles/p-zero/bus/rpc") {
+        if (body?.method === "unsupported.v1") {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: { code: "BUS_RPC_UNSUPPORTED", message: "browser is v1 or disconnected" },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            result: { method: body?.method, tab_id: body?.tab_id ?? null, params: body?.params ?? {} },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const callApi = (path, opts = {}) =>
+    apiRequest(baseUrl, path, { ...opts, token: "tok-zero", timeoutMs: opts.timeoutMs ?? 5000 });
+
+  const controlState = new Map();
+
+  // 1. startProfileViaApi sends zero_cdp + control_mode and tracks state
+  const startRes = await startProfileViaApi(callApi, controlState, {
+    id: "p-zero",
+    headless: false,
+    zero_cdp: true,
+    control_mode: "os_input",
+  });
+  assert.equal(startRes.pid, 4242);
+  assert.equal(startRes.cdp, null);
+  assert.equal(shouldUseOsInputForProfile(controlState, "p-zero"), true);
+  assert.deepEqual(seen.at(-1), {
+    method: "POST",
+    url: "/profiles/p-zero/start",
+    auth: "Bearer tok-zero",
+    body: { headless: false, zero_cdp: true, control_mode: "os_input" },
+  });
+
+  // 2. profile_control_status hits GET /profiles/:id/control
+  const status = await getProfileControlStatus(callApi, "p-zero", controlState);
+  assert.equal(status.bus_rpc_v2, true);
+  assert.equal(status.os_input_available, true);
+  assert.equal(status.recommended_mode, "os_input");
+
+  // 3. All 6 os_* endpoints hit exact Launcher paths and JSON contracts
+  await osInputMove(callApi, "p-zero", {
+    x: 120,
+    y: 240,
+    target_width: 80,
+    viewport_offset_x: 10,
+    viewport_offset_y: 90,
+    dpr: 1.5,
+  });
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/move");
+  assert.deepEqual(seen.at(-1).body, {
+    x: 120,
+    y: 240,
+    target_width: 80,
+    viewport_offset_x: 10,
+    viewport_offset_y: 90,
+    dpr: 1.5,
+  });
+
+  await osInputClick(callApi, "p-zero", {
+    x: 120,
+    y: 240,
+    button: "right",
+    click_count: 2,
+    target_width: 60,
+  });
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/click");
+  assert.deepEqual(seen.at(-1).body, {
+    x: 120,
+    y: 240,
+    button: "right",
+    click_count: 2,
+    target_width: 60,
+  });
+
+  await osInputDrag(callApi, "p-zero", {
+    from_x: 10,
+    from_y: 20,
+    to_x: 310,
+    to_y: 420,
+    button: "left",
+    dpr: 1,
+  });
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/drag");
+  assert.deepEqual(seen.at(-1).body, {
+    from_x: 10,
+    from_y: 20,
+    to_x: 310,
+    to_y: 420,
+    button: "left",
+    dpr: 1,
+  });
+
+  await osInputType(callApi, "p-zero", { text: "hello zero cdp" });
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/type");
+  assert.deepEqual(seen.at(-1).body, { text: "hello zero cdp" });
+
+  await osInputKey(callApi, "p-zero", { key: "Enter", modifiers: ["Control", "Shift"] });
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/key");
+  assert.deepEqual(seen.at(-1).body, { key: "Enter", modifiers: ["Control", "Shift"] });
+
+  await osInputScroll(callApi, "p-zero", { x: 400, y: 300, dx: 0, dy: -240, dpr: 2 });
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/scroll");
+  assert.deepEqual(seen.at(-1).body, { x: 400, y: 300, dx: 0, dy: -240, dpr: 2 });
+
+  // 4. bus_rpc succeeds and formats structured 409 error cleanly (no [object Object])
+  const rpcRes = await callBusRpc(callApi, "p-zero", {
+    method: "dom.bounds",
+    params: { selector: "#submit" },
+    tab_id: "tab-1",
+    timeout_ms: 8000,
+  });
+  assert.equal(rpcRes.ok, true);
+  assert.deepEqual(rpcRes.result, {
+    method: "dom.bounds",
+    tab_id: "tab-1",
+    params: { selector: "#submit" },
+  });
+  await assert.rejects(
+    () => callBusRpc(callApi, "p-zero", { method: "unsupported.v1" }),
+    /BUS_RPC_UNSUPPORTED: browser is v1 or disconnected/,
+  );
+
+  // 5. Smart Zero-CDP routing for human_move, human_click, human_type (no CDP websocket needed)
+  const hm = await tryRouteHumanMoveToOsInput(callApi, controlState, {
+    profile_id: "p-zero",
+    x: 100,
+    y: 200,
+    offset_x: 5,
+    offset_y: -10,
+  });
+  assert.equal(hm.routed, true);
+  assert.equal(hm.result.mode, "os_input");
+  assert.equal(hm.result.x, 105);
+  assert.equal(hm.result.y, 190);
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/move");
+  assert.deepEqual(seen.at(-1).body, { x: 105, y: 190 });
+
+  const hc = await tryRouteHumanClickToOsInput(callApi, controlState, {
+    profile_id: "p-zero",
+    x: 330,
+    y: 440,
+    button: "left",
+    click_count: 2,
+  });
+  assert.equal(hc.routed, true);
+  assert.equal(hc.result.mode, "os_input");
+  assert.equal(hc.result.clicked, "330,440");
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/click");
+  assert.deepEqual(seen.at(-1).body, { x: 330, y: 440, button: "left", click_count: 2 });
+
+  const ht = await tryRouteHumanTypeToOsInput(callApi, controlState, {
+    profile_id: "p-zero",
+    text: "routed typing",
+  });
+  assert.equal(ht.routed, true);
+  assert.equal(ht.result.mode, "os_input");
+  assert.equal(ht.result.typed, 13);
+  assert.equal(seen.at(-1).url, "/profiles/p-zero/input/type");
+  assert.deepEqual(seen.at(-1).body, { text: "routed typing" });
+
+  // Selector-only call in zero_cdp mode fails fast with actionable message instead of hanging on CDP
+  await assert.rejects(
+    () => tryRouteHumanClickToOsInput(callApi, controlState, { profile_id: "p-zero", selector: "#btn" }),
+    /zero_cdp mode/,
+  );
+
+  // Normal CDP profile does NOT route to OS-Input
+  recordProfileControlState(controlState, "p-cdp", { zero_cdp: false, control_mode: "motion_cdp" });
+  assert.deepEqual(
+    await tryRouteHumanMoveToOsInput(callApi, controlState, { profile_id: "p-cdp", x: 10, y: 20 }),
+    { routed: false },
+  );
+  assert.deepEqual(
+    await tryRouteHumanTypeToOsInput(callApi, controlState, { profile_id: "p-cdp", text: "hi" }),
+    { routed: false },
+  );
+
+  // Cleanup removes controlState entry so profile returns to default routing
+  await cleanupProfileState("p-zero", {
+    browsers: new Map(),
+    activePage: new Map(),
+    motion: new Map(),
+    touchClaim: new Map(),
+    dialogHandlers: new Map(),
+    captures: new Map(),
+    mocks: new Map(),
+    controlState,
+  });
+  assert.equal(controlState.has("p-zero"), false);
+  assert.equal(shouldUseOsInputForProfile(controlState, "p-zero"), false);
+
+  // Validation checks
+  assert.throws(() => buildStartProfileBody({ control_mode: "bogus" }), /invalid control_mode/);
+  await assert.rejects(() => osInputMove(callApi, "p-zero", { x: Number.NaN, y: 10 }), /finite number/);
+  await assert.rejects(() => osInputType(callApi, "p-zero", { text: "" }), /non-empty string/);
+  await assert.rejects(() => osInputKey(callApi, "p-zero", { key: "  " }), /non-empty string/);
+  await assert.rejects(() => callBusRpc(callApi, "p-zero", { method: "" }), /non-empty string/);
+
+  // Static wiring checks on mcp/index.js for all new tools and schemas
+  const src = readFileSync(join(HERE, "index.js"), "utf8");
+  for (const toolName of [
+    "profile_control_status",
+    "os_move",
+    "os_click",
+    "os_drag",
+    "os_type",
+    "os_key",
+    "os_scroll",
+    "bus_rpc",
+  ]) {
+    assert.ok(src.includes(`"${toolName}"`), `mcp/index.js should register tool ${toolName}`);
+  }
+  assert.ok(src.includes("zero_cdp: z.boolean().optional()"), "start_profile exposes zero_cdp");
+  assert.ok(src.includes("control_mode: z.enum(CONTROL_MODES).optional()"), "start_profile exposes control_mode");
+  assert.ok(src.includes("tryRouteHumanMoveToOsInput("), "human_move wires Zero-CDP routing");
+  assert.ok(src.includes("tryRouteHumanClickToOsInput("), "human_click wires Zero-CDP routing");
+  assert.ok(src.includes("tryRouteHumanTypeToOsInput("), "human_type wires Zero-CDP routing");
 });

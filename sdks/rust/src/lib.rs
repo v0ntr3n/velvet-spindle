@@ -32,6 +32,7 @@
 
 mod auto_resolve;
 mod browser;
+pub mod bus_client;
 mod connect_udp;
 pub mod engine_caps;
 #[cfg(feature = "control")]
@@ -41,6 +42,7 @@ pub mod motion;
 mod geo;
 mod host;
 mod languages;
+pub mod os_input_client;
 mod profile;
 mod proxy;
 pub mod proxy_tls;
@@ -75,6 +77,16 @@ pub use chromiumoxide;
 pub use control::{Session, StealthCdp, WaitUntil};
 #[cfg(feature = "control")]
 pub use motion::Motion;
+pub use bus_client::{
+    hello_supports_rpc, is_bus_action_packet, is_v2_rpc_packet, normalize_rpc_id, BusClient,
+    BusClientOptions, BusHello, BusRpcError, BusWindowBox, BUS_CAPABILITY_RPC_V2,
+    BUS_PROTOCOL_VERSION,
+};
+pub use os_input_client::{
+    BusRpcRequest, OsClickRequest, OsDragRequest, OsInputClient, OsKeyRequest, OsMoveRequest,
+    OsScrollRequest, OsTypeRequest, ProfileControlStatus, DEFAULT_BUS_RPC_TIMEOUT_MS,
+    DEFAULT_LAUNCHER_API_URL, DEFAULT_OS_INPUT_TIMEOUT, MAX_BUS_RPC_TIMEOUT_MS,
+};
 pub use geo::{geo_check_via, provider_chain, GeoInfo};
 pub use host::{
     host_logical_cores, host_os_name, host_ram_bucket_gb, host_ram_gb, host_screen_scale,
@@ -355,6 +367,11 @@ impl ShardX {
         profile: Profile,
         mut opts: LaunchOptions,
     ) -> Result<Session> {
+        if opts.zero_cdp {
+            return Err(anyhow!(
+                "ShardX::session requires CDP; for Zero-CDP launch use launch() with zero_cdp: true and OsInputClient / BusClient"
+            ));
+        }
         opts.cdp = true;
         let engine = self.launch(profile, opts).await?;
         if engine.cdp_url.is_none() {
@@ -376,6 +393,11 @@ impl ShardX {
         profile: Profile,
         mut opts: LaunchOptions,
     ) -> Result<BrowserSession> {
+        if opts.zero_cdp {
+            return Err(anyhow!(
+                "ShardX::launch_cdp requires CDP; for Zero-CDP launch use launch() with zero_cdp: true"
+            ));
+        }
         opts.cdp = true;
         let mut session = self.launch(profile, opts).await?;
         if session.cdp_url.is_none() {

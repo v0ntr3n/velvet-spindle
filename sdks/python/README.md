@@ -429,17 +429,37 @@ finally:
     sess.stop()
 ```
 
-`launch()` / `session()` also accept sync-bus options for attaching the engine
-to a local ShardX control bus:
+`launch()` / `session()` also accept sync-bus and Zero-CDP options for
+attaching the engine to a local ShardX control bus without opening a remote
+debugging port:
 
 ```python
+from shardx import ShardX, OsInputClient, BusClient
+
+# 1. Standalone Zero-CDP launch (omits --remote-debugging-port and --shardx-automation,
+#    while keeping --shardx-bus active when bus_port is set):
 sess = sdk.launch(
     profile,
-    cdp=True,
+    zero_cdp=True,
     bus_port=41234,           # emits --shardx-bus=127.0.0.1:41234
     bus_token="secret-token", # emits --shardx-bus-token=secret-token
     sync_profile=profile.id,  # emits --shardx-sync-profile=<id> (defaults to profile.id)
 )
+
+# 2. Drive a Launcher-managed profile via the Zero-CDP HTTP API (native OS-Input + Bus RPC):
+os_input = OsInputClient("http://127.0.0.1:40325", token="...")
+caps = os_input.control_status(profile.id)
+bounds = os_input.bus_rpc(profile.id, "dom.bounds", {"selector": "#submit"})
+os_input.move(profile.id, 320, 240, target_width=120)
+os_input.click(profile.id, 320, 240, button="left", click_count=1)
+os_input.type_text(profile.id, "hello world")
+os_input.key(profile.id, "Enter", modifiers=["Control"])
+os_input.scroll(profile.id, 320, 240, 0, -240)
+
+# 3. Direct NDJSON-over-TCP Control Bus v2 client (pure stdlib):
+with BusClient.connect(41234, token="secret-token", profile=profile.id) as bus:
+    info = bus.page_info()
+    rect = bus.dom_bounds("#submit")
 ```
 
 `launch()` does the same pre-launch pipeline (auto-resolve, screen

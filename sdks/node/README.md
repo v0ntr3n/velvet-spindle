@@ -444,16 +444,47 @@ try {
 }
 ```
 
-`launch()` / `session()` also accept sync-bus options for attaching the engine
-to a local ShardX control bus:
+`launch()` / `session()` also accept sync-bus and Zero-CDP options for
+attaching the engine to a local ShardX control bus without opening a remote
+debugging port:
 
 ```ts
-await sdk.launch(profile, {
-  cdp: true,
+import { ShardX, OsInputClient, BusClient } from "@proxyshard/shardx";
+
+// 1. Standalone Zero-CDP launch (omits --remote-debugging-port and --shardx-automation,
+//    while keeping --shardx-bus active when busPort is set):
+const sess = await sdk.launch(profile, {
+  zeroCdp: true,
   busPort: 41234,           // emits --shardx-bus=127.0.0.1:41234
   busToken: "secret-token", // emits --shardx-bus-token=secret-token
   syncProfile: profile.id,  // emits --shardx-sync-profile=<id> (defaults to profile.id)
 });
+
+// 2. Drive a Launcher-managed profile via the Zero-CDP HTTP API (native OS-Input + Bus RPC):
+const osInput = new OsInputClient({
+  baseUrl: "http://127.0.0.1:40325",
+  token: process.env.SHARDX_TOKEN,
+});
+const caps = await osInput.controlStatus(profile.id);
+const bounds = await osInput.busRpc(profile.id, "dom.bounds", { selector: "#submit" });
+await osInput.move(profile.id, 320, 240, { targetWidth: 120 });
+await osInput.click(profile.id, 320, 240, { button: "left", clickCount: 1 });
+await osInput.type(profile.id, "hello world");
+await osInput.key(profile.id, "Enter", { modifiers: ["Control"] });
+await osInput.scroll(profile.id, 320, 240, 0, -240);
+
+// 3. Direct NDJSON-over-TCP Control Bus v2 client:
+const bus = await BusClient.connect({
+  port: 41234,
+  token: "secret-token",
+  profile: profile.id,
+});
+try {
+  const info = await bus.pageInfo();
+  const rect = await bus.domBounds("#submit");
+} finally {
+  await bus.close();
+}
 ```
 
 `launch()` runs the same pre-launch pipeline (auto-resolve, screen

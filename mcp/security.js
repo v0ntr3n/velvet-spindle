@@ -5,6 +5,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 
 export const SUPPORTED_PLATFORMS = ["Windows", "macOS", "Linux", "Android"];
+export const CONTROL_MODES = ["auto", "os_input", "motion_cdp"];
 
 const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const BEARER_RE = /^Bearer[ \t]+([^\s]+)$/i;
@@ -270,7 +271,7 @@ export async function applyNetworkConditions(client, params) {
  */
 export async function cleanupProfileState(
   profileId,
-  { browsers, activePage, motion, touchClaim, dialogHandlers, captures, mocks },
+  { browsers, activePage, motion, touchClaim, dialogHandlers, captures, mocks, controlState },
 ) {
   const page = activePage.get(profileId);
 
@@ -321,6 +322,7 @@ export async function cleanupProfileState(
 
   activePage.delete(profileId);
   touchClaim.delete(profileId);
+  if (controlState) controlState.delete(profileId);
 
   const browser = browsers.get(profileId);
   if (browser) {
