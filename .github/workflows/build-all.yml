@@ -63,7 +63,8 @@ jobs:
             ~/.cargo/git
             src-tauri/target
             sdks/rust/target
-          key: ${{ matrix.label }}-cargo-${{ hashFiles('src-tauri/Cargo.lock', 'sdks/rust/Cargo.toml') }}
+            crates/shardx-zero-cdp-mcp/target
+          key: ${{ matrix.label }}-cargo-${{ hashFiles('src-tauri/Cargo.lock', 'sdks/rust/Cargo.toml', 'crates/shardx-zero-cdp-mcp/Cargo.toml') }}
           restore-keys: |
             ${{ matrix.label }}-cargo-
 
@@ -99,6 +100,9 @@ jobs:
         shell: bash
         run: rm -f tauri.unsigned.json
 
+      - name: Build Zero-CDP Stealth MCP server
+        run: cargo build --release --manifest-path crates/shardx-zero-cdp-mcp/Cargo.toml --target ${{ matrix.target }}
+
       - name: Build and test Node SDK (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -110,6 +114,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo test --manifest-path sdks/rust/Cargo.toml
+          cargo test --manifest-path crates/shardx-zero-cdp-mcp/Cargo.toml
           cargo test --manifest-path src-tauri/Cargo.toml --lib -- runtime:: launch::tests
 
       - name: Stage launchers and all-in-one browser bundle
@@ -272,6 +277,15 @@ jobs:
             cp -v "$WIN_EXE" "$STAGE_DIR/ShardBrowser-Launcher-portable-${LABEL}.exe"
             cp -v "$WIN_EXE" "$FULL_DIR/ShardBrowser-Launcher.exe"
 
+            MCP_BIN="crates/shardx-zero-cdp-mcp/target/${TARGET}/release/shardx-zero-cdp-mcp.exe"
+            if [ -f "$MCP_BIN" ]; then
+              cp -v "$MCP_BIN" "$STAGE_DIR/shardx-zero-cdp-mcp-${LABEL}.exe"
+              cp -v "$MCP_BIN" "$FULL_DIR/shardx-zero-cdp-mcp.exe"
+            else
+              echo "Expected Windows Zero-CDP MCP binary not found at $MCP_BIN" >&2
+              exit 1
+            fi
+
             SEVENZ=$(command -v 7z || echo "/c/Program Files/7-Zip/7z.exe")
             (
               cd "$FULL_ROOT"
@@ -293,6 +307,17 @@ jobs:
 
             cp -v "$BIN" "$FULL_DIR/$PKG"
             chmod +x "$FULL_DIR/$PKG"
+
+            MCP_BIN="crates/shardx-zero-cdp-mcp/target/${TARGET}/release/shardx-zero-cdp-mcp"
+            if [ -f "$MCP_BIN" ]; then
+              chmod +x "$MCP_BIN"
+              cp -v "$MCP_BIN" "$FULL_DIR/shardx-zero-cdp-mcp"
+              tar -czf "$STAGE_DIR/shardx-zero-cdp-mcp-${LABEL}.tar.gz" -C "crates/shardx-zero-cdp-mcp/target/${TARGET}/release" "shardx-zero-cdp-mcp"
+            else
+              echo "Expected Linux Zero-CDP MCP binary not found at $MCP_BIN" >&2
+              exit 1
+            fi
+
             tar -czf "$STAGE_DIR/${BUNDLE_NAME}.tar.gz" -C "$FULL_ROOT" "$BUNDLE_NAME"
           fi
 
@@ -374,14 +399,14 @@ jobs:
           cat > release-notes.md <<EOF
           Automated unsigned multi-platform CI build from \`main\` (\`${SHA_SHORT}\`) — Launcher **v${VER}** + **ShardX Chromium ${CR_VER}**.
 
-          ### Option 1 — All-in-One Ready-to-Run Bundles (Launcher + Browser Engine + ${FP_COUNT} Verified Fingerprints)
+          ### Option 1 — All-in-One Ready-to-Run Bundles (Launcher + Browser Engine + Zero-CDP MCP + ${FP_COUNT} Verified Fingerprints)
           Extract and launch immediately — auto-detects the bundled \`runtime/\` folder and seeds fingerprints locally with **zero first-launch download**:
-          * **Windows x64**: \`ShardBrowser-Full-win-x64.zip\` → unzip and run \`ShardBrowser-Launcher.exe\` *(SmartScreen: More info → Run anyway)*
-          * **Linux x64**: \`ShardBrowser-Full-linux-x64.tar.gz\` → extract and run \`./shardbrowser-launcher\`
+          * **Windows x64**: \`ShardBrowser-Full-win-x64.zip\` → unzip and run \`ShardBrowser-Launcher.exe\` *(includes \`shardx-zero-cdp-mcp.exe\`)* *(SmartScreen: More info → Run anyway)*
+          * **Linux x64**: \`ShardBrowser-Full-linux-x64.tar.gz\` → extract and run \`./shardbrowser-launcher\` *(includes \`./shardx-zero-cdp-mcp\`)*
 
-          ### Option 2 — Standalone Launcher Installers & SDK
-          * **Windows x64**: \`.msi\`, \`-setup.exe\` (NSIS), or portable \`ShardBrowser-Launcher-portable-win-x64.exe\`
-          * **Linux x64**: \`.deb\` (\`sudo apt install ./ShardBrowser.Launcher_${VER}_amd64.deb\`), \`shardbrowser-launcher-linux-x64.tar.gz\`, and \`shardx-node-sdk.tar.gz\`
+          ### Option 2 — Standalone Launcher Installers, Zero-CDP MCP & SDK
+          * **Windows x64**: \`.msi\`, \`-setup.exe\` (NSIS), portable \`ShardBrowser-Launcher-portable-win-x64.exe\`, and \`shardx-zero-cdp-mcp-win-x64.exe\`
+          * **Linux x64**: \`.deb\` (\`sudo apt install ./ShardBrowser.Launcher_${VER}_amd64.deb\`), \`shardbrowser-launcher-linux-x64.tar.gz\`, \`shardx-zero-cdp-mcp-linux-x64.tar.gz\`, and \`shardx-node-sdk.tar.gz\`
 
           ### Option 3 — Standalone Browser Engine Archives (ShardX ${CR_VER})
           For offline/manual installation alongside a standalone installer (unpack into your platform \`shardx-launcher/runtime/\` dir or point \`SHARDX_RUNTIME_DIR\` to it):
