@@ -1,0 +1,38 @@
+[package]
+name = "shardx-zero-cdp-mcp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone pure-Rust Zero-CDP MCP server for ShardBrowser Launcher using native OS input, Control Bus v2 RPC, and OS-level window capture."
+
+[lib]
+name = "shardx_zero_cdp_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "shardx-zero-cdp-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+dirs = "5"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "time", "process", "sync"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_Xps",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
